@@ -35,8 +35,15 @@ use saber_mem::dio::OpenMode;
 use saber_mem::kv_ssd::KvSsd;
 use saber_mem::kv_tier::{
     coalesce, KvAddr, KvDtype, KvPageTable, KvTier, KvTierPlan, Place, KV_TOKEN_LAYER_BYTES,
-    PAGE_TOKENS, QSA_LAYERS,
+    PAGE_TOKENS,
 };
+
+/// QW4-WP1c: the KV-holding layers of the boot geometry -- the QSA layers + the MTP layer
+/// (Flash-Next 13 = `saber_mem::kv_tier::QSA_LAYERS`; Qwen4 11).
+#[must_use]
+pub fn geo_kv_layers() -> u32 {
+    super::boot_geom().kv_layers()
+}
 
 /// Bytes of one 16-token page of one layer at bf16 (one KV head a rank: TP=2 only).
 pub const BB: u64 = PAGE_TOKENS as u64 * KV_TOKEN_LAYER_BYTES;
@@ -52,7 +59,7 @@ pub fn page_bytes(dt: KvDtype) -> u64 {
 #[must_use]
 #[cfg(test)]
 pub fn token_bytes(dt: KvDtype) -> u64 {
-    u64::from(QSA_LAYERS) * dt.token_layer_bytes()
+    u64::from(geo_kv_layers()) * dt.token_layer_bytes()
 }
 /// Tokens below a step's first row that may still be rewritten (the MTP chain's fed row, the
 /// verify width): the final length lags the first row by this.
@@ -97,15 +104,28 @@ pub const CTX_BANDS: [u32; 5] = [DEFAULT_FN_KV_MAX_CTX, 32_768, 65_536, 131_072,
 /// passes ahead of their first one, the open pages): one band serves a whole chain.
 pub const BAND_MARGIN: u32 = 64;
 
+/// QW4-WP1: the decode bands of a boot at `max_ctx`: [`CTX_BANDS`], then doublings past 262,144
+/// below `max_ctx` (524,288 at a 1M boot of Qwen4-35B-A3B). A boot at or under 262,144 (every
+/// Flash-Next boot: its checkpoint's maximum) gets exactly [`CTX_BANDS`].
+#[must_use]
+pub fn ctx_bands(max_ctx: u32) -> Vec<u32> {
+    let mut v = CTX_BANDS.to_vec();
+    let mut b = CTX_BANDS[CTX_BANDS.len() - 1];
+    while b.saturating_mul(2) < max_ctx {
+        b *= 2;
+        v.push(b);
+    }
+    v
+}
+
 /// FN51f: the decode band at boot context `max_ctx` for rows ending below `need` positions.
 #[must_use]
 pub fn ctx_band(max_ctx: u32, need: u32) -> u32 {
     if max_ctx <= DEFAULT_FN_KV_MAX_CTX {
         return max_ctx;
     }
-    CTX_BANDS
-        .iter()
-        .copied()
+    ctx_bands(max_ctx)
+        .into_iter()
         .find(|&b| b >= need)
         .unwrap_or(max_ctx)
         .min(max_ctx)
@@ -129,7 +149,7 @@ pub fn band_nb(band: u32) -> u32 {
 
 /// The slab's bytes per token per rank (13 QSA layers x 1,024 B) at bf16 ([`token_bytes`]).
 #[cfg(test)]
-pub const TOKEN_BYTES: u64 = QSA_LAYERS as u64 * KV_TOKEN_LAYER_BYTES;
+pub const TOKEN_BYTES: u64 = saber_mem::kv_tier::QSA_LAYERS as u64 * KV_TOKEN_LAYER_BYTES;
 /// FN45c2: the drive slab's ceiling a rank (`--fn-kv-ssd-gib`; both ranks share /mnt/nvme).
 pub const SSD_GIB_MAX: f64 = 64.0;
 /// FN45c2: tokens a sequence's admission adds over the scheduler's reservation (the step's
@@ -168,17 +188,27 @@ pub fn admit_slab_bytes_dt(max_ctx: u32, dt: KvDtype) -> u64 {
 /// LR-K: an admission slab of `tokens` a rank at the page dtype `dt` (every QSA layer's blocks).
 #[must_use]
 pub fn admit_slab_bytes_tokens(tokens: u64, dt: KvDtype) -> u64 {
-    u64::from(QSA_LAYERS) * tokens.div_ceil(u64::from(PAGE_TOKENS)) * page_bytes(dt)
+    admit_slab_bytes_layers(tokens, dt, geo_kv_layers())
+}
+
+/// QW4-WP1: [`admit_slab_bytes_tokens`] for a geometry of `kv_layers` attention layers with a KV
+/// cache (QSA + MTP: 13 Flash-Next, 11 Qwen4-35B-A3B; `QwGeom::kv_layers`).
+#[must_use]
+pub fn admit_slab_bytes_layers(tokens: u64, dt: KvDtype, kv_layers: u32) -> u64 {
+    u64::from(kv_layers) * tokens.div_ceil(u64::from(PAGE_TOKENS)) * page_bytes(dt)
 }
 
 /// The QSA layer's tier index: decoder layer `l` (`l % 4 == 3`) -> `l / 4`; the MTP layer (48) ->
 /// 12.
 #[must_use]
 pub fn tier_layer(l: i32) -> Option<u32> {
-    if l == 48 {
-        Some(QSA_LAYERS - 1)
-    } else if l >= 0 && l % 4 == 3 && l < 48 {
-        Some(l as u32 / 4)
+    // QW4-WP1c: the boot geometry's (Flash-Next: interval 4, the MTP layer 48 -> 12)
+    let g = super::boot_geom();
+    let (n, iv) = (g.layers as i32, g.full_attention_interval as i32);
+    if l == n {
+        Some(geo_kv_layers() - 1)
+    } else if l >= 0 && l % iv == iv - 1 && l < n {
+        Some((l / iv) as u32)
     } else {
         None
     }
@@ -261,11 +291,11 @@ impl KvGeom {
     ) -> KvGeom {
         let bb = page_bytes(dt);
         let flat_nb = u64::from(max_ctx.min(WINDOW_MAX).div_ceil(PAGE_TOKENS) + 1);
-        let hot = u64::from(QSA_LAYERS) * 9 * flat_nb * bb;
+        let hot = u64::from(geo_kv_layers()) * 9 * flat_nb * bb;
         let window = ((flat_nb as u32 - 1) * PAGE_TOKENS)
             .saturating_sub(128)
             .max(PAGE_TOKENS);
-        let ram = 8 * u64::from(QSA_LAYERS) * u64::from(max_ctx.div_ceil(PAGE_TOKENS)) * bb;
+        let ram = 8 * u64::from(geo_kv_layers()) * u64::from(max_ctx.div_ceil(PAGE_TOKENS)) * bb;
         let gib = |g: f64| ((g * (1u64 << 30) as f64) as u64 / bb) * bb;
         KvGeom {
             max_ctx,
@@ -280,7 +310,7 @@ impl KvGeom {
             admit: false,
             first_admit: max_ctx,
             dt,
-            layers: QSA_LAYERS,
+            layers: geo_kv_layers(),
             mtp: None,
             lazy: false,
         }
@@ -344,7 +374,7 @@ impl KvGeom {
     pub fn token_bytes_all(&self) -> u64 {
         u64::from(self.layers) * self.dt.token_layer_bytes()
             + self.mtp.map_or(0, |t| {
-                u64::from(QSA_LAYERS - self.layers) * t.dt.token_layer_bytes()
+                u64::from(geo_kv_layers() - self.layers) * t.dt.token_layer_bytes()
             })
     }
 
@@ -552,6 +582,32 @@ pub struct KvDev {
     /// FN68d: the MTP layer's one-layer twin tier at its own page dtype (`--fn-kv-mtp-dtype`;
     /// [`KvGeom::split_mtp`]): every sequence call reaches both; None = one tier.
     pub mtp: Option<Box<KvDev>>,
+    /// FN187 (`--fn-pf-mtp-async on`): the mirror byte ranges uploaded since the stream was last
+    /// known drained (`None` = untracked: every caller before FN187 syncs right after `begin`).
+    inflight: Option<Vec<(u64, u64)>>,
+    /// FN187: the syncs the guard took (an upload that would rewrite a mirror range in flight).
+    pub guard_syncs: u64,
+}
+
+/// FN187: the first and last differing i32 entry of a page-table row against its mirror bytes.
+#[must_use]
+pub fn row_change(mirror: &[u8], new: &[i32]) -> Option<(usize, usize)> {
+    let mut lo = usize::MAX;
+    let mut hi = 0;
+    for (i, v) in new.iter().enumerate() {
+        if mirror[i * 4..i * 4 + 4] != v.to_le_bytes() {
+            lo = lo.min(i);
+            hi = i;
+        }
+    }
+    (lo != usize::MAX).then_some((lo, hi))
+}
+
+/// FN187: whether any byte range `(offset, len)` of `a` meets one of `b`.
+#[must_use]
+pub fn ranges_meet(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter()
+        .any(|&(o, n)| b.iter().any(|&(p, m)| o < p + m && p < o + n))
 }
 
 /// FN51: the PAGED INDEX STORE. Every QSA layer's compressed keys (`kv.index`: 4 groups x 256 B a
@@ -700,7 +756,7 @@ pub fn step_tables_of(
     rows: &[(u32, u32)],
     per_row: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    let mut ks = Vec::with_capacity(QSA_LAYERS as usize * rows.len() * 8);
+    let mut ks = Vec::with_capacity(geo_kv_layers() as usize * rows.len() * 8);
     let mut br = Vec::new();
     for t in tables {
         for l in 0..t.layers() {
@@ -806,10 +862,11 @@ impl KvDev {
             "--fn-kv-mtp-dtype: the MTP layer's twin tier runs on the two tiers only (no drive)"
         );
         ensure!(
-            geom.layers + u32::from(geom.mtp.is_some()) == QSA_LAYERS || geom.layers == 1,
-            "the tiers hold {} + {} of the {QSA_LAYERS} QSA layers",
+            geom.layers + u32::from(geom.mtp.is_some()) == geo_kv_layers() || geom.layers == 1,
+            "the tiers hold {} + {} of the {} QSA layers",
             geom.layers,
-            u32::from(geom.mtp.is_some())
+            u32::from(geom.mtp.is_some()),
+            geo_kv_layers()
         );
         let mtp = match geom.twin() {
             Some(t) => {
@@ -898,7 +955,24 @@ impl KvDev {
             ix: (geom.ix_pages() > 0).then(|| IxPool::new(geom.ix_pages(), 9, nbs)),
             bb,
             mtp,
+            inflight: None,
+            guard_syncs: 0,
         })
+    }
+
+    /// FN187: track (or stop tracking) the mirror ranges uploaded without a sync; the caller
+    /// turns it off only after the stream drained. Reaches the MTP twin.
+    pub fn track_async(&mut self, on: bool) {
+        self.inflight = on.then(Vec::new);
+        if let Some(t) = self.mtp.as_mut() {
+            t.track_async(on);
+        }
+    }
+
+    /// FN187: the guard's syncs over this tier and its twin.
+    #[must_use]
+    pub fn guard_syncs_all(&self) -> u64 {
+        self.guard_syncs + self.mtp.as_ref().map_or(0, |t| t.guard_syncs)
     }
 
     /// FN51f-b: the tier's counters on `/metrics` (`saber_fn_kv_*`): steps, the live RAM-placed
@@ -1294,23 +1368,33 @@ impl KvDev {
         // the changed entries of each rewritten row: [first, last] differing i32
         let mut ups: Vec<(u64, u64)> = Vec::new();
         let rb = self.row_bytes() as usize;
+        let mut chg: Vec<(usize, u32, u32, usize, usize)> = Vec::new();
         for &(l, s) in &rows {
             let o = self.table.layer_offset(l) as usize + s as usize * rb;
             let new = self.table.row(l, s);
-            let m = &mut self.mirror.as_mut_slice()[o..o + rb];
-            let mut lo = usize::MAX;
-            let mut hi = 0;
-            for (i, v) in new.iter().enumerate() {
-                let b = v.to_le_bytes();
-                if m[i * 4..i * 4 + 4] != b {
-                    m[i * 4..i * 4 + 4].copy_from_slice(&b);
-                    lo = lo.min(i);
-                    hi = i;
-                }
-            }
-            if lo != usize::MAX {
+            if let Some((lo, hi)) = row_change(&self.mirror.as_slice()[o..o + rb], new) {
+                chg.push((o, l, s, lo, hi));
                 ups.push(((o + lo * 4) as u64, ((hi - lo + 1) * 4) as u64));
             }
+        }
+        // FN187: an upload still in flight reads the mirror at its execution: a range it covers
+        // is rewritten only after the stream drained (counted)
+        if let Some(inf) = self.inflight.as_mut() {
+            if ranges_meet(&ups, inf) {
+                hip.sync_stream(stream)?;
+                inf.clear();
+                self.guard_syncs += 1;
+            }
+        }
+        for &(o, l, s, lo, hi) in &chg {
+            let new = self.table.row(l, s);
+            let m = &mut self.mirror.as_mut_slice()[o..o + rb];
+            for (i, v) in new.iter().enumerate().take(hi + 1).skip(lo) {
+                m[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        if let Some(inf) = self.inflight.as_mut() {
+            inf.extend_from_slice(&ups);
         }
         let runs = if self.geom.drop_flush {
             Vec::new()
@@ -1779,7 +1863,7 @@ mod tests {
             admit: false,
             first_admit: 1024,
             dt: KvDtype::Bf16,
-            layers: QSA_LAYERS,
+            layers: geo_kv_layers(),
             mtp: None,
             lazy: false,
         };
@@ -2009,7 +2093,7 @@ mod tests {
             admit: false,
             first_admit: 1024,
             dt: KvDtype::Bf16,
-            layers: QSA_LAYERS,
+            layers: geo_kv_layers(),
             mtp: None,
             lazy: false,
         }
@@ -2057,7 +2141,7 @@ mod tests {
             pad: [0; 16],
         };
         let write = |m: &mut Model, t: &KvPageTable, s: u32, a: u32, b: u32| {
-            for l in 0..QSA_LAYERS {
+            for l in 0..geo_kv_layers() {
                 for p in a..b {
                     let page = t.row(l, s)[(p / 16) as usize];
                     m.page(&addr, page)[(p % 16) as usize] = val(l, p);
@@ -2076,7 +2160,7 @@ mod tests {
         }
         let (b0, b1) = super::super::worker::pcache_blocks(256, 512);
         let mut snap = Vec::new();
-        for l in 0..QSA_LAYERS {
+        for l in 0..geo_kv_layers() {
             for b in b0..b1 {
                 let page = addr.page(tier.place(3, l, b).unwrap()).unwrap();
                 snap.push(*m.page(&addr, page));
@@ -2087,7 +2171,7 @@ mod tests {
         write(&mut m, &table, 5, 0, 256);
         step(&mut tier, &mut table, &mut m, 5, 256, 512, true);
         let mut i = 0;
-        for l in 0..QSA_LAYERS {
+        for l in 0..geo_kv_layers() {
             for b in b0..b1 {
                 let page = addr.page(tier.place(5, l, b).unwrap()).unwrap();
                 *m.page(&addr, page) = snap[i];
@@ -2104,7 +2188,7 @@ mod tests {
                 continue;
             }
             for s in [3, 5] {
-                for l in 0..QSA_LAYERS {
+                for l in 0..geo_kv_layers() {
                     for q in 0..=p {
                         let page = table.row(l, s)[(q / 16) as usize];
                         assert_eq!(
@@ -2361,6 +2445,142 @@ mod tests {
                 step_tables_of(&[&qm], &rows, false),
                 step_tables(&qm, &rows, false)
             );
+        }
+    }
+
+    /// FN187: the mirror guard. An async page-table upload reads the pinned mirror when the DMA
+    /// EXECUTES; a later `begin` that rewrites a mirror range still in flight would hand the
+    /// earlier piece's kernels the later piece's entries. Simulated: a queue of DMAs (read the
+    /// mirror at execution) and kernels (snapshot the device table), drained lazily. Guarded, every
+    /// kernel sees its own step's table; unguarded (the negative control) the first kernel sees
+    /// the second step's eviction.
+    #[test]
+    fn fn187_the_mirror_guard_keeps_each_piece_its_own_table_and_unguarded_fails() {
+        use super::{ranges_meet, row_change};
+        enum Q {
+            Dma(usize, usize),
+            Kernel(usize),
+        }
+        fn run(steps: &[Vec<i32>], guard: bool) -> (Vec<Vec<i32>>, u32) {
+            let n = steps[0].len();
+            // the boot table: every entry the pad page (mirror == device)
+            let mut mirror: Vec<u8> = (0..n).flat_map(|_| (-1i32).to_le_bytes()).collect();
+            let mut dev = mirror.clone();
+            let mut q: Vec<Q> = Vec::new();
+            let mut seen: Vec<Vec<i32>> = vec![Vec::new(); steps.len()];
+            let mut inflight: Vec<(u64, u64)> = Vec::new();
+            let mut syncs = 0;
+            let drain = |q: &mut Vec<Q>, mirror: &[u8], dev: &mut [u8], seen: &mut [Vec<i32>]| {
+                for e in q.drain(..) {
+                    match e {
+                        Q::Dma(o, l) => dev[o..o + l].copy_from_slice(&mirror[o..o + l]),
+                        Q::Kernel(i) => {
+                            seen[i] = dev
+                                .chunks_exact(4)
+                                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                        }
+                    }
+                }
+            };
+            for (i, new) in steps.iter().enumerate() {
+                let ups: Vec<(u64, u64)> = row_change(&mirror, new)
+                    .map(|(lo, hi)| vec![((lo * 4) as u64, ((hi - lo + 1) * 4) as u64)])
+                    .unwrap_or_default();
+                if guard && ranges_meet(&ups, &inflight) {
+                    drain(&mut q, &mirror, &mut dev, &mut seen);
+                    inflight.clear();
+                    syncs += 1;
+                }
+                for (j, v) in new.iter().enumerate() {
+                    mirror[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                for &(o, l) in &ups {
+                    q.push(Q::Dma(o as usize, l as usize));
+                }
+                inflight.extend_from_slice(&ups);
+                q.push(Q::Kernel(i));
+            }
+            drain(&mut q, &mirror, &mut dev, &mut seen);
+            (seen, syncs)
+        }
+        // piece 1 opens pages 0..3; piece 2 opens 3..5 (disjoint: no sync); piece 3 moves page 1
+        // (an eviction rewrites an entry piece 1's upload covers) and opens 5
+        let pad = -1;
+        let steps = vec![
+            vec![10, 11, 12, pad, pad, pad, pad, pad],
+            vec![10, 11, 12, 13, 14, pad, pad, pad],
+            vec![10, 90, 12, 13, 14, 15, pad, pad],
+        ];
+        let (g, syncs) = run(&steps, true);
+        assert_eq!(g, steps, "guarded: every piece reads its own table");
+        assert_eq!(syncs, 1, "only the eviction's overlapping upload syncs");
+        let (u, _) = run(&steps, false);
+        assert_ne!(
+            u, steps,
+            "the negative control (no guard) must read a later table"
+        );
+        assert_eq!(
+            u[0][1], 90,
+            "unguarded, piece 1's kernels see piece 3's eviction"
+        );
+        // the helpers' laws
+        assert_eq!(row_change(&[0; 8], &[0, 0]), None);
+        assert_eq!(row_change(&[0; 12], &[0, 5, 0]), Some((1, 1)));
+        assert!(ranges_meet(&[(0, 8)], &[(4, 4)]));
+        assert!(!ranges_meet(&[(0, 8)], &[(8, 4)]));
+        assert!(!ranges_meet(&[], &[(0, 4)]));
+    }
+}
+
+#[cfg(test)]
+mod qw4_ctx_tests {
+    use super::*;
+
+    /// QW4-WP1: the bands and the slab at Flash-Next's contexts are the pre-QW4 ones; a 1M boot
+    /// gets bands past 262,144 and an 11-layer slab.
+    #[test]
+    fn qw4_ctx_bands_and_slab_follow_the_geometry() {
+        for max_ctx in [8_192, 10_240, 32_768, 65_536, 131_072, 262_144] {
+            assert_eq!(ctx_bands(max_ctx), CTX_BANDS.to_vec(), "{max_ctx}");
+            for need in [0, 2_100, 40_000, 70_000, 200_000, 262_144] {
+                let old = if max_ctx <= DEFAULT_FN_KV_MAX_CTX {
+                    max_ctx
+                } else {
+                    CTX_BANDS
+                        .iter()
+                        .copied()
+                        .find(|&b| b >= need)
+                        .unwrap_or(max_ctx)
+                        .min(max_ctx)
+                };
+                assert_eq!(ctx_band(max_ctx, need), old);
+            }
+        }
+        assert_eq!(
+            ctx_bands(1_048_576),
+            [
+                DEFAULT_FN_KV_MAX_CTX,
+                32_768,
+                65_536,
+                131_072,
+                262_144,
+                524_288
+            ]
+        );
+        assert_eq!(ctx_band(1_048_576, 300_000), 524_288);
+        assert_eq!(ctx_band(1_048_576, 600_000), 1_048_576);
+        for t in [10_240u64, 272_528, 1_058_816] {
+            for dt in [KvDtype::Bf16, KvDtype::Fp8] {
+                assert_eq!(
+                    admit_slab_bytes_tokens(t, dt),
+                    admit_slab_bytes_layers(t, dt, 13)
+                );
+                assert_eq!(
+                    admit_slab_bytes_layers(t, dt, 11) * 13,
+                    admit_slab_bytes_layers(t, dt, 13) * 11
+                );
+            }
         }
     }
 }

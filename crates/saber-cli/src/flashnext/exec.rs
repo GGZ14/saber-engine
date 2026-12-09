@@ -17,20 +17,74 @@ use saber_kernels::flashnext::{FlashNextRules, MixMode, MixOut};
 use saber_kernels::moe::{self, MoeGemm};
 use saber_model::qwen4_exp::layer_graph::Group;
 pub use saber_model::qwen4_exp::layer_graph::{moe_block_front, moe_block_fused, MoeTrain};
+use saber_model::qwen4_exp::QwGeom;
 
 use super::kern::{Arena, Arg, Bump, Decls, Rec, Seed};
 
-pub const H: u64 = 2560;
-pub const W: u64 = 10240;
+/// QW4-WP1c: the boot geometry's hidden size (Flash-Next 2,560; was the const `H`).
+#[inline]
+pub fn geo_h() -> u64 {
+    u64::from(super::boot_geom().hidden)
+}
+/// QW4-WP1c: the boot geometry's HC stream width `hidden x hc_count` (Flash-Next 10,240; was `W`).
+#[inline]
+pub fn geo_w() -> u64 {
+    u64::from(super::boot_geom().hc_width())
+}
+/// QW4-WP6b: one row's route ids in bytes (`top_k` i32: Flash-Next 40, Qwen4 32) -- the route-id
+/// log's row, the glue fold's ids stride, every reader of either. A fixed 40 under Qwen4 put the
+/// fold's ids beside the router's (top-8) allocation, so the log the tier / trace read was zeros.
+#[inline]
+pub fn rid_w() -> u64 {
+    4 * u64::from(super::boot_geom().top_k)
+}
+/// QW4-WP6: FN33's int2 head groups a row at the boot hidden (`fn33::NG` 20 at 2,560, 16 at 2,048 =
+/// `qw4::int2_groups`).
+#[inline]
+pub fn i2_ng() -> u64 {
+    saber_kernels::fn33::ng_at(geo_h() as usize) as u64
+}
+/// QW4-WP6: FN33's int2 head's packed bytes a row at the boot hidden (`fn33::ROW_BYTES` at 2,560).
+#[inline]
+pub fn i2_row_bytes() -> u64 {
+    saber_kernels::fn33::row_bytes_at(geo_h() as usize) as u64
+}
+/// QW4-WP6: the drafter chain's payload row at the boot hidden, `2 x H + LANES` bf16
+/// (`fn22::PAY_ROW` 5,136 at 2,560; 4,112 at 2,048 -- WP2a3's twin law).
+#[inline]
+pub fn pay_row() -> u64 {
+    2 * geo_h() + u64::from(saber_kernels::fn22::LANES)
+}
 pub const HD: u64 = 256;
 pub const EPS: f32 = 1e-6;
 pub const VOCAB: u64 = 248_320;
 /// The indexer's raw-key ring rows per sequence per layer at spec 0..4 (EXEC §13: `4 ceil((4+spec)/4)`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const RING: u64 = 8;
 /// The PLE conv history rows (`9 + spec` at MTP-4, EXEC §13).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const PLE_HIST: u64 = 13;
 /// FN15b: the verify-width law's maximum (MTP-4: the committed token + 4 drafts; fn6's GQA-12 cap).
+/// Flash-Next's value; QW4-DFP-A4b: the engine reads [`wmax`] (the boot geometry's).
 pub const WMAX: u32 = 5;
+/// QW4-DFP-A4b: the boot geometry's widest verify = the attention's 64-row cap over GQA
+/// (`64 / gqa`: Flash-Next 12 -> 5 = [`WMAX`], Qwen4 8 -> 8 = DFlash2's chain7 block).
+pub fn wmax() -> u32 {
+    wmax_of(super::boot_geom())
+}
+/// QW4-DFP-A4b: [`wmax`] at geometry `g` (refuses nothing: the attention rules refuse a GQA past 12).
+pub fn wmax_of(g: &saber_model::qwen4_exp::QwGeom) -> u32 {
+    (64 / g.gqa()).min(8)
+}
+/// QW4-DFP-A4b: the indexer ring rows at the boot's widest verify (`4 ceil((4 + spec) / 4)`,
+/// spec = wmax - 1): Flash-Next 8 = [`RING`], Qwen4 12.
+pub fn ring() -> u64 {
+    4 * (4 + u64::from(wmax()) - 1).div_ceil(4)
+}
+/// QW4-DFP-A4b: the PLE conv history rows (`9 + spec`): Flash-Next 13 = [`PLE_HIST`], Qwen4 16.
+pub fn ple_hist() -> u64 {
+    9 + u64::from(wmax()) - 1
+}
 
 /// FN24: which kernel CLASS a verify step's rows run in (`--fn-verify-class`).
 ///
@@ -83,7 +137,7 @@ pub const GDN_RECURRENT_FC: &str = "fn_gdn_recurrent_update_fc_f16s_k128_v128_ab
 pub fn mtp_x4_dims(lw: &LayerW, target: Dims) -> anyhow::Result<Dims> {
     if lw.mtp_xtp2 {
         ensure!(
-            target.xtp2 && target.eloc == 512 && target.shared,
+            target.xtp2 && target.eloc == target.experts && target.shared,
             "--fn-mtp-split tp2: the MTP half slab runs at the target's tp2 dims ({target:?})"
         );
         Ok(target)
@@ -97,6 +151,16 @@ pub fn mtp_x4_dims(lw: &LayerW, target: Dims) -> anyhow::Result<Dims> {
 pub struct Dims {
     pub tp: u32,
     pub rank: u32,
+    /// QW4-WP1: the model's hidden size (Flash-Next 2,560; was the const `H`).
+    pub h: u64,
+    /// QW4-WP1: the HC stream width `hidden x hc_count` (Flash-Next 10,240; was the const `W`).
+    pub w: u64,
+    /// QW4-WP1c: the routed experts (whole model; Flash-Next 512), the route's top-k (10), the
+    /// whole expert intermediate (640) and the HC mixers' low rank (320).
+    pub experts: u32,
+    pub topk: u64,
+    pub inter: u64,
+    pub hc_r: u64,
     pub hk: u64,
     pub hv: u64,
     pub conv: u64,
@@ -136,18 +200,50 @@ pub struct Dims {
     /// MACaQ int4 half record, so the route runs EVERY tile on `moe_macfn3`'s stage-2 cells (no
     /// `_sx` exit, no shared-only tables, no MXFP4 shared cells). False for the MTP layer.
     pub xmq_sh: bool,
+    /// TQD-B (`--fn-experts-fmt tqd4`, with [`Self::xmq`] + [`Self::xmq_sh`]): the routed-expert records
+    /// are tag-4 tqd t4 tp2 halves; the shared expert stays the MACaQ int4 half (MACFN5's record) on
+    /// shared-only tables, the routed tiles run `tqd4`'s bodies + glue ([`Emitter::moe_experts`]).
+    /// False for the MTP layer.
+    pub xtq: bool,
 }
 
 impl Dims {
+    /// The boot geometry's dims at `tp` / `rank` (= [`Dims::of`] at `boot_geom`; Flash-Next's
+    /// unless a boot set another -- QW4-WP1c: the dry runs that size the arena read it).
     #[must_use]
     pub fn new(tp: u32, rank: u32) -> Dims {
-        let t = u64::from(tp);
-        let (hk, hv, conv, zn) = (16 / t, 48 / t, 10240 / t, 6144 / t);
-        let (nq, nkv) = (24 / t, 2 / t);
-        let qn = nq * 2 * HD + 2 * nkv * HD + 640;
-        Dims {
+        Dims::of(super::boot_geom(), tp, rank).expect("the boot geometry shards at tp 1 / 2")
+    }
+
+    /// QW4-WP1: the per-rank dense dims of geometry `g` at `tp` / `rank`.
+    ///
+    /// # Errors
+    /// A `tp` that does not divide a head count, or a head dim other than [`HD`] (the attention
+    /// bodies' instantiation), by name.
+    pub fn of(g: &QwGeom, tp: u32, rank: u32) -> anyhow::Result<Dims> {
+        let r = g.shard(tp).map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(
+            u64::from(g.head_dim) == HD,
+            "Dims::of: head dim {} (the attention bodies are instantiated at {HD})",
+            g.head_dim
+        );
+        let (hk, hv, conv, zn) = (
+            u64::from(r.hk),
+            u64::from(r.hv),
+            u64::from(r.conv),
+            u64::from(r.zn),
+        );
+        let (nq, nkv) = (u64::from(r.nq), u64::from(r.nkv));
+        let qn = nq * 2 * HD + 2 * nkv * HD + u64::from(r.idx_rows);
+        Ok(Dims {
             tp,
             rank,
+            h: u64::from(g.hidden),
+            w: u64::from(g.hc_width()),
+            experts: g.experts,
+            topk: u64::from(g.top_k),
+            inter: u64::from(g.moe_inter),
+            hc_r: u64::from(g.hc_lowrank),
             hk,
             hv,
             conv,
@@ -158,15 +254,16 @@ impl Dims {
             qn,
             v_off: nq * 2 * HD + nkv * HD,
             idx_off: nq * 2 * HD + 2 * nkv * HD,
-            eloc: 512 / tp,
-            e_lo: rank * (512 / tp),
+            eloc: r.eloc,
+            e_lo: rank * r.eloc,
             shared: rank == 0,
             xtp2: false,
             xnv: false,
             xnv_plain: false,
             xmq: false,
             xmq_sh: false,
-        }
+            xtq: false,
+        })
     }
     /// FN150: the dims of the NVFP4 expert records (`--fn-experts-fmt nvfp4`).
     #[must_use]
@@ -191,6 +288,15 @@ impl Dims {
             ..self
         }
     }
+    /// TQD-B: [`Self::experts_macaq_shared`] with the routed experts on tag-4 tqd t4 records.
+    #[must_use]
+    pub fn experts_tqd4(self) -> Dims {
+        assert!(
+            self.xmq && self.xmq_sh,
+            "--fn-experts-fmt tqd4 rides the MACaQ shared expert's route"
+        );
+        Dims { xtq: true, ..self }
+    }
     /// FN152: [`Self::experts_nvfp4`] on FN150's route (FN148's plain cells only): the control.
     #[must_use]
     pub fn experts_nvfp4_plain(self) -> Dims {
@@ -206,7 +312,7 @@ impl Dims {
     pub fn experts_tp2(self) -> Dims {
         assert_eq!(self.tp, 2, "--fn-experts tp2 is a TP=2 form");
         Dims {
-            eloc: 512,
+            eloc: self.experts,
             e_lo: 0,
             shared: true,
             xtp2: true,
@@ -218,7 +324,8 @@ impl Dims {
     #[must_use]
     pub fn mtp_experts(&self) -> (u32, u32, bool) {
         let t = self.tp;
-        (512 / t, self.rank * (512 / t), self.rank == 0)
+        let e = self.experts;
+        (e / t, self.rank * (e / t), self.rank == 0)
     }
     /// FN134: the dims the MTP layer's routed experts run at when they ride the TRUNK's train
     /// (`--fn-mtp-experts slab4`: the seven-launch W4A8 route + grouped GEMMs over the slab's EP
@@ -238,6 +345,7 @@ impl Dims {
             xnv_plain: false,
             xmq: false,
             xmq_sh: false,
+            xtq: false,
             ..self
         }
     }
@@ -253,7 +361,16 @@ impl Dims {
     /// The target's expert intermediate width a rank computes (640 whole, 320 under TP split).
     #[must_use]
     pub fn x_inter(&self) -> u64 {
-        u64::from(self.xshape().inter())
+        // QW4-WP1c: the geometry's intermediate (Flash-Next 640 = `ExpertShape::inter`'s)
+        match self.xshape() {
+            moe::ExpertShape::Whole => self.inter,
+            moe::ExpertShape::TpHalf => self.inter / 2,
+        }
+    }
+    /// QW4-WP1c: query heads a KV head (Flash-Next 12, Qwen4 8).
+    #[must_use]
+    pub fn gqa(&self) -> u32 {
+        (self.nq / self.nkv) as u32
     }
     #[must_use]
     pub fn tps(&self) -> &'static str {
@@ -328,6 +445,49 @@ pub struct T8W {
     /// mixer's `win` / `wproj` / `wout` / `wo` are 0); 0 = FN61d's `w8-decode` (the suffix is read
     /// in the resident merged bf16 record).
     pub sfx: u64,
+    /// I8-TRUNK-B2 (`--fn-trunk w8i-hc8-head`): the rotation signs (f32 [K] of the rank) of the
+    /// merged projection's input (`sg`) and of the out / o projection's (`sgo`); 0 = the e4m3
+    /// trunk (then `w` / `s` / `wo` / `so` are e4m3 + block scales; under i8r they are the
+    /// overlay's preshuffled int8 + f32 row scales).
+    pub sg: u64,
+    pub sgo: u64,
+}
+
+/// I8-TRUNK-B2: the rotated int8 trunk's producer (x * signs -> FWHT-2048 -> int8 1 x 128) and its
+/// iu8 GEMMs (`flashnext_trunk8i`, card oracle `tools/capture/i8tb/i8tb_gate.py`).
+pub const I8R_ROT_Q8: &str = "fn_i8r_rot_q8_g2048";
+pub const I8R_GEMM_N128: &str = "fn_t8i_a8w8_bs128_ldc";
+pub const I8R_GEMM_N64: &str = "fn111i_t8_a8w8_n64_ldc";
+/// I8-TRUNK-B3: the rotation in the consumer's prologue (`flashnext_trunk8i`, card oracle `b3`):
+/// the out / o GEMM, its FN164 mixer-out push twin and the merged in-projection with the bf16
+/// suffix, each at MR 1 / 4 / 8 / 16 staged rows (the LDS a variant takes). <= 16 rows, K 2,048.
+pub const I8R_FUSE_MAX_ROWS: u64 = 16;
+/// I8-TRUNK-B4: families 5 / 7's producer twins write the out / o input's rotated int8 row (codes +
+/// 1 x 128 scales, the last arriving workgroup of the row: `i8r_rot.h`) and the out / o GEMM reads it
+/// with no rotation (`fn111i_t8_p8w8_n64_ldc` / FN164's push twin `fn164i_far_p8w8_n64_h2048`).
+pub const I8R_F5_NR8: &str = "fn86i_gdn_fused_update_nr8_fc_f16s_w4k128v128_ab1";
+pub const I8R_F7_R8: &str = "fn_attnfuse_combine_gate_r8_h256";
+pub const I8R_F1_R8: &str = "fn_gdn_norm_r8_sig_t256";
+/// I8-TRUNK-B6 (`--fn-i8r-rot had128`): the had_128 block-rotation twins (each 16-lane half wave
+/// rotates its own 1 x 128 group in registers: no LDS exchange, no last arriver; `i8r_rot.h`
+/// `rot8_b128`). The rq8 cells are `*_rq8bw8_*` ([`Emitter::i8r_rq`]).
+pub const I8R_ROT_Q8_B128: &str = "fn_i8r_rot_q8_b128";
+pub const I8R_F5_NR8_B128: &str = "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1";
+pub const I8R_F7_R8_B128: &str = "fn_attnfuse_combine_gate_r8b_h256";
+pub const I8R_F1_R8_B128: &str = "fn_gdn_norm_r8b_sig_t256";
+/// I8-TRUNK-B4: the producers' self-resetting arrival counters inside the decode grid barrier's
+/// 256-byte region (zero at rest; the barrier is its first i32): family 5's one i32 at byte 64,
+/// family 7's one a token at bytes 128.. (<= 16 tokens).
+pub const I8R_F5_CTR: u64 = 64;
+pub const I8R_F7_CTR: u64 = 128;
+#[must_use]
+pub fn i8r_mr(m: u64) -> u64 {
+    match m {
+        0..=1 => 1,
+        2..=4 => 4,
+        5..=8 => 8,
+        _ => 16,
+    }
 }
 
 /// One decoder layer's device addresses.
@@ -570,6 +730,12 @@ pub struct PadLaw {
     /// `--fn-pools-layout seq` (`cidx` = `1 + slot x conv`, `sidx` = `1 + slot x gdn + t`);
     /// `None` = FN13's (`slot + 1`, `1 + slot x pool_w + t`).
     pub idx: Option<(u32, u32)>,
+    /// FN183 (`--fn-pools-tail on`): `Some(rows)` = a region holds `rows` snapshot rows and the
+    /// table's entry `t == rows` (the widest verify row's) is the sequence's LIVE row, right below
+    /// snapshot 0 in its region; the batch base sits one row lower, so the live row is `1 + slot x
+    /// gdn` and snapshot `t` is `2 + slot x gdn + t` (slot 0's live row is never the null index 0).
+    /// `None` = every entry a snapshot row (`1 + slot x gdn + t`).
+    pub tail: Option<u32>,
 }
 
 impl PadLaw {
@@ -581,6 +747,7 @@ impl PadLaw {
             live: n,
             pad: None,
             idx: None,
+            tail: None,
         }
     }
     /// The pool slot of batch sequence `s`.
@@ -625,8 +792,8 @@ impl ChunkConsts {
             .iter()
             .enumerate()
             .map(|(i, &p)| {
-                if i as u64 + RING >= u64::from(m) {
-                    p % RING as i64
+                if i as u64 + ring() >= u64::from(m) {
+                    p % ring() as i64
                 } else {
                     -1
                 }
@@ -780,8 +947,19 @@ impl ChunkConsts {
         // FN16: EVERY snapshot of a sequence (stride pool_w, not w): the step resumes from
         // `naccept - 1`, which may be >= w when this step is narrower than the last one's commit
         let pwu = pool_w.max(w) as usize;
+        // FN183: the live-row tail (entry `rows` = the live row, the base one row lower)
         let sidx: Vec<i32> = (0..n * pwu)
-            .map(|r| 1 + ps[r / pwu] * gk + (r % pwu) as i32)
+            .map(|r| {
+                let (q, t) = (ps[r / pwu] * gk, (r % pwu) as u32);
+                match pads.tail {
+                    Some(rows) if t == rows => 1 + q,
+                    Some(rows) => {
+                        debug_assert!(t < rows, "a table entry past the tail's live row");
+                        2 + q + t as i32
+                    }
+                    None => 1 + q + t as i32,
+                }
+            })
             .collect();
         put_table(&mut b, &mut offs, "sidx", &le32(&sidx));
         let na: Vec<i32> = naccept.iter().map(|&x| x as i32).collect();
@@ -799,7 +977,7 @@ impl ChunkConsts {
         let ctx: Vec<i32> = pos.iter().map(|&x| (x + w) as i32).collect();
         put_table(&mut b, &mut offs, "ctx", &le32(&ctx));
         let rslot: Vec<i64> = (0..n * wu)
-            .map(|r| i64::from(row_slot[r]) * RING as i64 + p[r] % RING as i64)
+            .map(|r| i64::from(row_slot[r]) * ring() as i64 + p[r] % ring() as i64)
             .collect();
         put_table(&mut b, &mut offs, "rslot", &le64(&rslot));
         put_block_rows(&mut b, &mut offs, "bt", &ps, nb, bt_nb);
@@ -911,13 +1089,97 @@ pub struct Mq3Region {
     pub base: u64,
     pub rows: u64,
     pub tiles: u64,
+    /// TQD-B: the tqd4 route's part of the region (`--fn-experts-fmt tqd4`; `None` otherwise).
+    pub tqd: Option<Tqd4Region>,
+}
+
+/// TQD-B: the tqd4 route's boot region (inside MACFN3b's `fn.macaq.mq3` allocation, after its
+/// scratch): the layer's gate_up input signs of every layer (`rank<r>/experts.tqs`, 256 B a layer)
+/// and the route's per-layer scratch at the boot's widest MoE block (`rows` tokens): the token int8
+/// rows + sx / sa, the tqd4 item table (`tc_cap` tiles), the down row map + the down rows' sa
+/// (`pcap_cap` route rows). Reused layer after layer on the step's stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tqd4Region {
+    pub tqs: u64,
+    pub xq: u64,
+    pub xs: u64,
+    pub xa: u64,
+    pub tab: u64,
+    pub dnrows: u64,
+    pub sad: u64,
+    pub tc_cap: u64,
+    pub pcap_cap: u64,
+}
+
+impl Tqd4Region {
+    /// The signs side record's bytes (layers x 2,048 bits).
+    #[must_use]
+    pub fn tqs_bytes() -> u64 {
+        u64::from(super::plan::geo_layers()) * 256
+    }
+    fn a(b: u64) -> u64 {
+        b.div_ceil(256) * 256
+    }
+    /// `(tc_cap, pcap_cap)` of a boot whose widest MoE block has `rows` rows (FN4's bounds at tm 1,
+    /// every routed expert local).
+    #[must_use]
+    pub fn caps(rows: u64) -> (u64, u64) {
+        let e = u64::from(geo_experts_tp2());
+        let r = rows * u64::from(super::boot_geom().top_k);
+        let me = e.min(r);
+        (moe_tiles_cap(rows, 1, e), r + 15 * me + cdiv(rows, 16) * 16)
+    }
+    /// The region's bytes for `rows` tokens (the signs first).
+    #[must_use]
+    pub fn bytes(rows: u64) -> u64 {
+        let (tc, pc) = Self::caps(rows);
+        Self::a(Self::tqs_bytes())
+            + Self::a(rows * 2048)
+            + 2 * Self::a(rows * 4)
+            + Self::a(tc * 12)
+            + 2 * Self::a(pc * 4)
+    }
+    /// The region laid out at `base` (the signs at `base`).
+    #[must_use]
+    pub fn at(base: u64, rows: u64) -> Tqd4Region {
+        let (tc_cap, pcap_cap) = Self::caps(rows);
+        let tqs = base;
+        let xq = tqs + Self::a(Self::tqs_bytes());
+        let xs = xq + Self::a(rows * 2048);
+        let xa = xs + Self::a(rows * 4);
+        let tab = xa + Self::a(rows * 4);
+        let dnrows = tab + Self::a(tc_cap * 12);
+        let sad = dnrows + Self::a(pcap_cap * 4);
+        Tqd4Region {
+            tqs,
+            xq,
+            xs,
+            xa,
+            tab,
+            dnrows,
+            sad,
+            tc_cap,
+            pcap_cap,
+        }
+    }
+}
+
+/// TQD-B: the tp2 expert count (every routed expert local), the boot geometry's.
+fn geo_experts_tp2() -> u32 {
+    super::boot_geom().experts
 }
 
 impl Mq3Region {
+    /// QW4-WP1c: the region's hidden = the boot geometry's (Flash-Next 2,560; the `moe_macfn*`
+    /// cells are resolved at the geometry by `QwGeom::resolve_symbol`, refused by name if absent).
+    #[must_use]
+    pub fn h() -> u64 {
+        geo_h()
+    }
     /// The token rows' bytes, 256-aligned.
     #[must_use]
     pub fn q_bytes(rows: u64) -> u64 {
-        (rows * H).div_ceil(256) * 256
+        (rows * Self::h()).div_ceil(256) * 256
     }
     /// The scratch region's bytes for `rows` tokens (the int8 rows, their scales, meta_sh and the
     /// three shared-only tables of `tiles` entries).
@@ -928,8 +1190,11 @@ impl Mq3Region {
             + 256
             + 3 * (tiles * 4).div_ceil(256) * 256
     }
-    /// The tsh side record's bytes (48 layers x 2,560 f32).
-    pub const TSH_BYTES: u64 = 48 * H * 4;
+    /// The tsh side record's bytes (layers x hidden f32; Flash-Next 48 x 2,560).
+    #[must_use]
+    pub fn tsh_bytes() -> u64 {
+        u64::from(super::plan::geo_layers()) * Self::h() * 4
+    }
     /// The shared-only tables' capacity for a boot whose widest MoE block has `rows` rows (the route
     /// cuts the shared expert's rows into 16-row blocks; one tile = at least one block).
     #[must_use]
@@ -1312,6 +1577,12 @@ pub struct Emitter<'d> {
     pub next_shared: u32,
     /// Buffers of layer `tap_layer` recorded for the boundary-law diagnostic (name, addr, bytes).
     pub tap_layer: i32,
+    /// QW4-DFP-A3: the DFlash2 tap copy (rank 0): the attention-side mixer output (`mo.bi`, bf16
+    /// [m, H]) of each `df2spec::TAP_LAYERS` layer into plane i of this buffer ([5][rows][H] bf16;
+    /// rows = `df2_tap_rows`); one `fn119b_copy` a tap layer, counted in `df2_added`.
+    pub df2_tap: Option<u64>,
+    pub df2_tap_rows: u64,
+    pub df2_added: u32,
     /// FN150: also tap the seven-launch train's expert-half buffers (`moe.gu` / `moe.q` /
     /// `moe.sc` / `moe.y`) at `tap_layer` (the engine-path byte test `saber fn150-moe-check`).
     pub tap_moe: bool,
@@ -1321,6 +1592,9 @@ pub struct Emitter<'d> {
     /// FN15b: the GDN conv state's per-slot length `3 + W_max - 1` (3 at SPEC 0: FN13's layout;
     /// `3 + k` under `--fn-mtp k`), for EVERY form (the prefill prep writes entries 0..3 of it).
     pub conv_l: u64,
+    /// FN183: the conv rows' slot stride in window entries (`cs_seq = conv_slot x conv`; ==
+    /// `conv_l` except under the live-row tail's padded slot, `seqpool::conv_slot`).
+    pub conv_slot: u64,
     /// FN19: `--fn-qsa` (the model's sparse law above 2,048 by default; `dense` = the control).
     pub qsa: saber_kernels::fn19::QsaMode,
     /// FN19 (the dump): the last sparse QSA layer's selection `(sel, iq, rows)`: `sel` `[rows, 512]`
@@ -1355,6 +1629,18 @@ pub struct Emitter<'d> {
     /// MACFN9 (`--fn-macaq-prefill wc`): the MACaQ shared-expert route's tm 4 (prefill) cells run
     /// `moe_macfn9`'s cached-W twins (byte-equal); `false` = MACFN5's cells.
     pub macaq_prefill_wc: bool,
+    /// FN-MQFLAT (`--fn-macaq-prefill go`): the same tm 4 cells on `moe_mqflat`'s GLOBAL-addressed twins
+    /// (byte-equal); `false` = MACFN5's cells.
+    pub macaq_prefill_go: bool,
+    /// TQD-G (`--fn-tqd4-prefill tqdg`, the default): the tqd4 route's silu / epi glue on one wave a
+    /// route row (`moe::TQD4_SILU_W8_SYMBOL` / `moe::TQD4_EPI_W8_SYMBOL`, byte-equal); `false` = TQD-B's.
+    pub tqd4_pf_w8: bool,
+    /// TQD-H (`--fn-tqd4-prefill tqdh`, the default): + the tm 4 band's gate_up on
+    /// `moe::tqd4h_pf_symbol` (byte-equal to the `pf` body); `false` = TQD-B's `pf` body.
+    pub tqd4_pf_h: bool,
+    /// TQD-I (`--fn-tqd4-prefill tqdi`): + the tm 4 band's down on `moe::TQD4I_DN_EPI_SYMBOL` (the epi
+    /// pass folded into its epilogue, one launch fewer, byte-equal); `false` = TQD-H's down + epi.
+    pub tqd4_pf_i: bool,
     /// FN30: the device address of this rank's fused-MoE `sync` region ([`moe_sync_bytes`], zeroed
     /// ONCE at boot, outside the arena: the counters are back at zero after every launch); 0 = none
     /// (a fused block then refuses).
@@ -1442,6 +1728,9 @@ pub struct Emitter<'d> {
     /// FN86b: the launches the fusion arm removed from the layer being emitted (the declared
     /// law's count minus these is what the layer emits).
     pub fuse86_saved: u32,
+    /// I8-TRUNK-B3: the launches the rotation-in-the-consumer cells removed from the layer (vs the
+    /// declared unfused W8 chain: 1 at an out / o site off family 1, 2 at a merged projection).
+    pub i8r_saved: u32,
     /// ATTN-OPT-3 family 7: the decode attention's combine left to the gate (its `SABERArgs` blob
     /// and split count), taken by [`Self::qsa_core`]'s family-1 site, which runs the combine + gate +
     /// quant as one launch.
@@ -1476,6 +1765,9 @@ pub struct Emitter<'d> {
     /// FN131 (`--fn-hc-down`): the fp8-mixer decode downs on an added `flashnext_hc131` symbol
     /// (`[0]`) / on the shipped `flashnext_hc8` down of a routed cfg (`[1]`) -- the which-path count.
     pub down131_n: [u64; 2],
+    /// FN179 (`--fn-prefill-hc-down`): the prefill dq downs on an added `flashnext_hc179` symbol
+    /// (`[0]`) / on the shipped `flashnext_hc8p` dq down (`[1]`) -- the which-path count.
+    pub down179_n: [u64; 2],
     /// FN141 (`--fn-k141`): per family (up, t8, router) the launches on an added symbol (`[0]`) /
     /// on the shipped parent at a gated site (`[1]`) -- the which-path count.
     pub k141_n: [[u64; 2]; 3],
@@ -1493,7 +1785,8 @@ pub const PREGATE_ROWS: u64 = 64;
 /// FN47b: the byte offset of (method, layer)'s slot in the capture log.
 #[must_use]
 pub fn pregate_slot(method: u64, layer: u64) -> u64 {
-    (method * 48 + layer) * PREGATE_ROWS * 512 * 2
+    let g = super::boot_geom();
+    (method * u64::from(g.layers) + layer) * PREGATE_ROWS * u64::from(g.experts) * 2
 }
 
 /// FN30: the fused MoE back half's `sync` region: ONE slot per step row count `T` in
@@ -1651,9 +1944,9 @@ impl GlueSeeds {
         self.zero.reset();
         self.ones.reset();
         self.spill = None;
-        self.ids_stride = if self.idlog { m * 40 } else { 0 };
+        self.ids_stride = if self.idlog { m * rid_w() } else { 0 };
         if self.ids_stride > 0 {
-            let ids = u64::from(super::plan::LAYERS) * self.ids_stride;
+            let ids = u64::from(super::plan::geo_layers()) * self.ids_stride;
             if ids > self.zero.cap && !self.strict {
                 self.ids_stride = 0;
             } else {
@@ -1827,10 +2120,64 @@ pub fn shared_split_symbol(bt: &moe::BackTrain) -> String {
     format!("moe_back_ss_gu{}_dn{}_p1", bt.gu_ks, bt.dn_ks)
 }
 
+/// QW4-WP1c: the symbol a non-Flash-Next geometry launches for the Flash-Next parent `parent`:
+/// a tokenless MoE parent's listed twin (`qw4::MOE_EXTRAS`, WP2a2), a tokenless glue / draft
+/// parent's (`qw4::glue_symbol`, WP2a3; refused at a hidden without a body), else the token
+/// re-spelling (`QwGeom::resolve_symbol`). Never the parent's body where a twin is owed.
+///
+/// # Errors
+/// The wanted symbol, by name, when the prebuilt set lacks it.
+pub fn qw4_symbol(g: &QwGeom, parent: &str, has: impl Fn(&str) -> bool) -> anyhow::Result<String> {
+    use saber_kernels::qw4;
+    if let Some(x) = qw4::MOE_EXTRAS.iter().find(|x| x.parent == parent) {
+        ensure!(
+            has(x.symbol),
+            "{}: no MoE twin {} (of {parent}) in the prebuilt set",
+            g.family.model_type(),
+            x.symbol
+        );
+        return Ok(x.symbol.to_string());
+    }
+    // QW4-WP6e: FN164's push GEMV (`fn164_far_<cell>` / `fn164_delay`) at the geometry's hidden
+    // (`qw4::t8far_symbol`: the `_h2048` twin at 2048; refused by name at a hidden without a body)
+    if qw4::wp2d_twins().any(|e| e.plugin == "flashnext_t8far_h2048" && e.parent == parent) {
+        let far = qw4::t8far_symbol(parent, g.hidden).with_context(|| {
+            format!(
+                "{}: FN164's {parent} has no body at hidden {}",
+                g.family.model_type(),
+                g.hidden
+            )
+        })?;
+        ensure!(
+            has(far),
+            "{}: no t8far twin {far} (of {parent}) in the prebuilt set",
+            g.family.model_type()
+        );
+        return Ok(far.to_string());
+    }
+    let glue = qw4::glue_symbol(parent, g.hidden).with_context(|| {
+        format!(
+            "{}: the glue parent {parent} has no body at hidden {}",
+            g.family.model_type(),
+            g.hidden
+        )
+    })?;
+    if glue != parent {
+        ensure!(
+            has(glue),
+            "{}: no glue twin {glue} (of {parent}) in the prebuilt set",
+            g.family.model_type()
+        );
+        return Ok(glue.to_string());
+    }
+    g.resolve_symbol(parent, has)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// FN4's static tile bound of a route over `m` tokens at `tm` blocks a tile (`tiles_cap`).
 #[must_use]
 pub fn moe_tiles_cap(m: u64, tm: u64, eloc: u64) -> u64 {
-    let r = m * 10;
+    let r = m * u64::from(super::boot_geom().top_k);
     let me = eloc.min(r);
     me + r / (16 * tm) + 1 + cdiv(m, 16).div_ceil(tm)
 }
@@ -1900,6 +2247,8 @@ pub struct F5Tail {
     pub nrm: u64,
     pub q8: u64,
     pub s8: u64,
+    /// I8-TRUNK-B4: (signs, counter) -- the twin writing the rotated int8 row into q8 / s8.
+    pub i8: Option<(u64, u64)>,
 }
 pub const FUSED_MAX_WG: u64 = 32;
 
@@ -1933,12 +2282,16 @@ impl<'d> Emitter<'d> {
             state_f32: false,
             next_shared: 0,
             tap_layer: -1,
+            df2_tap: None,
+            df2_tap_rows: 0,
+            df2_added: 0,
             tap_moe: false,
             kv_table: 0,
             kv_ls: 0,
             taps: Vec::new(),
             declc_as_pair: 0,
             conv_l: 3,
+            conv_slot: 3,
             qsa: saber_kernels::fn19::QsaMode::default(),
             qsa_sel: None,
             vclass: VerifyClass::default(),
@@ -1950,6 +2303,10 @@ impl<'d> Emitter<'d> {
             moe_train: MoeTrain::default(),
             macaq_back: None,
             macaq_prefill_wc: false,
+            macaq_prefill_go: false,
+            tqd4_pf_w8: true,
+            tqd4_pf_h: true,
+            tqd4_pf_i: false,
             moe_sync: 0,
             shared_split: 0,
             glue: None,
@@ -1977,6 +2334,7 @@ impl<'d> Emitter<'d> {
             fuse86: rules.hc.fuse86,
             fuse86_n: [[0; 2]; 10],
             fuse86_saved: 0,
+            i8r_saved: 0,
             f7_pending: None,
             tiles111: rules.hc.tiles111,
             tiles111_n: [[0; 2]; 3],
@@ -1989,6 +2347,7 @@ impl<'d> Emitter<'d> {
             pf124_n: [0; 2],
             sel128_n: [[0; 2]; 3],
             down131_n: [0; 2],
+            down179_n: [0; 2],
             k141_n: [[0; 2]; 3],
             route163_n: [[0; 2]; 2],
             pf124_twins: 0,
@@ -2074,7 +2433,7 @@ impl<'d> Emitter<'d> {
     /// `kv8_mtp`).
     #[must_use]
     pub fn kv8_here(&self) -> bool {
-        if self.layer == 48 {
+        if self.layer == super::plan::geo_layers() as i32 {
             self.kv8_mtp
         } else {
             self.kv8
@@ -2117,7 +2476,7 @@ impl<'d> Emitter<'d> {
         let kb = u64::from(super::kvwire::KBTR);
         // FN68d: the MTP layer in its own one-layer tier reads ITS table (layer 0 of it); the
         // step constants' append slots / per-row tables keep the 13-layer layout (row 12)
-        let table = if self.layer == 48 && self.kv_mtp_table != 0 {
+        let table = if self.layer == super::plan::geo_layers() as i32 && self.kv_mtp_table != 0 {
             self.kv_mtp_table + cc.kv_row0
         } else {
             self.kv_table + tl * self.kv_ls + cc.kv_row0
@@ -2142,6 +2501,17 @@ impl<'d> Emitter<'d> {
         args: Vec<Arg>,
         group: Group,
     ) -> anyhow::Result<()> {
+        // QW4-WP1c: a shape-specialised symbol at the boot geometry (`QwGeom::resolve_symbol`):
+        // the parent itself on Flash-Next; elsewhere its twin, refused BY NAME when the prebuilt
+        // set lacks it -- never the parent's body
+        let g = super::boot_geom();
+        let twin;
+        let sym = if g.is_flashnext() {
+            sym
+        } else {
+            twin = qw4_symbol(g, sym, |s| self.d.get(s).is_ok())?;
+            twin.as_str()
+        };
         let (plugin, _) = self.d.get(sym)?;
         let img = self.d.pack(sym, &args)?;
         self.recs.push(Rec {
@@ -2188,7 +2558,7 @@ impl<'d> Emitter<'d> {
     fn glue_ids(&mut self, bytes: u64) -> Option<u64> {
         let l = u64::try_from(self.layer).ok()?;
         let g = self.glue.as_ref().filter(|g| g.on && g.ids_stride > 0)?;
-        (l < u64::from(super::plan::LAYERS) && bytes == g.ids_stride)
+        (l < u64::from(super::plan::geo_layers()) && bytes == g.ids_stride)
             .then(|| g.zero.base + l * g.ids_stride)
     }
 
@@ -2304,8 +2674,10 @@ impl<'d> Emitter<'d> {
     /// FN47b: one capture router GEMM (`w` on the `[m, H]` bf16 stream `a` into `c`), counted as
     /// a capture launch, not a forward one.
     fn pregate_gemm(&mut self, a: u64, w: u64, c: u64, m: u64) -> anyhow::Result<()> {
+        let geo_h = self.dims.h;
         let n0 = self.emitted;
-        self.gemm("moe.router", a, w, c, m, 512, H, Group::Moe)?;
+        let e = u64::from(self.dims.experts);
+        self.gemm("moe.router", a, w, c, m, e, geo_h, Group::Moe)?;
         let d = self.emitted - n0;
         self.emitted = n0;
         self.pregate_launches += u64::from(d);
@@ -2473,6 +2845,206 @@ impl<'d> Emitter<'d> {
         self.w8_gemm_q(q, s, w, ws, c, m, n, k, ldc, g)
     }
 
+    /// I8-TRUNK-B2: the rotated int8 trunk GEMM -- `a` (bf16 [m, k], unrotated) x signs ->
+    /// FWHT-2048 -> int8 1 x 128 (`fn_i8r_rot_q8_g2048`, its own launch this round), then the iu8
+    /// GEMM on the overlay's int8 rows (BN 64 at N <= 2,048, else BN 128). 2 launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i8r_gemm(
+        &mut self,
+        a: u64,
+        w: u64,
+        ws: u64,
+        sg: u64,
+        c: u64,
+        m: u64,
+        n: u64,
+        k: u64,
+        ldc: u64,
+        g: Group,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            sg != 0 && k % 2048 == 0 && n % 64 == 0,
+            "i8r GEMM {m} x {n} x {k}: signs + K in 2,048 blocks + N in 64 tiles"
+        );
+        let (q, s) = (self.s(m * k)?, self.s(m * (k / 128) * 4)?);
+        let mi = |x: u64| Arg::I(x as i32);
+        self.run(
+            self.i8r_sym(I8R_ROT_Q8, I8R_ROT_Q8_B128),
+            [k / 2048, m, 1],
+            256,
+            vec![
+                Arg::P(a),
+                Arg::P(sg),
+                Arg::P(q),
+                Arg::P(s),
+                Arg::P(0),
+                mi(k),
+            ],
+            g,
+        )?;
+        let (sym, bn) = if n <= 2048 || n % 128 != 0 {
+            (I8R_GEMM_N64, 64)
+        } else {
+            (I8R_GEMM_N128, 128)
+        };
+        self.run(
+            sym,
+            [n / bn, cdiv(m, 16), 1],
+            128,
+            vec![
+                Arg::P(q),
+                Arg::P(w),
+                Arg::P(s),
+                Arg::P(ws),
+                Arg::P(c),
+                mi(m),
+                mi(n),
+                mi(k),
+                mi(ldc),
+            ],
+            g,
+        )
+    }
+
+    /// I8-TRUNK-B6: the rq8 cells' rotation token (`rq8w8` had_2048, `rq8bw8` had_128 block).
+    #[must_use]
+    pub fn i8r_rq(&self) -> &'static str {
+        if self.rules.hc.i8r_b128 {
+            "rq8bw8"
+        } else {
+            "rq8w8"
+        }
+    }
+
+    /// I8-TRUNK-B6: `b128` when the had_128 block twins serve, else `h2048` (the B2..B5 symbol).
+    #[must_use]
+    pub fn i8r_sym(&self, h2048: &'static str, b128: &'static str) -> &'static str {
+        if self.rules.hc.i8r_b128 {
+            b128
+        } else {
+            h2048
+        }
+    }
+
+    /// I8-TRUNK-B3: whether the rotation-in-the-consumer cells serve an `m x n x k` trunk GEMM.
+    #[must_use]
+    pub fn i8r_fuses(m: u64, n: u64, k: u64) -> bool {
+        (1..=I8R_FUSE_MAX_ROWS).contains(&m) && k == 2048 && n % 64 == 0
+    }
+
+    /// I8-TRUNK-B3: family 1 / 5 / 7's producer sites run under i8r only where the out / o GEMM
+    /// takes the producer's bf16 row in one launch (<= 16 rows); past that B2's unfused chain.
+    #[must_use]
+    pub fn i8r_f1_ok(&self, m: u64) -> bool {
+        !self.rules.hc.i8r || m <= I8R_FUSE_MAX_ROWS
+    }
+
+    /// I8-TRUNK-B3: the rotated int8 out / o projection of the UNROTATED bf16 row `a` -- at <= 16
+    /// rows ONE launch (`fn111i_t8_rq8w8_n64_m<MR>_ldc`, or FN164's push twin
+    /// `fn164i_far_rq8w8_n64_m<MR>_h2048` when the layer's mixer-out reduce rides it), else B2's
+    /// rotation + GEMM. `count`: the site is off family 1 (the declared chain's quant launch is
+    /// the one this removes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn i8r_out(
+        &mut self,
+        a: u64,
+        t: &T8W,
+        c: u64,
+        m: u64,
+        n: u64,
+        k: u64,
+        count: bool,
+    ) -> anyhow::Result<()> {
+        let geo_h = self.dims.h;
+        if !Self::i8r_fuses(m, n, k) {
+            ensure!(
+                self.mix_next.is_none(),
+                "I8-TRUNK-B3: the mixer-out push at {m} x {n} x {k} has no rotated twin"
+            );
+            return self.i8r_gemm(a, t.wo, t.so, t.sgo, c, m, n, k, n, Group::Proj);
+        }
+        let mi = |x: u64| Arg::I(x as i32);
+        let mut args = vec![
+            Arg::P(a),
+            Arg::P(t.sgo),
+            Arg::P(t.wo),
+            Arg::P(t.so),
+            Arg::P(c),
+            mi(m),
+            mi(n),
+            mi(k),
+            mi(n),
+        ];
+        let mr = i8r_mr(m);
+        let sym = if n == geo_h && self.mix_next.is_some() {
+            ensure!(
+                geo_h == 2048,
+                "I8-TRUNK-B3: the push twin is built at H 2,048"
+            );
+            let ch = self.mix_next.take().context("FN164: the channel")?;
+            let red = self.s(m * geo_h * 2)?;
+            args.push(Arg::Blob(ch.blob(red)));
+            self.mix_red = Some(red);
+            self.ar_mix += 1;
+            format!("fn164i_far_{}_n64_m{mr}_h2048", self.i8r_rq())
+        } else {
+            format!("fn111i_t8_{}_n64_m{mr}_ldc", self.i8r_rq())
+        };
+        if count {
+            self.i8r_saved += 1;
+        }
+        self.run(&sym, [n / 64, cdiv(m, 16), 1], 128, args, Group::Proj)
+    }
+
+    /// I8-TRUNK-B4: the rotated int8 out / o projection of a producer twin's rotated int8 row
+    /// (`q` codes `m x k`, `qs` f32 1 x 128 scales) -- ONE launch, no rotation in the GEMM
+    /// (`fn111i_t8_p8w8_n64_ldc`, or FN164's push twin `fn164i_far_p8w8_n64_h2048` when the
+    /// layer's mixer-out reduce rides it). Only where [`Self::i8r_fuses`] holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i8r_out_p(
+        &mut self,
+        q: u64,
+        qs: u64,
+        t: &T8W,
+        c: u64,
+        m: u64,
+        n: u64,
+        k: u64,
+    ) -> anyhow::Result<()> {
+        let geo_h = self.dims.h;
+        ensure!(
+            Self::i8r_fuses(m, n, k),
+            "I8-TRUNK-B4: the plain int8 out / o cell at {m} x {n} x {k}"
+        );
+        let mi = |x: u64| Arg::I(x as i32);
+        let mut args = vec![
+            Arg::P(q),
+            Arg::P(qs),
+            Arg::P(t.wo),
+            Arg::P(t.so),
+            Arg::P(c),
+            mi(m),
+            mi(n),
+            mi(k),
+            mi(n),
+        ];
+        let sym = if n == geo_h && self.mix_next.is_some() {
+            ensure!(
+                geo_h == 2048,
+                "I8-TRUNK-B4: the push twin is built at H 2,048"
+            );
+            let ch = self.mix_next.take().context("FN164: the channel")?;
+            let red = self.s(m * geo_h * 2)?;
+            args.push(Arg::Blob(ch.blob(red)));
+            self.mix_red = Some(red);
+            self.ar_mix += 1;
+            "fn164i_far_p8w8_n64_h2048"
+        } else {
+            "fn111i_t8_p8w8_n64_ldc"
+        };
+        self.run(sym, [n / 64, cdiv(m, 16), 1], 128, args, Group::Proj)
+    }
+
     /// FN86b: the W8 GEMM of [`Self::w8_gemm`] on an activation a fused producer already
     /// quantised (`q` e4m3 `m x k`, `s` the fp32 scales a 128 group) -- the GEMM launch alone.
     #[allow(clippy::too_many_arguments)]
@@ -2539,7 +3111,8 @@ impl<'d> Emitter<'d> {
         ldc: u64,
         args: &mut Vec<Arg>,
     ) -> anyhow::Result<String> {
-        if n != H || ldc != H || self.mix_next.is_none() {
+        let geo_h = self.dims.h;
+        if n != geo_h || ldc != geo_h || self.mix_next.is_none() {
             return Ok(sym.to_string());
         }
         let ch = self.mix_next.take().context("FN164: the channel")?;
@@ -2550,7 +3123,7 @@ impl<'d> Emitter<'d> {
             args.len() == 9,
             "--fn-mixer-ar-push: {sym} takes the ldc signature"
         );
-        let red = self.s(m * H * 2)?;
+        let red = self.s(m * geo_h * 2)?;
         args.push(Arg::Blob(ch.blob(red)));
         self.mix_red = Some(red);
         self.ar_mix += 1;
@@ -2614,6 +3187,7 @@ impl<'d> Emitter<'d> {
         cc.decode
             && self.t8_cur.is_some()
             && self.fuse86 & f86::F1 != 0
+            && self.i8r_f1_ok(u64::from(cc.m))
             && self.rules.kernels.attn_gate_bf16 == f86::ATTN_GATE
             && self.fuse86_site(f86::F7)
     }
@@ -2633,12 +3207,18 @@ impl<'d> Emitter<'d> {
     /// FN61e's d2w4 / d4w4 tiles; the m16 cell (t1 off) and prefill tiles have none.
     #[must_use]
     pub fn mix_cell_fuses(&self, m: u64) -> bool {
+        let geo_h = self.dims.h;
         use saber_kernels::flashnext::tiles111 as t111;
+        // I8-TRUNK-B3: the rotated iu8 out / o GEMM's push twin (`fn164i_far_rq8w8_n64_m*_h2048`)
+        // at <= 16 rows and H 2,048; past them the standalone reduce (B2's chain)
+        if self.rules.hc.i8r {
+            return (1..=I8R_FUSE_MAX_ROWS).contains(&m) && geo_h == 2048;
+        }
         match m {
             0 => false,
-            1..=16 => self.tiles111 & t111::T1 != 0 && H <= t111::T1_MAX_N && H % 64 == 0,
+            1..=16 => self.tiles111 & t111::T1 != 0 && geo_h <= t111::T1_MAX_N && geo_h % 64 == 0,
             17..=64 => matches!(
-                t8_cell(m, H, H).0,
+                t8_cell(m, geo_h, geo_h).0,
                 "fn_t8p_a8w8_d2w4_ldc" | "fn_t8p_a8w8_d4w4_ldc"
             ),
             _ => false,
@@ -2680,6 +3260,47 @@ impl<'d> Emitter<'d> {
         ldc: u64,
     ) -> anyhow::Result<()> {
         use saber_kernels::fn50;
+        if self.rules.hc.i8r && Self::i8r_fuses(m, n8, k) {
+            // I8-TRUNK-B3: ONE launch -- the rotated iu8 prefix (the rotation in its prologue) +
+            // family 4's bf16 suffix on the UNROTATED row (2 launches under the declared 3)
+            let mi = |x: u64| Arg::I(x as i32);
+            self.i8r_saved += 2;
+            // I8-TRUNK-B7: under had128 the in-staging BN-128 cell (same bytes as B6's rq8bw8 cell)
+            let (sym, bn) = if self.rules.hc.i8r_s128 && n8 % 128 == 0 {
+                (format!("fn86i_t8_rq8gw8_sfx_n128_m{}_ldc", i8r_mr(m)), 128)
+            } else {
+                (
+                    format!("fn86i_t8_{}_sfx_m{}_ldc", self.i8r_rq(), i8r_mr(m)),
+                    64,
+                )
+            };
+            return self.run(
+                &sym,
+                [n8 / bn + cdiv(ns, 64), cdiv(m, 16), 1],
+                128,
+                vec![
+                    Arg::P(a),
+                    Arg::P(t.sg),
+                    Arg::P(t.w),
+                    Arg::P(t.s),
+                    Arg::P(o),
+                    mi(m),
+                    mi(n8),
+                    mi(k),
+                    mi(ldc),
+                    mi(n8 / bn),
+                    Arg::P(sfx),
+                    Arg::P(o + n8 * 2),
+                    mi(ns),
+                ],
+                Group::Proj,
+            );
+        }
+        if self.rules.hc.i8r {
+            // I8-TRUNK-B2: the prefix rotated int8, the bf16 suffix on the UNROTATED row
+            self.i8r_gemm(a, t.w, t.s, t.sg, o, m, n8, k, ldc, Group::Proj)?;
+            return self.bgemm_ldc(a, sfx, o + n8 * 2, m, ns, k, ldc, Group::Proj);
+        }
         if !self.fuse86_site(saber_kernels::flashnext::fuse86::F4) {
             self.w8_gemm(a, t.w, t.s, o, m, n8, k, ldc, Group::Proj)?;
             return self.bgemm_ldc(a, sfx, o + n8 * 2, m, ns, k, ldc, Group::Proj);
@@ -2795,6 +3416,10 @@ impl<'d> Emitter<'d> {
         no_pre: bool,
     ) -> (bool, bool) {
         use saber_kernels::flashnext::prefill122 as p122;
+        // I8-CENSUS: every geometry takes the dq route -- `fn122_hc8_dequant` is (rows, cols, g)
+        // generic and the dequant is sized from the boot geometry (`hc8_dequant`'s callers: rank x
+        // width, `hc8::group`); Qwen4's qb down / p4s up are its `_qw4` objects' (QW4-WP1c had
+        // kept the fp8 mix off Flash-Next while the dequant was written at rank 320 / group 80)
         if self.rules.hc.prefill122 & p122::DQ == 0
             || m < u64::from(p122::dq_min_rows(self.rules.hc.prefill122))
             || p.sps != 1
@@ -2817,6 +3442,20 @@ impl<'d> Emitter<'d> {
             p.down.threads = 32 * waves;
             p.down_counters = blocks * groups;
             self.pf122_dq[0] += 1;
+            // FN179 (`--fn-prefill-hc-down lean`): the lean twin (64-row blocks, sps 1, the
+            // parent's arguments and grid x / z; byte-equal) -- counted at every dq down
+            use saber_kernels::flashnext::down179 as d179;
+            if let Some(new) = d179::route(&p.down.symbol, p.sps) {
+                let on = self.rules.hc.down179 & d179::LEAN != 0;
+                self.down179_n[usize::from(!on)] += 1;
+                if on {
+                    let blocks = (m as u32).div_ceil(16 * d179::MF);
+                    p.down.symbol = new;
+                    p.down.grid = [p.down.grid[0], blocks, 1];
+                    p.down.threads = 32 * d179::WAVES;
+                    p.down_counters = blocks;
+                }
+            }
         }
         let up = p.up.symbol.ends_with(&format!("_v2_{}", p122::DQ_UP_CFG));
         if up {
@@ -2865,6 +3504,7 @@ impl<'d> Emitter<'d> {
         carry: bool,
         pre: Option<HcPre>,
     ) -> anyhow::Result<MixOutBufs> {
+        let (geo_h, geo_w) = (self.dims.h, self.dims.w);
         let mut p = self
             .rules
             .mix_plan_at(mode, out, self.rm(m) as u32, m as u32)?;
@@ -2923,11 +3563,11 @@ impl<'d> Emitter<'d> {
             (None, true) => {
                 let slot = (self.layer.max(0) as usize) % 2;
                 (
-                    self.arena.carry[slot].take(m * W * 2)?,
+                    self.arena.carry[slot].take(m * geo_w * 2)?,
                     self.arena.carry[slot].take(m * 4 * 2)?,
                 )
             }
-            (None, false) => (self.s(m * W * 2)?, self.s(m * 4 * 2)?),
+            (None, false) => (self.s(m * geo_w * 2)?, self.s(m * 4 * 2)?),
         };
         let part = self.s(p.part_bytes)?;
         let rr = match pre {
@@ -2939,8 +3579,8 @@ impl<'d> Emitter<'d> {
             None => (src, blk),
         };
         let cnta = self.z(u64::from(p.down_counters) * 4)?;
-        let lora = self.s(m * 320 * 2)?;
-        let bi = self.s(m * H * 2)?;
+        let lora = self.s(m * self.dims.hc_r * 2)?;
+        let bi = self.s(m * geo_h * 2)?;
         let (q8, scale, amax, cntb) = if out == MixOut::Bf16 {
             (0, 0, 0, 0)
         } else {
@@ -2954,12 +3594,19 @@ impl<'d> Emitter<'d> {
         let fin = mode == MixMode::Final;
         // FN122c: the mix's fp8 matrices as bf16, once (each launch = bf16(code x scale))
         let wdown = if dq_down {
-            self.hc8_dequant(hc.wdown, 320, W as u32, 128)?
+            let r = self.dims.hc_r as usize;
+            self.hc8_dequant(
+                hc.wdown,
+                r as u32,
+                geo_w as u32,
+                super::hc8::group(geo_w as usize) as u32,
+            )?
         } else {
             hc.wdown
         };
         let wup = if dq_up {
-            self.hc8_dequant(hc.wup, W as u32, 320, 80)?
+            let r = self.dims.hc_r as usize;
+            self.hc8_dequant(hc.wup, geo_w as u32, r as u32, super::hc8::group(r) as u32)?
         } else {
             hc.wup
         };
@@ -3069,11 +3716,12 @@ impl<'d> Emitter<'d> {
 
     /// The materialized residual (capture only): `bf16(res + blk * 2 sigmoid(inj / 4))`.
     pub fn materialize(&mut self, p: &Pending, m: u64, out: u64) -> anyhow::Result<()> {
+        let geo_w = self.dims.w;
         let was = self.capture;
         self.capture = true;
         let r = self.run(
             "fn_hc_combine",
-            [cdiv(m * W / 8, 256), 1, 1],
+            [cdiv(m * geo_w / 8, 256), 1, 1],
             256,
             vec![
                 Arg::P(p.hid),
@@ -3097,6 +3745,7 @@ impl<'d> Emitter<'d> {
         st: &LayerState,
         cc: &ChunkConsts,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MixerW::Gdn {
             win,
             conv,
@@ -3118,8 +3767,12 @@ impl<'d> Emitter<'d> {
             let pre = dm.conv + dm.zn;
             ensure!(t.n == pre, "W8 in_proj rows {} vs {pre}", t.n);
             // FN86b family 4: quant + suffix in one launch when on
-            let sfx = if t.sfx != 0 { t.sfx } else { win + pre * H * 2 };
-            self.w8_merged(bi, &t, sfx, o, m, pre, gn - pre, H, gn)?;
+            let sfx = if t.sfx != 0 {
+                t.sfx
+            } else {
+                win + pre * geo_h * 2
+            };
+            self.w8_merged(bi, &t, sfx, o, m, pre, gn - pre, geo_h, gn)?;
         } else {
             self.gemm(
                 &format!("gdn.in_proj.{}", dm.tps()),
@@ -3128,7 +3781,7 @@ impl<'d> Emitter<'d> {
                 o,
                 m,
                 gn,
-                H,
+                geo_h,
                 Group::Proj,
             )?;
         }
@@ -3155,7 +3808,13 @@ impl<'d> Emitter<'d> {
             && self.rules.kernels.gdn_norm_bf16_sigmoid
                 == saber_kernels::flashnext::fuse86::GDN_NORM
             && self.fuse86 & saber_kernels::flashnext::fuse86::F1 != 0
+            && self.i8r_f1_ok(m)
             && self.gdn_decode_fc(m, cc)
+            // I8-TRUNK-B4: only the FUSED update has the rotated-int8 twin; past FUSED_MAX_ITEMS
+            // (the recurrent body) the arm leaves the row to family 1's twin
+            && !(self.rules.hc.i8r
+                && Self::i8r_fuses(m, geo_h, dm.zn)
+                && self.rm(m) * hv > FUSED_MAX_ITEMS)
             && self.fuse86_site(saber_kernels::flashnext::fuse86::F5);
         let f5bufs = if f5 {
             ensure!(
@@ -3164,12 +3823,17 @@ impl<'d> Emitter<'d> {
                 dm.zn
             );
             let nrm = self.s(m * dm.zn * 2)?;
-            let out = self.s(m * H * 2)?;
+            let out = self.s(m * geo_h * 2)?;
             let (q8, s8) = (self.s(m * dm.zn)?, self.s(m * (dm.zn / 128) * 4)?);
             Some((nrm, out, q8, s8))
         } else {
             None
         };
+        // I8-TRUNK-B4: family 5's twin writes the out_proj's rotated int8 row
+        let i8r_f5 = self
+            .t8_cur
+            .filter(|_| self.rules.hc.i8r && Self::i8r_fuses(m, geo_h, dm.zn))
+            .map(|t| (t.sgo, cc.bar + I8R_F5_CTR));
         if cc.decode {
             let nq = f5bufs.map(|(nrm, _, q8, s8)| F5Tail {
                 z: o + 2 * dm.conv,
@@ -3178,6 +3842,7 @@ impl<'d> Emitter<'d> {
                 nrm,
                 q8,
                 s8,
+                i8: i8r_f5,
             });
             self.gdn_decode(mx, o, q, k, v, core, m, st, cc, nq)?;
         } else {
@@ -3191,7 +3856,7 @@ impl<'d> Emitter<'d> {
                     Arg::P(conv),
                     Arg::P(0),
                     Arg::P(st.cst),
-                    l(self.conv_l * dm.conv),
+                    l(self.conv_slot * dm.conv),
                     l(self.conv_l),
                     l(1),
                     Arg::P(cc.zero1),
@@ -3215,8 +3880,15 @@ impl<'d> Emitter<'d> {
                 ],
                 Group::Core,
             )?;
+            // QW4-WP6: the solve's v heads a k head (R = H / Hg) is its template (Flash-Next 48 / 16 =
+            // 3; Qwen4 32 / 16 = 2): the symbol at the geometry's ratio
+            ensure!(
+                hk > 0 && hv % hk == 0 && [1, 2, 3, 4, 6, 8].contains(&(hv / hk)),
+                "the GDN solve has no body at {hv} v heads over {hk} k heads"
+            );
+            let kkt = format!("saber_gdn_kkt_solve_k128_c64_r{}", hv / hk);
             self.run(
-                "saber_gdn_kkt_solve_k128_c64_r3",
+                &kkt,
                 [nch, hk, 1],
                 128,
                 vec![
@@ -3267,7 +3939,7 @@ impl<'d> Emitter<'d> {
             if self.layer == self.tap_layer {
                 let sb = if self.state_f32 { 4 } else { 2 };
                 for (n, a_, b_) in [
-                    ("bi", bi, m * H * 2),
+                    ("bi", bi, m * geo_h * 2),
                     ("inproj", o, m * gn * 2),
                     ("q", q, m * hk * 128 * 2),
                     ("k", k, m * hk * 128 * 2),
@@ -3291,6 +3963,7 @@ impl<'d> Emitter<'d> {
         // bf16 output still stored; the arena takes nrm, out, q, s in the chain's order)
         if let Some(t) = self.t8_cur.filter(|_| {
             self.rules.kernels.gdn_norm_bf16_sigmoid == saber_kernels::flashnext::fuse86::GDN_NORM
+                && self.i8r_f1_ok(m)
         }) {
             if self.fuse86_site(saber_kernels::flashnext::fuse86::F1) {
                 ensure!(
@@ -3298,11 +3971,36 @@ impl<'d> Emitter<'d> {
                     "family 1: the norm's N {} in 128 groups of <= 5 x 256 lanes",
                     dm.zn
                 );
+                let f1_r8 = self.rules.hc.i8r && Self::i8r_fuses(m, geo_h, dm.zn);
                 let (out, q8, s8) = match f5bufs {
                     // FN86c family 5: the update's tail wrote nrm, q8, s8
                     Some((_, out, q8, s8)) => (out, q8, s8),
+                    None if f1_r8 => {
+                        // I8-TRUNK-B4: family 1's twin writes the rotated int8 row into q8 / s8
+                        let out = self.s(m * geo_h * 2)?;
+                        let (q8, s8) = (self.s(m * dm.zn)?, self.s(m * (dm.zn / 128) * 4)?);
+                        self.run(
+                            self.i8r_sym(I8R_F1_R8, I8R_F1_R8_B128),
+                            [m, 1, 1],
+                            256,
+                            vec![
+                                Arg::P(core),
+                                Arg::P(o + 2 * dm.conv),
+                                l(zs),
+                                Arg::P(nw),
+                                Arg::P(nrm),
+                                Arg::P(q8),
+                                Arg::P(s8),
+                                Arg::I(dm.zn as i32),
+                                Arg::F(EPS),
+                                Arg::P(t.sgo),
+                            ],
+                            Group::Core,
+                        )?;
+                        (out, q8, s8)
+                    }
                     None => {
-                        let out = self.s(m * H * 2)?;
+                        let out = self.s(m * geo_h * 2)?;
                         let (q8, s8) = (self.s(m * dm.zn)?, self.s(m * (dm.zn / 128) * 4)?);
                         self.run(
                             saber_kernels::flashnext::fuse86::GDN_NORM_Q8,
@@ -3324,11 +4022,20 @@ impl<'d> Emitter<'d> {
                         (out, q8, s8)
                     }
                 };
-                self.w8_gemm_q(q8, s8, t.wo, t.so, out, m, H, dm.zn, H, Group::Proj)?;
+                if f1_r8 {
+                    // I8-TRUNK-B4: family 5's / family 1's twin wrote the rotated int8 row into q8 / s8
+                    self.i8r_out_p(q8, s8, &t, out, m, geo_h, dm.zn)?;
+                } else if self.rules.hc.i8r {
+                    // I8-TRUNK-B3: the producer's bf16 row, rotated in the GEMM's prologue
+                    let _ = (q8, s8);
+                    self.i8r_out(nrm, &t, out, m, geo_h, dm.zn, false)?;
+                } else {
+                    self.w8_gemm_q(q8, s8, t.wo, t.so, out, m, geo_h, dm.zn, geo_h, Group::Proj)?;
+                }
                 self.df_fold(r0)?;
                 if self.layer == self.tap_layer {
                     self.taps.push(("nrm".into(), nrm, m * dm.zn * 2));
-                    self.taps.push(("out".into(), out, m * H * 2));
+                    self.taps.push(("out".into(), out, m * geo_h * 2));
                 }
                 return Ok(out);
             }
@@ -3349,9 +4056,11 @@ impl<'d> Emitter<'d> {
             ],
             Group::Core,
         )?;
-        let out = self.s(m * H * 2)?;
-        if let Some(t) = self.t8_cur {
-            self.w8_gemm(nrm, t.wo, t.so, out, m, H, dm.zn, H, Group::Proj)?;
+        let out = self.s(m * geo_h * 2)?;
+        if let Some(t) = self.t8_cur.filter(|_| self.rules.hc.i8r) {
+            self.i8r_out(nrm, &t, out, m, geo_h, dm.zn, true)?;
+        } else if let Some(t) = self.t8_cur {
+            self.w8_gemm(nrm, t.wo, t.so, out, m, geo_h, dm.zn, geo_h, Group::Proj)?;
         } else {
             self.gemm(
                 &format!("gdn.out_proj.{}", dm.tps()),
@@ -3359,14 +4068,14 @@ impl<'d> Emitter<'d> {
                 wout,
                 out,
                 m,
-                H,
+                geo_h,
                 dm.zn,
                 Group::Proj,
             )?;
         }
         if self.layer == self.tap_layer {
             self.taps.push(("nrm".into(), nrm, m * dm.zn * 2));
-            self.taps.push(("out".into(), out, m * H * 2));
+            self.taps.push(("out".into(), out, m * geo_h * 2));
         }
         Ok(out)
     }
@@ -3447,6 +4156,9 @@ impl<'d> Emitter<'d> {
                     Arg::P(t.s8),
                     Arg::F(EPS),
                 ]);
+                if let Some((sg, ctr)) = t.i8 {
+                    a.extend([Arg::P(sg), Arg::P(ctr)]);
+                }
             }
         };
         if items <= FUSED_MAX_ITEMS {
@@ -3457,7 +4169,7 @@ impl<'d> Emitter<'d> {
                 Arg::P(conv),
                 Arg::P(0),
                 Arg::P(st.cst),
-                l(csl * dm.conv),
+                l(self.conv_slot * dm.conv),
                 l(csl),
                 l(1),
                 i(stl),
@@ -3492,7 +4204,9 @@ impl<'d> Emitter<'d> {
             ];
             tail(&mut args);
             self.run(
-                if nq.is_some() {
+                if nq.is_some_and(|t| t.i8.is_some()) {
+                    self.i8r_sym(I8R_F5_NR8, I8R_F5_NR8_B128)
+                } else if nq.is_some() {
                     saber_kernels::flashnext::fuse86::F5_FUSED
                 } else if fc {
                     GDN_FUSED_FC
@@ -3516,7 +4230,7 @@ impl<'d> Emitter<'d> {
                     Arg::P(conv),
                     Arg::P(0),
                     Arg::P(st.cst),
-                    l(csl * dm.conv),
+                    l(self.conv_slot * dm.conv),
                     l(csl),
                     l(1),
                     i(stl),
@@ -3602,6 +4316,7 @@ impl<'d> Emitter<'d> {
         st: &LayerState,
         cc: &ChunkConsts,
     ) -> anyhow::Result<(u64, u64, u64, u64, u64)> {
+        let geo_h = self.dims.h;
         let MixerW::Qsa {
             wproj,
             qw,
@@ -3624,9 +4339,9 @@ impl<'d> Emitter<'d> {
             let sfx = if t.sfx != 0 {
                 t.sfx
             } else {
-                wproj + pre * H * 2
+                wproj + pre * geo_h * 2
             };
-            self.w8_merged(bi, &t, sfx, qk, m, pre, qn - pre, H, qn)?;
+            self.w8_merged(bi, &t, sfx, qk, m, pre, qn - pre, geo_h, qn)?;
         } else {
             self.gemm(
                 &format!("qsa.proj.{}", dm.tps()),
@@ -3635,7 +4350,7 @@ impl<'d> Emitter<'d> {
                 qk,
                 m,
                 qn,
-                H,
+                geo_h,
                 Group::Proj,
             )?;
         }
@@ -3697,7 +4412,7 @@ impl<'d> Emitter<'d> {
                         Arg::P(cc.ring_row0),
                         Arg::P(st.ring),
                         Arg::P(st.ringp),
-                        i(RING),
+                        i(ring()),
                         Arg::P(cc.bt),
                         i(u64::from(cc.bt_nb)),
                         Arg::P(q_out),
@@ -3779,7 +4494,7 @@ impl<'d> Emitter<'d> {
                 Arg::P(cc.ring_row0),
                 Arg::P(st.ring),
                 Arg::P(st.ringp),
-                i(RING),
+                i(ring()),
                 Arg::P(cc.bt),
                 i(u64::from(cc.bt_nb)),
                 Arg::P(q_out),
@@ -3832,6 +4547,7 @@ impl<'d> Emitter<'d> {
         st: &LayerState,
         cc: &ChunkConsts,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MixerW::Qsa { wo, .. } = *mx else {
             unreachable!()
         };
@@ -3865,7 +4581,14 @@ impl<'d> Emitter<'d> {
             ensure!(blob.len() == 136, "SABERArgs is 136 bytes");
             self.run(
                 &self.kv_sym(saber_kernels::fn6::PREFILL_SYMBOL),
-                [cdiv(m, 32), nkv, 1],
+                [
+                    cdiv(
+                        m,
+                        u64::from(saber_kernels::qw4::prefill_cta_rows(self.dims.gqa())),
+                    ),
+                    nkv,
+                    1,
+                ],
                 768,
                 vec![Arg::Blob(blob)],
                 Group::Core,
@@ -3876,6 +4599,7 @@ impl<'d> Emitter<'d> {
         // gated core still stored; the arena takes gated, out, q, s in the chain's order)
         let fused_out = match self.t8_cur.filter(|_| {
             self.rules.kernels.attn_gate_bf16 == saber_kernels::flashnext::fuse86::ATTN_GATE
+                && self.i8r_f1_ok(m)
         }) {
             Some(t) if self.fuse86_site(saber_kernels::flashnext::fuse86::F1) => {
                 let n = nq * HD;
@@ -3883,27 +4607,38 @@ impl<'d> Emitter<'d> {
                     n % 128 == 0 && n / 8 <= 3 * 256,
                     "family 1: the gate's N {n} in 128 groups of <= 3 x 256 lanes"
                 );
-                let out = self.s(m * H * 2)?;
+                let out = self.s(m * geo_h * 2)?;
                 let (q8, s8) = (self.s(m * n)?, self.s(m * (n / 128) * 4)?);
+                let mut f7_r8 = false;
                 if let Some((blob, sp)) = self.f7_pending.take() {
                     // ATTN-OPT-3 family 7: the decode attention's combine + this gate + quant
+                    // (I8-TRUNK-B4: the twin writing the o_proj's rotated int8 row instead)
+                    f7_r8 = self.rules.hc.i8r && Self::i8r_fuses(m, geo_h, n);
                     self.next_shared = (sp * 4) as u32;
+                    let mut args = vec![
+                        Arg::Blob(blob),
+                        Arg::I(sp as i32),
+                        Arg::I(16),
+                        Arg::P(qk),
+                        Arg::P(gated),
+                        Arg::P(q8),
+                        Arg::P(s8),
+                        i(n),
+                        i(HD),
+                        i(qn),
+                    ];
+                    if f7_r8 {
+                        args.extend([Arg::P(t.sgo), Arg::P(cc.bar + I8R_F7_CTR)]);
+                    }
                     self.run(
-                        saber_kernels::flashnext::fuse86::F7_COMBINE_GATE_Q8,
+                        if f7_r8 {
+                            self.i8r_sym(I8R_F7_R8, I8R_F7_R8_B128)
+                        } else {
+                            saber_kernels::flashnext::fuse86::F7_COMBINE_GATE_Q8
+                        },
                         [m * nq, 1, 1],
                         256,
-                        vec![
-                            Arg::Blob(blob),
-                            Arg::I(sp as i32),
-                            Arg::I(16),
-                            Arg::P(qk),
-                            Arg::P(gated),
-                            Arg::P(q8),
-                            Arg::P(s8),
-                            i(n),
-                            i(HD),
-                            i(qn),
-                        ],
+                        args,
                         Group::Core,
                     )?;
                 } else {
@@ -3924,7 +4659,16 @@ impl<'d> Emitter<'d> {
                         Group::Core,
                     )?;
                 }
-                self.w8_gemm_q(q8, s8, t.wo, t.so, out, m, H, n, H, Group::Proj)?;
+                if f7_r8 {
+                    // I8-TRUNK-B4: family 7's twin wrote the rotated int8 row into q8 / s8
+                    self.i8r_out_p(q8, s8, &t, out, m, geo_h, n)?;
+                } else if self.rules.hc.i8r {
+                    // I8-TRUNK-B3: the gate's bf16 row, rotated in the GEMM's prologue
+                    let _ = (q8, s8);
+                    self.i8r_out(gated, &t, out, m, geo_h, n, false)?;
+                } else {
+                    self.w8_gemm_q(q8, s8, t.wo, t.so, out, m, geo_h, n, geo_h, Group::Proj)?;
+                }
                 Some(out)
             }
             _ => None,
@@ -3950,9 +4694,21 @@ impl<'d> Emitter<'d> {
                 ],
                 Group::Core,
             )?;
-            let out = self.s(m * H * 2)?;
-            if let Some(t) = self.t8_cur {
-                self.w8_gemm(gated, t.wo, t.so, out, m, H, nq * HD, H, Group::Proj)?;
+            let out = self.s(m * geo_h * 2)?;
+            if let Some(t) = self.t8_cur.filter(|_| self.rules.hc.i8r) {
+                self.i8r_out(gated, &t, out, m, geo_h, nq * HD, true)?;
+            } else if let Some(t) = self.t8_cur {
+                self.w8_gemm(
+                    gated,
+                    t.wo,
+                    t.so,
+                    out,
+                    m,
+                    geo_h,
+                    nq * HD,
+                    geo_h,
+                    Group::Proj,
+                )?;
             } else {
                 self.gemm(
                     &format!("gdn.out_proj.{}", dm.tps()),
@@ -3960,7 +4716,7 @@ impl<'d> Emitter<'d> {
                     wo,
                     out,
                     m,
-                    H,
+                    geo_h,
                     nq * HD,
                     Group::Proj,
                 )?;
@@ -3972,14 +4728,14 @@ impl<'d> Emitter<'d> {
             // projection, q / k after norm + rope, the K/V pages (the sequence's first `nb` blocks),
             // the attention core, the gated core, the o_proj partial (before the reduce)
             for (n, a_, b_) in [
-                ("bi", bi, m * H * 2),
+                ("bi", bi, m * geo_h * 2),
                 ("qk", qk, m * qn * 2),
                 ("qo", qo, m * nq * HD * 2),
                 ("ko", ko, m * nkv * HD * 2),
                 ("kv", st.kv, nb * nkv * 16 * 512 * self.kv_eb()),
                 ("core", core, m * nq * HD * 2),
                 ("gated", gated, m * nq * HD * 2),
-                ("out", out, m * H * 2),
+                ("out", out, m * geo_h * 2),
             ] {
                 // FN68b: under the tier (`kv_table` set) the pages live in the tier's hot pool,
                 // outside the pools the tap reads: the page tap is the flat pools' only
@@ -4032,12 +4788,15 @@ impl<'d> Emitter<'d> {
                 cc.max_ctx.saturating_sub(1),
             )
         } else {
-            let ncta = cdiv(m, u64::from(q19::PREFILL_CTA_ROWS));
+            // QW4-WP1c: a gather prefill CTA holds 384 / GQA rows (Flash-Next's 32 = fn19's cut;
+            // 48 at GQA 8, `qw4::prefill_cta_rows`)
+            let cta = u64::from(saber_kernels::qw4::prefill_cta_rows(self.dims.gqa()));
+            let ncta = cdiv(m, cta);
             let ctx = u64::from(cc.p0) + m;
             (
                 m,
                 u64::from(q19::SCORE_TILE_ROWS),
-                u64::from(q19::PREFILL_CTA_ROWS),
+                cta,
                 ncta,
                 ncta,
                 ctx,
@@ -4050,10 +4809,13 @@ impl<'d> Emitter<'d> {
         let slice = m.min(u64::from(q19::SEL_ROWS));
         let scores = self.s(slice * ss * 4)?;
         let sel = self.s(m * u64::from(q19::TOPK) * 4)?;
-        let who = self.z(ncta * ws * 4)?;
+        // QW4-WP1c: a CTA past 32 rows (GQA 8's 48) runs the 64-row union: `who` / `kmask` u64
+        // row masks and the 64-row kbits plane (`qw4::kbits_rows`) -- 8 bytes where 32 rows take 4
+        let mw = u64::from(saber_kernels::qw4::kbits_rows(rcta as u32)) / 8;
+        let who = self.z(ncta * ws * mw)?;
         let kslot = self.s(ncta * ks * 4)?;
-        let kmask = self.s(ncta * ks * 4)?;
-        let kbits = self.s(ncta * ks * 4)?;
+        let kmask = self.s(ncta * ks * mw)?;
+        let kbits = self.s(ncta * ks * mw)?;
         let nkeys = self.s(ncta * 4)?;
         let (kv_bt, _, _, _) = self.kv_binds(cc, m)?;
         // FN128 (`--fn-sel128`): a decode-form step whose CTAs hold <= 8 rows runs the added
@@ -4078,6 +4840,13 @@ impl<'d> Emitter<'d> {
         };
         let (union_sym, union_thr) = if on(s128::UNION) {
             (s128::UNION_SYMBOL, u64::from(s128::UNION_THREADS))
+        } else if rcta > u64::from(q19::PREFILL_CTA_ROWS) {
+            // QW4-WP1c: the 64-row union (`qw4::union_symbol`; its parent has no shape token)
+            (
+                saber_kernels::qw4::union_symbol(rcta as u32)
+                    .with_context(|| format!("no QSA union for {rcta}-row CTAs"))?,
+                256,
+            )
         } else {
             (q19::UNION_SYMBOL, 256)
         };
@@ -4231,7 +5000,8 @@ impl<'d> Emitter<'d> {
         // declc cells run the pair (the sparse decode has no declc form)
         let w = u64::from(cc.w.max(1));
         let nseq = m / w;
-        let rt_ = saber_kernels::fn6::decode_route(w as u32, cc.max_ctx, nseq as u32)
+        let rt_ = super::attn_rules()?
+            .decode_route(w as u32, cc.max_ctx, nseq as u32)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let sp = u64::from(rt_.splits);
         let scr = self.s(m * nq * sp * (HD * 2 + 8))?;
@@ -4317,7 +5087,8 @@ impl<'d> Emitter<'d> {
         } else {
             (nseq, w, cc.ctx, kv_bt)
         };
-        let mut rt = saber_kernels::fn6::decode_route(lq as u32, cc.max_ctx, nseq as u32)
+        let mut rt = super::attn_rules()?
+            .decode_route(lq as u32, cc.max_ctx, nseq as u32)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if rt.form == saber_kernels::fn6::AttnForm::DecodeDeclc {
             // FN14: the table's declc cells (b8 w1 above 2,048) run the decode + combine PAIR at
@@ -4398,8 +5169,10 @@ impl<'d> Emitter<'d> {
         tm_force: Option<u64>,
         fused: bool,
     ) -> anyhow::Result<MoeRoute> {
+        let geo_h = self.dims.h;
         let dm = self.dims;
-        let logits = self.s(m * 512 * 2)?;
+        let ex = u64::from(dm.experts);
+        let logits = self.s(m * ex * 2)?;
         // the one predicate the declared counts share (`fused` already means a decode step)
         let front = fused && moe_block_front(self.moe_train, true, m as u32);
         if !front {
@@ -4409,14 +5182,24 @@ impl<'d> Emitter<'d> {
                 lw.router,
                 logits,
                 m,
-                512,
-                H,
+                ex,
+                geo_h,
                 Group::Moe,
             )?;
         }
         let sg = self.s(m * 2)?;
         if !fused {
-            self.gemm_sym("fn_bgemm_sk_m16", lw.sg, mx.bi, sg, 1, m, H, 1, Group::Moe)?;
+            self.gemm_sym(
+                "fn_bgemm_sk_m16",
+                lw.sg,
+                mx.bi,
+                sg,
+                1,
+                m,
+                geo_h,
+                1,
+                Group::Moe,
+            )?;
         }
         // FN24: the expert cell of the class rows (T = 1's split-K in a width-1-class b1 verify;
         // every decode cell runs any T: FN4's grouped == N dense calls, row for row)
@@ -4431,11 +5214,9 @@ impl<'d> Emitter<'d> {
         );
         let tm = tm_force.unwrap_or(u64::from(gu_c.tm));
         let (gu_ks, dn_ks) = if tm_force.is_some() {
-            let (a, b) = saber_kernels::fn6::mtp_expert_splits(
-                saber_kernels::fn6::MtpExperts::Bf16,
-                m as u32,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let (a, b) = super::attn_rules()?
+                .mtp_expert_splits(saber_kernels::fn6::MtpExperts::Bf16, m as u32)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             (u64::from(a), u64::from(b))
         } else {
             (u64::from(gu_c.ks), u64::from(dn_c.ks))
@@ -4452,7 +5233,7 @@ impl<'d> Emitter<'d> {
             )
         };
         let eloc = u64::from(eloc);
-        let r = m * 10;
+        let r = m * dm.topk;
         let me = eloc.min(r);
         let pcap = r + 15 * me + cdiv(m, 16) * 16;
         let tc = moe_tiles_cap(m, tm, eloc);
@@ -4479,23 +5260,31 @@ impl<'d> Emitter<'d> {
             let rm = self.rm(m) as u32;
             let (_, sp) = self
                 .rules
-                .bgemm_route("moe.router", rm, 512)
+                .bgemm_route("moe.router", rm, ex as u32)
                 .context("bgemm moe.router")?;
+            // QW4-WP6: the split IS the rules row's (Flash-Next's table == `moe::router_split`,
+            // host test; Qwen4's `moe.router` row is s4 to 4 rows, then s1 -- WP2c)
             ensure!(
-                sp == moe::router_split(rm),
-                "the rules' router split {sp} at {rm} rows != moe::router_split"
+                [1, 2, 4].contains(&sp),
+                "the rules' router split {sp} at {rm} rows has no fused front body (s1 / s2 / s4)"
             );
             let ft = moe::FrontTrain {
-                split: moe::router_split(rm),
+                split: sp,
                 waves: moe::FrontTrain::WAVES,
                 unrolled: true,
                 route: self.route_form,
             };
-            let part = self.s(ft.part_floats(m as u32) * 4)?;
+            // QW4-WP1c: the partials and the grid at the geometry's experts (Flash-Next 512 =
+            // `FrontTrain::part_floats` / `grid`'s)
+            let part = self.s(u64::from(ft.split) * m * ex * 4)?;
             ensure!(self.moe_sync != 0, "the front half needs the sync region");
             let slot = moe_sync_slot_bytes(dm.eloc);
             let fsync = self.moe_sync + (m - 1) * slot + slot - 4 * moe::FrontTrain::SYNC_WORDS;
-            let g = ft.grid(m as u32);
+            let g = [
+                dm.experts / (16 * ft.waves),
+                (m as u32).div_ceil(16),
+                ft.split,
+            ];
             // FN163 (`--fn-route163 b1`): the split-4 front's register-rank twin (same args, grid)
             let mut fsym = ft.symbol();
             if let Some(t) = saber_kernels::flashnext::route163::front_route(&fsym) {
@@ -4513,7 +5302,7 @@ impl<'d> Emitter<'d> {
                     Arg::P(part),
                     Arg::P(fsync),
                     Arg::P(logits),
-                    i(H),
+                    i(geo_h),
                     i(m),
                     i(u64::from(e_lo)),
                     i(eloc),
@@ -4639,6 +5428,7 @@ impl<'d> Emitter<'d> {
         xdn: u64,
         carry_out: bool,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MoeRoute {
             sg,
             wts,
@@ -4729,7 +5519,7 @@ impl<'d> Emitter<'d> {
             xgu,
             gu,
             2 * inter,
-            H,
+            geo_h,
             rt.gu_ks,
         )?;
         let q = self.s(pcap * inter)?;
@@ -4748,23 +5538,23 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        let y = self.s(pcap * H * 2)?;
-        grouped(self, MoeGemm::Down, q, sc, xdn, y, H, inter, rt.dn_ks)?;
+        let y = self.s(pcap * geo_h * 2)?;
+        grouped(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter, rt.dn_ks)?;
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
                 ("moe.gu", gu, pcap * 2 * inter * 2),
                 ("moe.q", q, pcap * inter),
                 ("moe.sc", sc, pcap * 4),
-                ("moe.y", y, pcap * H * 2),
+                ("moe.y", y, pcap * geo_h * 2),
             ] {
                 self.taps.push((n.to_string(), a_, b_));
             }
         }
         let out = if carry_out {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
-            self.s(m * H * 2)?
+            self.s(m * geo_h * 2)?
         };
         self.run(
             moe::COMBINE_SYMBOL,
@@ -4777,7 +5567,7 @@ impl<'d> Emitter<'d> {
                 Arg::P(sg),
                 Arg::P(meta),
                 Arg::P(out),
-                Arg::I(H as i32),
+                Arg::I(geo_h as i32),
             ],
             Group::Moe,
         )?;
@@ -4801,6 +5591,7 @@ impl<'d> Emitter<'d> {
         xdn: u64,
         carry_out: bool,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MoeRoute {
             sg,
             wts,
@@ -4821,7 +5612,7 @@ impl<'d> Emitter<'d> {
             .mq3
             .context("--fn-experts-fmt macaq: the MACaQ route's boot region is not set")?;
         ensure!(
-            self.dims.xtp2 && self.dims.shared && self.dims.eloc == 512,
+            self.dims.xtp2 && self.dims.shared && self.dims.eloc == self.dims.experts,
             "--fn-experts-fmt macaq: the tp2 form with the shared expert's half on both ranks"
         );
         ensure!(
@@ -4836,11 +5627,17 @@ impl<'d> Emitter<'d> {
             mq.tiles
         );
         let l = u64::try_from(self.layer.max(0)).unwrap_or(0);
-        ensure!(l < 48, "--fn-experts-fmt macaq: layer {l} has no tsh row");
+        ensure!(
+            l < u64::from(super::plan::geo_layers()),
+            "--fn-experts-fmt macaq: layer {l} has no tsh row"
+        );
         let (tq, tsc, msh, te_sh, t0_sh, tr_sh) = mq.addrs();
         let shape = self.dims.xshape();
         let inter = self.dims.x_inter();
         let i = |x: u64| Arg::I(x as i32);
+        if self.dims.xtq {
+            return self.moe_experts_tqd4(rt, mx, m, (xgu, xdn), carry_out, mq, sh_tiles, l);
+        }
         if self.dims.xmq_sh {
             return self.moe_experts_macaq_shq(rt, mx, m, xgu, xdn, carry_out, (tq, tsc));
         }
@@ -4851,10 +5648,10 @@ impl<'d> Emitter<'d> {
             256,
             vec![
                 Arg::P(mx.bi),
-                Arg::P(mq.tsh + l * H * 4),
+                Arg::P(mq.tsh + l * geo_h * 4),
                 Arg::P(tq),
                 Arg::P(tsc),
-                i(H),
+                i(geo_h),
                 Arg::P(meta),
                 Arg::P(te),
                 Arg::P(t0),
@@ -4961,10 +5758,10 @@ impl<'d> Emitter<'d> {
             xgu,
             gu,
             2 * inter,
-            H,
+            geo_h,
             gu_ks,
         )?;
-        routed(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, H)?;
+        routed(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, geo_h)?;
         let q = self.s(pcap * inter)?;
         let sc = self.s(pcap * 4)?;
         self.run(
@@ -4985,24 +5782,24 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        let y = self.s(pcap * H * 2)?;
-        shared(self, MoeGemm::Down, q, sc, xdn, y, H, inter, dn_ks)?;
-        routed(self, MoeGemm::Down, q, sc, xdn, y, H, inter)?;
+        let y = self.s(pcap * geo_h * 2)?;
+        shared(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter, dn_ks)?;
+        routed(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter)?;
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
                 ("moe.gu", gu, pcap * 2 * inter * 2),
                 ("moe.q", q, pcap * inter),
                 ("moe.sc", sc, pcap * 4),
-                ("moe.y", y, pcap * H * 2),
+                ("moe.y", y, pcap * geo_h * 2),
             ] {
                 self.taps.push((n.to_string(), a_, b_));
             }
         }
         let out = if carry_out {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
-            self.s(m * H * 2)?
+            self.s(m * geo_h * 2)?
         };
         self.run(
             moe::COMBINE_SYMBOL,
@@ -5015,11 +5812,322 @@ impl<'d> Emitter<'d> {
                 Arg::P(sg),
                 Arg::P(meta),
                 Arg::P(out),
-                Arg::I(H as i32),
+                Arg::I(geo_h as i32),
             ],
             Group::Moe,
         )?;
         self.mq3_added += 3;
+        Ok(out)
+    }
+
+    /// TQD-B (`Dims::xtq`): [`Self::moe_experts_macaq`] with the routed experts on tag-4 tqd t4
+    /// records: MACFN3b's token producer (the MACaQ token row + the shared-only tables) and the
+    /// shared expert on MACFN5's int4 cells over those tables (gate_up, the MACaQ silu, down);
+    /// `tqd4_tok` (the layer's gate_up input signs, had_2048, q8 a token + the tqd4 item table + the
+    /// down row map), the tqd4 gate_up body over the route's routed tiles (bf16 rotated Y), `tqd4_silu`
+    /// (inverse rotation, silu, down rotation, q8 a rank's 256), the tqd4 down body, `tqd4_epi` (the
+    /// down output's inverse rotation in place), FN4's combine -- 6 launches more than the
+    /// seven-launch train (`mq3_added`). The shared and routed rows share every buffer (disjoint
+    /// rows), so the arena takes what MACFN5's route takes.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_tqd4(
+        &mut self,
+        rt: &MoeRoute,
+        mx: &MixOutBufs,
+        m: u64,
+        (xgu, xdn): (u64, u64),
+        carry_out: bool,
+        mq: Mq3Region,
+        sh_tiles: u64,
+        l: u64,
+    ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
+        let MoeRoute {
+            sg,
+            wts,
+            pos,
+            row_tok,
+            te,
+            t0,
+            tr,
+            meta,
+            pcap,
+            tc,
+            tm,
+            ..
+        } = *rt;
+        let tq4 = mq
+            .tqd
+            .context("--fn-experts-fmt tqd4: the tqd4 route's boot region is not set")?;
+        let inter = self.dims.x_inter();
+        ensure!(
+            geo_h == 2048 && inter == 256,
+            "--fn-experts-fmt tqd4: the bodies are Qwen4's tp2 half (H 2048, I/2 256), not H {geo_h} \
+             I/2 {inter}"
+        );
+        ensure!(
+            pcap <= tq4.pcap_cap && tc <= tq4.tc_cap,
+            "--fn-experts-fmt tqd4: a route of {pcap} rows / {tc} tiles past the region's {} / {}",
+            tq4.pcap_cap,
+            tq4.tc_cap
+        );
+        let (tq, tsc, msh, te_sh, t0_sh, tr_sh) = mq.addrs();
+        let shape = self.dims.xshape();
+        let e_sh = u64::from(self.dims.eloc);
+        let i = |x: u64| Arg::I(x as i32);
+        self.run(
+            moe::MACFN3_TOK_SH_SYMBOL,
+            [m, 1, 1],
+            256,
+            vec![
+                Arg::P(mx.bi),
+                Arg::P(mq.tsh + l * geo_h * 4),
+                Arg::P(tq),
+                Arg::P(tsc),
+                i(geo_h),
+                Arg::P(meta),
+                Arg::P(te),
+                Arg::P(t0),
+                Arg::P(tr),
+                Arg::P(msh),
+                Arg::P(te_sh),
+                Arg::P(t0_sh),
+                Arg::P(tr_sh),
+                i(sh_tiles),
+                i(e_sh),
+            ],
+            Group::Moe,
+        )?;
+        self.run(
+            moe::TQD4_TOK_SYMBOL,
+            [m, 1, 1],
+            256,
+            vec![
+                Arg::P(mx.bi),
+                Arg::P(tq4.tqs + l * 256),
+                Arg::P(tq4.xq),
+                Arg::P(tq4.xs),
+                Arg::P(tq4.xa),
+                Arg::P(meta),
+                Arg::P(te),
+                Arg::P(t0),
+                Arg::P(tr),
+                Arg::P(tq4.tab),
+                Arg::P(tq4.dnrows),
+                i(tc),
+                i(pcap),
+                i(e_sh),
+            ],
+            Group::Moe,
+        )?;
+        // the shared expert: MACFN5's int4 cell over the shared-only tables
+        let shared = |em: &mut Self,
+                      g: MoeGemm,
+                      a: u64,
+                      a_s: u64,
+                      xp: u64,
+                      c: u64,
+                      n: u64,
+                      k: u64|
+         -> anyhow::Result<()> {
+            let sym = if em.macaq_prefill_go && tm == 4 {
+                moe::mqflat_prefill_symbol(shape, g, 4)
+            } else if em.macaq_prefill_wc && tm == 4 {
+                moe::macfn9_prefill_symbol(shape, g, 4)
+            } else {
+                moe::macfn5_symbol(shape, g, tm as u32)
+            }
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            em.run(
+                &sym,
+                [n / 128, sh_tiles, 1],
+                256,
+                vec![
+                    Arg::P(a),
+                    Arg::P(xp),
+                    Arg::P(te_sh),
+                    Arg::P(t0_sh),
+                    Arg::P(tr_sh),
+                    Arg::P(row_tok),
+                    Arg::P(msh),
+                    Arg::P(a_s),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(c),
+                    i(n),
+                    i(k),
+                    i(pcap),
+                ],
+                Group::Moe,
+            )
+        };
+        // the routed experts: the tqd4 body over the route's tiles (the item table's)
+        let routed = |em: &mut Self,
+                      g: MoeGemm,
+                      rows: u64,
+                      x: u64,
+                      sx: u64,
+                      sa: u64,
+                      y: u64,
+                      n: u64|
+         -> anyhow::Result<()> {
+            // TQD-H (`--fn-tqd4-prefill tqdh`): the tm 4 band's gate_up on the latency-fixed body (byte-equal)
+            // TQD-I (`tqdi`): at tm 4 (items <= 64 rows) the 2-n-tile twin (byte-equal)
+            let (sym, thr, cols) = match moe::tqd4h_pf_symbol(g) {
+                Some(_) if em.tqd4_pf_i && tm == 4 => (
+                    moe::TQD4I_GU_SYMBOL.to_string(),
+                    moe::TQD4H_THREADS,
+                    moe::TQD4I_GU_COLS,
+                ),
+                Some(s) if em.tqd4_pf_h && tm >= 4 => (s.to_string(), moe::TQD4H_THREADS, 16),
+                _ => (moe::tqd4_symbol(g, tm as u32), moe::tqd4_threads(g), 16),
+            };
+            em.run(
+                &sym,
+                [n / cols, tc, 1],
+                u64::from(thr),
+                vec![
+                    Arg::P(xgu),
+                    Arg::P(tq4.tab),
+                    Arg::P(rows),
+                    Arg::P(x),
+                    Arg::P(sx),
+                    Arg::P(sa),
+                    Arg::P(y),
+                ],
+                Group::Moe,
+            )
+        };
+        let gu = self.s(pcap * 2 * inter * 2)?;
+        shared(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, geo_h)?;
+        routed(
+            self,
+            MoeGemm::GateUp,
+            row_tok,
+            tq4.xq,
+            tq4.xs,
+            tq4.xa,
+            gu,
+            2 * inter,
+        )?;
+        let q = self.s(pcap * inter)?;
+        let sc = self.s(pcap * 4)?;
+        self.run(
+            moe::MACFN3_SILU_SYMBOL,
+            [sh_tiles, 1, 1],
+            64,
+            vec![
+                Arg::P(gu),
+                Arg::P(xdn),
+                Arg::P(te_sh),
+                Arg::P(t0_sh),
+                Arg::P(tr_sh),
+                Arg::P(msh),
+                Arg::P(q),
+                Arg::P(sc),
+                Arg::P(0),
+                i(inter),
+            ],
+            Group::Moe,
+        )?;
+        self.run(
+            if self.tqd4_pf_w8 {
+                moe::TQD4_SILU_W8_SYMBOL
+            } else {
+                moe::TQD4_SILU_SYMBOL
+            },
+            [tc, 1, 1],
+            256,
+            vec![
+                Arg::P(gu),
+                Arg::P(xdn),
+                Arg::P(te),
+                Arg::P(t0),
+                Arg::P(tr),
+                Arg::P(meta),
+                Arg::P(q),
+                Arg::P(sc),
+                Arg::P(tq4.sad),
+                i(u64::from(self.dims.rank)),
+                i(e_sh),
+            ],
+            Group::Moe,
+        )?;
+        let y = self.s(pcap * geo_h * 2)?;
+        shared(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter)?;
+        // TQD-I (`--fn-tqd4-prefill tqdi`): the tm 4 band's down with the epi pass folded (byte-equal)
+        let fold = self.tqd4_pf_i && tm == 4;
+        if fold {
+            self.run(
+                moe::TQD4I_DN_EPI_SYMBOL,
+                [geo_h / 128, tc, 1],
+                u64::from(moe::TQD4H_THREADS),
+                vec![
+                    Arg::P(xgu),
+                    Arg::P(tq4.tab),
+                    Arg::P(tq4.dnrows),
+                    Arg::P(q),
+                    Arg::P(sc),
+                    Arg::P(tq4.sad),
+                    Arg::P(y),
+                    Arg::P(xdn),
+                ],
+                Group::Moe,
+            )?;
+        } else {
+            routed(self, MoeGemm::Down, tq4.dnrows, q, sc, tq4.sad, y, geo_h)?;
+            self.run(
+                if self.tqd4_pf_w8 {
+                    moe::TQD4_EPI_W8_SYMBOL
+                } else {
+                    moe::TQD4_EPI_SYMBOL
+                },
+                [tc, 1, 1],
+                256,
+                vec![
+                    Arg::P(y),
+                    Arg::P(xdn),
+                    Arg::P(te),
+                    Arg::P(t0),
+                    Arg::P(tr),
+                    Arg::P(meta),
+                    i(e_sh),
+                ],
+                Group::Moe,
+            )?;
+        }
+        if self.tap_moe && self.layer == self.tap_layer {
+            for (n, a_, b_) in [
+                ("moe.gu", gu, pcap * 2 * inter * 2),
+                ("moe.q", q, pcap * inter),
+                ("moe.sc", sc, pcap * 4),
+                ("moe.y", y, pcap * geo_h * 2),
+            ] {
+                self.taps.push((n.to_string(), a_, b_));
+            }
+        }
+        let out = if carry_out {
+            let slot = (self.layer.max(0) as usize) % 2;
+            self.arena.carry[slot].take(m * geo_h * 2)?
+        } else {
+            self.s(m * geo_h * 2)?
+        };
+        self.run(
+            moe::COMBINE_SYMBOL,
+            [m, 1, 1],
+            256,
+            vec![
+                Arg::P(y),
+                Arg::P(wts),
+                Arg::P(pos),
+                Arg::P(sg),
+                Arg::P(meta),
+                Arg::P(out),
+                Arg::I(geo_h as i32),
+            ],
+            Group::Moe,
+        )?;
+        self.mq3_added += if fold { 5 } else { 6 };
         Ok(out)
     }
 
@@ -5039,6 +6147,7 @@ impl<'d> Emitter<'d> {
         carry_out: bool,
         (tq, tsc): (u64, u64),
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MoeRoute {
             sg,
             wts,
@@ -5066,10 +6175,10 @@ impl<'d> Emitter<'d> {
             256,
             vec![
                 Arg::P(mx.bi),
-                Arg::P(mq.tsh + l * H * 4),
+                Arg::P(mq.tsh + l * geo_h * 4),
                 Arg::P(tq),
                 Arg::P(tsc),
-                i(H),
+                i(geo_h),
             ],
             Group::Moe,
         )?;
@@ -5082,7 +6191,9 @@ impl<'d> Emitter<'d> {
                     n: u64,
                     k: u64|
          -> anyhow::Result<()> {
-            let sym = if em.macaq_prefill_wc && tm == 4 {
+            let sym = if em.macaq_prefill_go && tm == 4 {
+                moe::mqflat_prefill_symbol(shape, g, 4)
+            } else if em.macaq_prefill_wc && tm == 4 {
                 moe::macfn9_prefill_symbol(shape, g, 4)
             } else {
                 moe::macfn5_symbol(shape, g, tm as u32)
@@ -5112,7 +6223,7 @@ impl<'d> Emitter<'d> {
             )
         };
         let gu = self.s(pcap * 2 * inter * 2)?;
-        cell(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, H)?;
+        cell(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, geo_h)?;
         let q = self.s(pcap * inter)?;
         let sc = self.s(pcap * 4)?;
         self.run(
@@ -5133,23 +6244,23 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        let y = self.s(pcap * H * 2)?;
-        cell(self, MoeGemm::Down, q, sc, xdn, y, H, inter)?;
+        let y = self.s(pcap * geo_h * 2)?;
+        cell(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter)?;
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
                 ("moe.gu", gu, pcap * 2 * inter * 2),
                 ("moe.q", q, pcap * inter),
                 ("moe.sc", sc, pcap * 4),
-                ("moe.y", y, pcap * H * 2),
+                ("moe.y", y, pcap * geo_h * 2),
             ] {
                 self.taps.push((n.to_string(), a_, b_));
             }
         }
         let out = if carry_out {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
-            self.s(m * H * 2)?
+            self.s(m * geo_h * 2)?
         };
         self.run(
             moe::COMBINE_SYMBOL,
@@ -5162,7 +6273,7 @@ impl<'d> Emitter<'d> {
                 Arg::P(sg),
                 Arg::P(meta),
                 Arg::P(out),
-                Arg::I(H as i32),
+                Arg::I(geo_h as i32),
             ],
             Group::Moe,
         )?;
@@ -5186,6 +6297,7 @@ impl<'d> Emitter<'d> {
         xdn: u64,
         carry_out: bool,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MoeRoute {
             sg,
             wts,
@@ -5206,6 +6318,9 @@ impl<'d> Emitter<'d> {
             !self.dims.xnv_plain,
             "--fn-experts-fmt nvfp4 on FN150's plain route: no fused back half (FN152's is P1's)"
         );
+        if self.dims.xtq {
+            return self.moe_back_tqd4(rt, lw, mx, m, (xgu, xdn), carry_out);
+        }
         if self.dims.xmq {
             return self.moe_back_macaq(rt, lw, mx, m, xgu, xdn, carry_out);
         }
@@ -5235,36 +6350,36 @@ impl<'d> Emitter<'d> {
         let sync = self.moe_sync + (m - 1) * slot;
         // FN80b-2: the rank's expert shape (FN80b-1's `moe_back_h2_*` at the TP half)
         let shape = self.dims.xshape();
-        let gun = u64::from(shape.gate_up_n());
+        let gun = 2 * self.dims.x_inter();
         let p_gu = if gu_ks > 1 {
             self.s(gu_ks * pcap * gun * 4)?
         } else {
             0
         };
         let p_dn = if dn_ks > 1 {
-            self.s(dn_ks * pcap * H * 4)?
+            self.s(dn_ks * pcap * geo_h * 4)?
         } else {
             0
         };
         // FN4's split-K arrival counters (the kernels zero their own; seeded as the train's are)
         let cnt_gu = self.z(tc * (gun / 64) * 4)?;
-        let cnt_dn = self.z(tc * (H / 64) * 4)?;
+        let cnt_dn = self.z(tc * (geo_h / 64) * 4)?;
         let gu = self.s(pcap * gun * 2)?;
-        let q = self.s(pcap * u64::from(shape.inter()))?;
+        let q = self.s(pcap * self.dims.x_inter())?;
         let sc = self.s(pcap * 4)?;
-        let y = self.s(pcap * H * 2)?;
+        let y = self.s(pcap * geo_h * 2)?;
         // FN137: under the fused reduce the partial is scratch and the SUM takes the reduce's
         // place in the layer's carry (the standalone reduce's `carry` output)
         let far = self.far_next.take();
         let out = if carry_out && far.is_none() {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
-            self.s(m * H * 2)?
+            self.s(m * geo_h * 2)?
         };
         let red = if far.is_some() {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
             0
         };
@@ -5392,6 +6507,7 @@ impl<'d> Emitter<'d> {
         xdn: u64,
         carry_out: bool,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MoeRoute {
             sg,
             wts,
@@ -5446,9 +6562,12 @@ impl<'d> Emitter<'d> {
             mq.rows
         );
         let l = u64::try_from(self.layer.max(0)).unwrap_or(0);
-        ensure!(l < 48, "--fn-experts-fmt macaq: layer {l} has no tsh row");
+        ensure!(
+            l < u64::from(super::plan::geo_layers()),
+            "--fn-experts-fmt macaq: layer {l} has no tsh row"
+        );
         let (tq, tsc, ..) = mq.addrs();
-        let tsh = mq.tsh + l * H * 4;
+        let tsh = mq.tsh + l * geo_h * 4;
         let slot = moe_sync_slot_bytes(self.dims.eloc);
         ensure!(
             (moe::macfn7_sync_words(tc as u32) + moe::FrontTrain::SYNC_WORDS) * 4 <= slot,
@@ -5464,7 +6583,13 @@ impl<'d> Emitter<'d> {
                 moe::MACFN3_TOK_SYMBOL,
                 [m, 1, 1],
                 256,
-                vec![Arg::P(mx.bi), Arg::P(tsh), Arg::P(tq), Arg::P(tsc), i(H)],
+                vec![
+                    Arg::P(mx.bi),
+                    Arg::P(tsh),
+                    Arg::P(tq),
+                    Arg::P(tsc),
+                    i(geo_h),
+                ],
                 Group::Moe,
             )?;
             self.mq3_added += 1;
@@ -5476,26 +6601,26 @@ impl<'d> Emitter<'d> {
             0
         };
         let p_dn = if mdn > 1 {
-            self.s(mdn * pcap * H * 4)?
+            self.s(mdn * pcap * geo_h * 4)?
         } else {
             0
         };
         let cnt_gu = self.z(tc * (gun / 64) * 4)?;
-        let cnt_dn = self.z(tc * (H / 64) * 4)?;
+        let cnt_dn = self.z(tc * (geo_h / 64) * 4)?;
         let gu = self.s(pcap * gun * 2)?;
         let q = self.s(pcap * inter)?;
         let sc = self.s(pcap * 4)?;
-        let y = self.s(pcap * H * 2)?;
+        let y = self.s(pcap * geo_h * 2)?;
         let far = self.far_next.take();
         let out = if carry_out && far.is_none() {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
-            self.s(m * H * 2)?
+            self.s(m * geo_h * 2)?
         };
         let red = if far.is_some() {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
             0
         };
@@ -5540,20 +6665,208 @@ impl<'d> Emitter<'d> {
                 ("moe.gu", gu, pcap * gun * 2),
                 ("moe.q", q, pcap * inter),
                 ("moe.sc", sc, pcap * 4),
-                ("moe.y", y, pcap * H * 2),
+                ("moe.y", y, pcap * geo_h * 2),
+            ] {
+                self.taps.push((n.to_string(), a_, b_));
+            }
+        }
+        // QW4-WP1c: MACFN7's name carries no shape token: `run` routes its twin through
+        // `qw4::MOE_EXTRAS`; its grid is read at the geometry (Flash-Next: `moe::macfn7_back_grid`)
+        let (sym, grid) = if super::boot_geom().is_flashnext() {
+            (
+                sym,
+                u64::from(moe::macfn7_back_grid(
+                    m as u32, mgu as u32, mdn as u32, tk, tc as u32,
+                )),
+            )
+        } else {
+            let ih = self.dims.inter / 2;
+            let nb = u64::from(moe::N_TILE);
+            let g = 1 + if tk { m } else { 0 } + tc * (2 * ih / nb) * mgu + tc * (geo_h / nb) * mdn;
+            (sym, g)
+        };
+        self.run(
+            &sym,
+            [grid, 1, 1],
+            u64::from(moe::BackTrain::THREADS),
+            args,
+            Group::Moe,
+        )?;
+        self.macaq_fused += 1;
+        if far.is_some() {
+            self.ar_far += 1;
+            return Ok(red);
+        }
+        Ok(out)
+    }
+
+    /// TQD-D (`Dims::xtq` under the fused train): the tqd4 fused back half (`tqd4_back`, ONE
+    /// ticket-ordered launch: the shared-gate GEMV, the MACaQ + tqd4 token int8 rows, gate_up (the
+    /// shared tile on MACFN7's int4 body, routed tiles on the tqd4 m16 body), the down input rows
+    /// (MACaQ silu / tqd4 silu on one wave), down (routed: the tqd4 body + `tqd4_epi`'s inverse
+    /// rotation of the block), the combine, + FN137's fused reduce when the layer took the channel)
+    /// over the fused route `rt`. Byte law: TQD-B's seven-launch tqd4 route
+    /// ([`Self::moe_experts_tqd4`], `--fn-moe-train legacy`, the control).
+    fn moe_back_tqd4(
+        &mut self,
+        rt: &MoeRoute,
+        lw: &LayerW,
+        mx: &MixOutBufs,
+        m: u64,
+        (xgu, xdn): (u64, u64),
+        carry_out: bool,
+    ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
+        let MoeRoute {
+            sg,
+            wts,
+            pos,
+            row_tok,
+            te,
+            t0,
+            tr,
+            meta,
+            pcap,
+            tc,
+            tm,
+            gu_ks,
+            dn_ks,
+            ..
+        } = *rt;
+        let tk = self
+            .macaq_back
+            .context("--fn-experts-fmt tqd4: a fused MoE block under --fn-macaq-back legacy")?;
+        ensure!(
+            tk && self.dims.xmq_sh,
+            "--fn-experts-fmt tqd4: the fused back half carries the token rows inside \
+             (--fn-macaq-back auto|fused-tk) and the MACaQ shared expert"
+        );
+        let inter = self.dims.x_inter();
+        ensure!(
+            geo_h == 2048 && inter == 256,
+            "--fn-experts-fmt tqd4: the fused back half is Qwen4's tp2 half (H 2048, I/2 256), not \
+             H {geo_h} I/2 {inter}"
+        );
+        ensure!(
+            tm == 1 && (1..=u64::from(moe::BackTrain::MAX_TOKENS)).contains(&m),
+            "the tqd4 fused back half serves tm 1 at T <= {}, not tm {tm} T {m}",
+            moe::BackTrain::MAX_TOKENS
+        );
+        ensure!(
+            self.miss_order
+                .symbol(&moe::BackTrain {
+                    gu_ks: gu_ks as u32,
+                    dn_ks: dn_ks as u32,
+                    prefetch: true,
+                })
+                .is_none()
+                && self.shared_split == 0,
+            "--fn-experts-fmt tqd4: the fused back half in the id order without a shared split only"
+        );
+        ensure!(
+            self.moe_sync != 0,
+            "the fused MoE train needs the boot's sync region (fn.moe.sync)"
+        );
+        let mq = self
+            .mq3
+            .context("--fn-experts-fmt tqd4: the MACaQ route's boot region is not set")?;
+        let tq4 = mq
+            .tqd
+            .context("--fn-experts-fmt tqd4: the tqd4 route's boot region is not set")?;
+        ensure!(
+            m <= mq.rows && pcap <= tq4.pcap_cap,
+            "--fn-experts-fmt tqd4: a MoE block of {m} rows / {pcap} route rows past the region's {} / {}",
+            mq.rows,
+            tq4.pcap_cap
+        );
+        let l = u64::try_from(self.layer.max(0)).unwrap_or(0);
+        ensure!(
+            l < u64::from(super::plan::geo_layers()),
+            "--fn-experts-fmt tqd4: layer {l} has no tsh row"
+        );
+        let (tq, tsc, ..) = mq.addrs();
+        let tsh = mq.tsh + l * geo_h * 4;
+        let slot = moe_sync_slot_bytes(self.dims.eloc);
+        ensure!(
+            (moe::macfn7_sync_words(tc as u32) + moe::FrontTrain::SYNC_WORDS) * 4 <= slot,
+            "TQD-D: sync words of tc {tc} past the slot"
+        );
+        let sync = self.moe_sync + (m - 1) * slot;
+        let gun = 2 * inter;
+        let i = |x: u64| Arg::I(x as i32);
+        let cnt_gu = self.z(tc * (gun / 64) * 4)?;
+        let cnt_dn = self.z(tc * (geo_h / 64) * 4)?;
+        let gu = self.s(pcap * gun * 2)?;
+        let q = self.s(pcap * inter)?;
+        let sc = self.s(pcap * 4)?;
+        let y = self.s(pcap * geo_h * 2)?;
+        let far = self.far_next.take();
+        let out = if carry_out && far.is_none() {
+            let slot = (self.layer.max(0) as usize) % 2;
+            self.arena.carry[slot].take(m * geo_h * 2)?
+        } else {
+            self.s(m * geo_h * 2)?
+        };
+        let red = if far.is_some() {
+            let slot = (self.layer.max(0) as usize) % 2;
+            self.arena.carry[slot].take(m * geo_h * 2)?
+        } else {
+            0
+        };
+        self.miss_launches[self.miss_order.index()] += 1;
+        let mut args = vec![
+            Arg::P(tq),
+            Arg::P(tsc),
+            Arg::P(xgu),
+            Arg::P(xdn),
+            Arg::P(te),
+            Arg::P(t0),
+            Arg::P(tr),
+            Arg::P(row_tok),
+            Arg::P(meta),
+            Arg::P(0),
+            Arg::P(0),
+            Arg::P(cnt_gu),
+            Arg::P(cnt_dn),
+            Arg::P(gu),
+            Arg::P(q),
+            Arg::P(sc),
+            Arg::P(y),
+            Arg::P(wts),
+            Arg::P(pos),
+            Arg::P(lw.sg),
+            Arg::P(mx.bi),
+            Arg::P(sg),
+            Arg::P(out),
+            Arg::P(sync),
+            i(m),
+            i(pcap),
+            i(tc),
+            Arg::P(tsh),
+            Arg::P(tq4.tqs + l * 256),
+            Arg::P(tq4.xq),
+            Arg::P(tq4.xs),
+            Arg::P(tq4.xa),
+            Arg::P(tq4.sad),
+            i(u64::from(self.dims.eloc)),
+            i(u64::from(self.dims.rank)),
+        ];
+        if let Some(ch) = &far {
+            args.push(Arg::Blob(ch.blob(red)));
+        }
+        if self.tap_moe && self.layer == self.tap_layer {
+            for (n, a_, b_) in [
+                ("moe.gu", gu, pcap * gun * 2),
+                ("moe.q", q, pcap * inter),
+                ("moe.sc", sc, pcap * 4),
+                ("moe.y", y, pcap * geo_h * 2),
             ] {
                 self.taps.push((n.to_string(), a_, b_));
             }
         }
         self.run(
-            &sym,
-            [
-                u64::from(moe::macfn7_back_grid(
-                    m as u32, mgu as u32, mdn as u32, tk, tc as u32,
-                )),
-                1,
-                1,
-            ],
+            moe::tqd4_back_symbol(far.is_some()),
+            [u64::from(moe::tqd4_back_grid(m as u32, tc as u32)), 1, 1],
             u64::from(moe::BackTrain::THREADS),
             args,
             Group::Moe,
@@ -5581,6 +6894,7 @@ impl<'d> Emitter<'d> {
         xdn: u64,
         carry_out: bool,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         use saber_kernels::fn50;
         let MoeRoute {
             sg,
@@ -5663,10 +6977,11 @@ impl<'d> Emitter<'d> {
                 Group::Moe,
             )
         };
-        let gu = self.s(pcap * 1280 * 2)?;
-        let a8 = quant(self, mx.bi, m, H)?;
-        grouped(self, true, a8, mx.bi, xgu, gu, 1280, H, rt.gu_ks)?;
-        let act = self.s(pcap * 640 * 2)?;
+        let xi = self.dims.inter;
+        let gu = self.s(pcap * 2 * xi * 2)?;
+        let a8 = quant(self, mx.bi, m, geo_h)?;
+        grouped(self, true, a8, mx.bi, xgu, gu, 2 * xi, geo_h, rt.gu_ks)?;
+        let act = self.s(pcap * xi * 2)?;
         self.run(
             "fn_moe_silu_mul_bf16_t256",
             [pcap, 1, 1],
@@ -5674,20 +6989,20 @@ impl<'d> Emitter<'d> {
             vec![
                 Arg::P(gu),
                 Arg::P(act),
-                Arg::I(640),
+                Arg::I(xi as i32),
                 Arg::P(row_tok),
                 Arg::P(meta),
             ],
             Group::Moe,
         )?;
-        let d8 = quant(self, act, pcap, 640)?;
-        let y = self.s(pcap * H * 2)?;
-        grouped(self, false, d8, act, xdn, y, H, 640, rt.dn_ks)?;
+        let d8 = quant(self, act, pcap, xi)?;
+        let y = self.s(pcap * geo_h * 2)?;
+        grouped(self, false, d8, act, xdn, y, geo_h, xi, rt.dn_ks)?;
         let out = if carry_out {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
-            self.s(m * H * 2)?
+            self.s(m * geo_h * 2)?
         };
         self.run(
             moe::COMBINE_SYMBOL,
@@ -5700,7 +7015,7 @@ impl<'d> Emitter<'d> {
                 Arg::P(sg),
                 Arg::P(meta),
                 Arg::P(out),
-                Arg::I(H as i32),
+                Arg::I(geo_h as i32),
             ],
             Group::Moe,
         )?;
@@ -5719,6 +7034,7 @@ impl<'d> Emitter<'d> {
         xdn: u64,
         carry_out: bool,
     ) -> anyhow::Result<u64> {
+        let geo_h = self.dims.h;
         let MoeRoute {
             sg,
             wts,
@@ -5768,9 +7084,10 @@ impl<'d> Emitter<'d> {
                 Group::Moe,
             )
         };
-        let gu = self.s(pcap * 1280 * 2)?;
-        grouped(self, true, mx.bi, xgu, gu, 1280, H, rt.gu_ks)?;
-        let act = self.s(pcap * 640 * 2)?;
+        let xi = self.dims.inter;
+        let gu = self.s(pcap * 2 * xi * 2)?;
+        grouped(self, true, mx.bi, xgu, gu, 2 * xi, geo_h, rt.gu_ks)?;
+        let act = self.s(pcap * xi * 2)?;
         self.run(
             "fn_moe_silu_mul_bf16_t256",
             [pcap, 1, 1],
@@ -5778,19 +7095,19 @@ impl<'d> Emitter<'d> {
             vec![
                 Arg::P(gu),
                 Arg::P(act),
-                Arg::I(640),
+                Arg::I(xi as i32),
                 Arg::P(row_tok),
                 Arg::P(meta),
             ],
             Group::Moe,
         )?;
-        let y = self.s(pcap * H * 2)?;
-        grouped(self, false, act, xdn, y, H, 640, rt.dn_ks)?;
+        let y = self.s(pcap * geo_h * 2)?;
+        grouped(self, false, act, xdn, y, geo_h, xi, rt.dn_ks)?;
         let out = if carry_out {
             let slot = (self.layer.max(0) as usize) % 2;
-            self.arena.carry[slot].take(m * H * 2)?
+            self.arena.carry[slot].take(m * geo_h * 2)?
         } else {
-            self.s(m * H * 2)?
+            self.s(m * geo_h * 2)?
         };
         self.run(
             moe::COMBINE_SYMBOL,
@@ -5803,7 +7120,7 @@ impl<'d> Emitter<'d> {
                 Arg::P(sg),
                 Arg::P(meta),
                 Arg::P(out),
-                Arg::I(H as i32),
+                Arg::I(geo_h as i32),
             ],
             Group::Moe,
         )?;
@@ -5816,12 +7133,13 @@ impl<'d> Emitter<'d> {
     /// (`x[t, s] = bf16(fe[t] + fh[t, s])`, HC-outer). `emb` `[m, H]`, `hid` `[m, W]` bf16.
     /// Returns `x` `[m, W]` in carry slot 1 (the MTP layer, index 48, resets slot 0).
     pub fn mtp_pre(&mut self, w: &MtpW, emb: u64, hid: u64, m: u64) -> anyhow::Result<u64> {
+        let (geo_h, geo_w) = (self.dims.h, self.dims.w);
         self.route_m = None;
-        self.layer = 48;
+        self.layer = super::plan::geo_layers() as i32;
         self.arena.new_layer();
         self.arena.carry[1].reset();
-        let en = self.s(m * H * 2)?;
-        let hn = self.s(m * W * 2)?;
+        let en = self.s(m * geo_h * 2)?;
+        let hn = self.s(m * geo_w * 2)?;
         self.run(
             "fn_mtp_norms",
             [2 * m, 1, 1],
@@ -5837,14 +7155,14 @@ impl<'d> Emitter<'d> {
             ],
             Group::Proj,
         )?;
-        let fe = self.s(m * H * 2)?;
-        self.gemm("mtp.fc", en, w.fce, fe, m, H, H, Group::Proj)?;
-        let fh = self.s(4 * m * H * 2)?;
-        self.gemm("mtp.fc", hn, w.fch, fh, 4 * m, H, H, Group::Proj)?;
-        let x = self.arena.carry[1].take(m * W * 2)?;
+        let fe = self.s(m * geo_h * 2)?;
+        self.gemm("mtp.fc", en, w.fce, fe, m, geo_h, geo_h, Group::Proj)?;
+        let fh = self.s(4 * m * geo_h * 2)?;
+        self.gemm("mtp.fc", hn, w.fch, fh, 4 * m, geo_h, geo_h, Group::Proj)?;
+        let x = self.arena.carry[1].take(m * geo_w * 2)?;
         self.run(
             "fn_mtp_add",
-            [cdiv(m * 1280, 256), 1, 1],
+            [cdiv(m * geo_w / 8, 256), 1, 1],
             256,
             vec![Arg::P(fe), Arg::P(fh), Arg::P(x), Arg::I(m as i32)],
             Group::Proj,
@@ -5863,14 +7181,33 @@ impl<'d> Emitter<'d> {
         st: &LayerState,
         cc: &ChunkConsts,
     ) -> anyhow::Result<(u64, u64)> {
-        let key = self.s(m * W * 2)?;
-        let val = self.s(m * H * 2)?;
-        self.gemm("ple.key_proj", rows, pw.pkey, key, m, W, H, Group::Ple)?;
+        let (geo_h, geo_w) = (self.dims.h, self.dims.w);
+        let key = self.s(m * geo_w * 2)?;
+        let val = self.s(m * geo_h * 2)?;
+        self.gemm(
+            "ple.key_proj",
+            rows,
+            pw.pkey,
+            key,
+            m,
+            geo_w,
+            geo_h,
+            Group::Ple,
+        )?;
         // FN38: `ple.value_proj` = `mtp.fc`'s bands to 2,048 rows, the wide rung above
-        self.gemm("ple.value_proj", rows, pw.pval, val, m, H, H, Group::Ple)?;
-        let gv = self.s(m * W * 2)?;
-        let xc = self.s(m * W * 2)?;
-        let xs = self.s(m * W * 2)?;
+        self.gemm(
+            "ple.value_proj",
+            rows,
+            pw.pval,
+            val,
+            m,
+            geo_h,
+            geo_h,
+            Group::Ple,
+        )?;
+        let gv = self.s(m * geo_w * 2)?;
+        let xc = self.s(m * geo_w * 2)?;
+        let xs = self.s(m * geo_w * 2)?;
         self.run(
             "fn_ple_gate_combine",
             [m, 1, 1],
@@ -5890,13 +7227,14 @@ impl<'d> Emitter<'d> {
             ],
             Group::Ple,
         )?;
-        let out = self.s(m * W * 2)?;
-        let po = self.s(m * W * 2)?;
+        let out = self.s(m * geo_w * 2)?;
+        let po = self.s(m * geo_w * 2)?;
         let sin = st.ple_st[(cc.chunk % 2) as usize];
         let sout = st.ple_st[((cc.chunk + 1) % 2) as usize];
         self.run(
             "fn_ple_conv",
-            [m, 5, 1],
+            // QW4-WP1c: y = the stream's 2,048-column blocks (Flash-Next 5, Qwen4 4)
+            [m, geo_w / 2048, 1],
             256,
             vec![
                 Arg::P(xc),
@@ -5910,7 +7248,7 @@ impl<'d> Emitter<'d> {
                 Arg::P(sout),
                 Arg::P(cc.drop),
                 Arg::P(cc.hi32),
-                Arg::I(PLE_HIST as i32),
+                Arg::I(ple_hist() as i32),
                 Arg::P(out),
                 Arg::P(po),
             ],
@@ -5984,6 +7322,7 @@ pub fn emit_layer(
     ar: &mut Option<&mut dyn Reduce>,
     hook: &mut dyn XptrHook,
 ) -> anyhow::Result<Vec<LayerOut>> {
+    let geo_h = ems[0].dims.h;
     let n = ems.len();
     // TP=2 is the emitters' own dims: the one-process form emits both ranks, a worker process its
     // own rank only (FN13); the reduce is emitted either way.
@@ -6020,8 +7359,10 @@ pub fn emit_layer(
         em.mix_next = None;
         em.mix_red = None;
         em.fuse86_saved = 0;
+        em.i8r_saved = 0;
         em.df_saved = 0;
         em.pf122_added = 0;
+        em.df2_added = 0;
         em.mq3_added = 0;
     }
     // FN85: an incoming MoE partial (the previous layer's `Pending.rp`) is reduced by this layer's
@@ -6034,7 +7375,7 @@ pub fn emit_layer(
         );
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
         let ch = red
-            .rp_channel(ems, m * H)
+            .rp_channel(ems, m * geo_h)
             .context("the reduce gave no prologue channel for an rp partial")?;
         ch.into_iter().map(Some).collect()
     } else {
@@ -6060,7 +7401,7 @@ pub fn emit_layer(
                 && ems
                     .iter()
                     .all(|e| !e.rules.hc.rr_producer && e.mix_cell_fuses(m));
-            match form.then(|| red.mix_channel(ems, m * H)).flatten() {
+            match form.then(|| red.mix_channel(ems, m * geo_h)).flatten() {
                 Some(ch) => {
                     for (r, em) in ems.iter_mut().enumerate() {
                         em.mix_next = Some(ch[r]);
@@ -6105,11 +7446,35 @@ pub fn emit_layer(
                     "L{l}: a prologue-reduce partial reached a {mode:?} mix"
                 );
                 let ch = rp_in[r].context("a prologue-reduce partial without its channel")?;
-                let out = em.s(m * H * 2)?;
+                let out = em.s(m * geo_h * 2)?;
                 em.rp_next = Some(RpIn { ch, out });
             }
         }
         let mo = em.mix(&lw.ahc, mode, MixOut::Bf16, m, src, blk, inj, false, pre)?;
+        // QW4-DFP-A3: the DFlash2 drafter's tap (the attention-side mixer output = the block input)
+        if let (Some(tb), false) = (em.df2_tap, lw.mtp) {
+            if let Some(q) = super::df2spec::TAP_LAYERS.iter().position(|&t| t == l) {
+                ensure!(
+                    m <= em.df2_tap_rows,
+                    "QW4-DFP: a {m}-row pass past the tap buffer's {} rows",
+                    em.df2_tap_rows
+                );
+                let plane = em.df2_tap_rows * geo_h * 2;
+                let n16 = m * geo_h * 2 / 16;
+                em.run(
+                    "fn119b_copy",
+                    [n16.div_ceil(256), 1, 1],
+                    256,
+                    vec![
+                        Arg::P(mo.bi),
+                        Arg::P(tb + q as u64 * plane),
+                        Arg::I(i32::try_from(n16)?),
+                    ],
+                    Group::Hc,
+                )?;
+                em.df2_added += 1;
+            }
+        }
         if let Some((log, _)) = em.pregate.filter(|_| cc[r].decode && !lw.mtp) {
             ensure!(
                 m <= PREGATE_ROWS,
@@ -6160,13 +7525,13 @@ pub fn emit_layer(
                 .is_ok_and(|p| has_rp_twin(&e.hc_route(&p.down.symbol)))
         });
         let ch = if rp_form && twins {
-            red.rp_channel(ems, m * H)
+            red.rp_channel(ems, m * geo_h)
         } else {
             None
         };
         if let Some(ch) = ch {
             for (r, em) in ems.iter_mut().enumerate() {
-                let out = em.s(m * H * 2)?;
+                let out = em.s(m * geo_h * 2)?;
                 att_rp[r] = Some(RpIn { ch: ch[r], out });
                 em.ar_rp[0] += 1;
                 em.ar_rp_saved += 1;
@@ -6178,12 +7543,12 @@ pub fn emit_layer(
                 }
             }
             let next: Vec<(u64, u64)> = am.iter().map(|o| (o.hid, o.injo)).collect();
-            (att, att_pre) = red.reduce_hc(ems, &att, m * H, false, &next)?;
+            (att, att_pre) = red.reduce_hc(ems, &att, m * geo_h, false, &next)?;
         }
     }
     for (r, em) in ems.iter_mut().enumerate() {
         if em.layer == em.tap_layer {
-            em.taps.push(("att".into(), att[r], m * H * 2));
+            em.taps.push(("att".into(), att[r], m * geo_h * 2));
         }
     }
     let mut mms = Vec::with_capacity(n);
@@ -6245,7 +7610,7 @@ pub fn emit_layer(
     // layer is a target layer without PLE (the PLE layer's combine and the final mixer keep the
     // standalone reduce), at the arm's form; it then lives in the carry like the reduced output
     let moe_rp = rp_form
-        && l + 1 < super::plan::LAYERS
+        && l + 1 < super::plan::geo_layers()
         && l + 1 != super::plan::PLE_LAYER
         && ems.iter().all(|e| {
             e.rules
@@ -6287,7 +7652,7 @@ pub fn emit_layer(
     if tp2 && !moe_rp {
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
         if far_form {
-            if let Some(ch) = red.far_channel(ems, m * H) {
+            if let Some(ch) = red.far_channel(ems, m * geo_h) {
                 for (r, em) in ems.iter_mut().enumerate() {
                     em.far_next = Some(ch[r]);
                     em.ar_far_saved += 1;
@@ -6337,7 +7702,7 @@ pub fn emit_layer(
     if tp2 && !moe_rp && !far_used {
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
         let next: Vec<(u64, u64)> = mms.iter().map(|o| (o.hid, o.injo)).collect();
-        (mos, mos_pre) = red.reduce_hc(ems, &mos, m * H, true, &next)?;
+        (mos, mos_pre) = red.reduce_hc(ems, &mos, m * geo_h, true, &next)?;
     }
     Ok((0..n)
         .map(|r| LayerOut {
@@ -6469,11 +7834,12 @@ pub fn emit_head(
     m: u64,
     all_rows: bool,
 ) -> anyhow::Result<u64> {
+    let geo_h = em.dims.h;
     let half = VOCAB / 2;
     let per = u64::from(2 / em.dims.tp);
     let rows = if all_rows { m } else { 1 };
     let lg = em.s(rows * per * half * 2)?;
-    let first = fx + (m - rows) * H * 2;
+    let first = fx + (m - rows) * geo_h * 2;
     // FN61c: the target's decode-form post after a W8 layer reads the W8 head; FN61g: every post
     // does once the bf16 head is dropped (`w8-head`: the drafter's head = the verify step's bytes)
     let t8h = em.t8_head.filter(|_| em.t8_post || em.head_bf16_dropped);
@@ -6484,18 +7850,18 @@ pub fn emit_head(
     );
     if let Some((hw, hs)) = t8h {
         ensure!(per == 1, "the W8 head is TP=2 only");
-        em.w8_gemm(first, hw, hs, lg, rows, half, H, half, Group::Head)?;
+        em.w8_gemm(first, hw, hs, lg, rows, half, geo_h, half, Group::Head)?;
     } else {
         for s in 0..per {
             ensure!(per == 1 || rows == 1, "TP=1 head halves at one row only");
             em.gemm(
                 "head.tp2",
                 first,
-                head + s * half * H * 2,
+                head + s * half * geo_h * 2,
                 lg + s * half * 2,
                 rows,
                 half,
-                H,
+                geo_h,
                 Group::Head,
             )?;
         }
@@ -6532,6 +7898,7 @@ mod fn51e_tests {
                 live: n.saturating_sub(1).max(1),
                 pad: Some(8),
                 idx: None,
+                tail: None,
             };
             let (na, dr) = (vec![1; n], vec![0; n]);
             let (a, ao) = ChunkConsts::host_verify_at(&pos, w, &na, &dr, short, w, pads);
@@ -6598,6 +7965,7 @@ mod fn51e_tests {
                     live: n,
                     pad: Some(8),
                     idx: None,
+                    tail: None,
                 };
                 let row = le32(&(0..nb as i32).collect::<Vec<_>>());
                 let t0 = std::time::Instant::now();
@@ -6624,5 +7992,54 @@ mod fn51e_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod qw4_dims_tests {
+    use super::*;
+
+    /// QW4-WP1: `Dims::new` (now `Dims::of` at Flash-Next's geometry) gives the pre-QW4 constants
+    /// field for field; Qwen4-35B-A3B's shard is the plan's (docs/QWEN4-35B.md §3 #2).
+    #[test]
+    fn qw4_dims_of_flashnext_is_the_old_const_table() {
+        for tp in [1u32, 2] {
+            for rank in 0..tp {
+                let t = u64::from(tp);
+                let d = Dims::new(tp, rank);
+                let (nq, nkv) = (24 / t, 2 / t);
+                assert_eq!(
+                    (d.hk, d.hv, d.conv, d.zn, d.nq, d.nkv),
+                    (16 / t, 48 / t, 10240 / t, 6144 / t, nq, nkv)
+                );
+                assert_eq!(d.gn, 10240 / t + 6144 / t + 2 * (48 / t));
+                assert_eq!(d.qn, nq * 2 * HD + 2 * nkv * HD + 640);
+                assert_eq!(d.v_off, nq * 2 * HD + nkv * HD);
+                assert_eq!(d.idx_off, nq * 2 * HD + 2 * nkv * HD);
+                assert_eq!(
+                    (d.eloc, d.e_lo, d.shared),
+                    (512 / tp, rank * (512 / tp), rank == 0)
+                );
+                assert!(!d.xtp2 && !d.xnv && !d.xnv_plain && !d.xmq && !d.xmq_sh);
+                assert_eq!(
+                    (d.h, d.w),
+                    (geo_h(), geo_w()),
+                    "the swept exec::H / W sites read these"
+                );
+            }
+        }
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let q = Dims::of(&QwGeom::from_config(&cfg), 2, 1).unwrap();
+        assert_eq!(
+            (q.hk, q.hv, q.conv, q.zn, q.nq, q.nkv),
+            (8, 16, 4096, 2048, 8, 1)
+        );
+        assert_eq!(q.qn, 8 * 2 * 256 + 2 * 256 + 640);
+        assert_eq!((q.h, q.w), (2048, 8192));
+        assert_eq!((q.eloc, q.e_lo, q.shared), (128, 128, false));
+        assert!(Dims::of(&QwGeom::from_config(&cfg), 3, 0).is_err());
     }
 }

@@ -160,6 +160,19 @@ pub const INK58_CONTROL: &str = "--ink-p58 none";
 /// `ink60_f16_{nv,mx}_g*`: the block scale folded into the f16 weight at LDS staging (exact), one f32
 /// WMMA accumulation over K instead of a zero-started fp8 WMMA + one FMA a group.
 pub const DEFAULT_INK60: &str = "none";
+/// INK-NUM: `--ink-num` -- the prefill NUMERICS study arms (`hip/ink_num.hip`; `none` = off, THE DEFAULT
+/// and the control): `q<Q>p<V>` = the global + local `ink_fa35_wm128` launches on `ink_num_fa_q<Q>p<V>`
+/// (Q 1 = fp8 e4m3 QK^T, 2 = int8 QK^T, per-row q / per-key k scales; V 1 = fp8 PV, 2 = u8 x int8 PV,
+/// per-key v scales; 0 = the parent's dtype); `i8r` = the W8A8 trunk with ONE activation scale a row
+/// (`ink_num_q8r` + `ink_num_i8r_m2n1_g4x4_b` on the trunk8 record, no requant) wherever INK58's tile runs.
+/// INK-ROTF (2026-11-30, the user's approval on a clean confirmation round; LEDGER INK-ROTF): THE DEFAULT is
+/// `i8r,r256` = INK-ROT's per-row trunk on block-Hadamard-256-rotated rows (`ink_rot_q8r_h256` + the per-row
+/// `_b` GEMM on the `inkrot-h256` overlay, `tools/pack/build_inkrot_overlay.py`; engages at >= 128 rows).
+/// A missing overlay, or one whose records do not bind (sha256) to the served pack, STANDS DOWN to `none`
+/// with one loud `INKROT FALLBACK` boot line (never FATAL). [`INKROT_CONTROL`] = the rollback.
+pub const DEFAULT_INK_NUM: &str = "i8r,r256";
+/// INK-ROTF: the pre-flip prefill numerics (`none`: the per-tensor W8A8 trunk) = the rollback.
+pub const INKROT_CONTROL: &str = "--ink-num none";
 /// INK61: `--ink-p61` -- the byte-equal prefill stack (`hip/ink_p61.hip`; letters, `none` = off, the
 /// control): `a` = the MXFP8 expert GEMMs on INK37's 64-row tile (`ink61_mx8_tm4_n2_g*`), `b` = the
 /// prefill router + the MoE act quant in one launch (`ink61_route_q8_e128_r4`); `all` = every letter.
@@ -209,11 +222,65 @@ pub const DEFAULT_INK_DRAFT_VOCAB: u64 = 32_768;
 pub const DEFAULT_INK_DRAFT_GEMV: &str = "sk";
 /// INK22: INK21's stacked arm C as the serve defaults (INK26: the user's flip; the control =
 /// [`INK22_CONTROL`]).
-pub const DEFAULT_INK_MTP_BATCH: &str = "2:2,4:2,8:2";
+/// INK-NSLOTFLIP: the batched table drafts 7 at every live count (`2:7,4:7,8:7`, the scheduler's
+/// depth-7 reservation) and the heterogeneous round spreads [`DEFAULT_INK_MTP_HET`] = 24 verify
+/// rows by the running-product top-1 probability (INK-NSLOT's arm: byte-equal smoke / conc law
+/// 72 / 72 / needle / logprobs, BetterBench conc-8 +7.9 % disjoint, single tied over 8 pairs,
+/// 0 % KV; the user's call 2026-12-03; LEDGER INK-NSLOT, INK-NSLOTFLIP); [`INKNSLOT_CONTROL`] =
+/// the rollback (INK22's uniform depth-2 table). Under DSpark the het round stands down by name
+/// and the default table goes back to [`INKNSLOT_CONTROL_BATCH`] with it ([`InkFlags::resolved`]).
+pub const DEFAULT_INK_MTP_BATCH: &str = "2:7,4:7,8:7";
+pub const DEFAULT_INK_MTP_HET: u64 = 24;
+/// INK-NSLOTFLIP: the pre-flip batched table (INK22's uniform depth 2) and the rollback by flag.
+pub const INKNSLOT_CONTROL_BATCH: &str = "2:2,4:2,8:2";
+pub const INKNSLOT_CONTROL: &str = "--ink-mtp-batch 2:2,4:2,8:2 --ink-mtp-het 0";
 pub const DEFAULT_INK_DRAFT_MM: &str = "wmma";
 /// INK30: + `r1` (INK28's one-workgroup route, widened to <= 32 rows by INK30; flipped on the
 /// h3-h6 BetterBench pairs; the control = `--ink-fuse all17,cl8`).
-pub const DEFAULT_INK_FUSE: &str = "all17,cl8,r1";
+/// INKP30R: + `p30` (INK30's DPP / permlanex16 twins of ink_xsd, ink_xsdc, ink_combine_push,
+/// ink_msg_z3, ink_msg_out3n; byte-equal, re-gated on main c4050f0d; LEDGER INKP30R);
+/// [`INKP30R_CONTROL`] = the rollback (INK30's default, the shipped parents).
+/// INKL1: + `l1` (the NVFP4 MoE back half in two launches at the decode tile, `ink_l1`: gate_up +
+/// SwiGLU epilogue + ticketed quant, down + combine + push by the last local route; byte-equal,
+/// gated on main 77698324; LEDGER INKL1); [`INKL1_CONTROL`] = the rollback (the four-launch chain).
+/// FN-MQFLAT: + `mq` (`ink_l1mq`: INKL1's back half on GLOBAL weight addressing, A staged first branchless, LDS-only
+/// slab barriers; byte-equal, gated on main 9c5fefba; LEDGER FN-MQFLAT); [`INKMQ_CONTROL`] = the rollback (INKL1's
+/// default, the shipped ink_l1).
+/// INK-S2: + `l2,gv,g2` (the decode visit's MoE scratch outside the zeroed region + the 8-bit trunk GEMVs on gv's
+/// branchless staging and g2's split row-chain walk; byte-equal, gated on main 6ec52941; LEDGER INK-S2);
+/// [`INKS2_CONTROL`] = the rollback (FN-MQFLAT's default).
+/// INK-MSG2: + `mg` (the prefill message gate in one launch, `ink_mg_t16_n768`, above MG_MIN_ROWS = 127 rows;
+/// byte-equal, gated on inkmsg2 281ca156; LEDGER INK-MSG2); [`INKMSG_CONTROL`] = the rollback (INK-S2's default).
+/// DMA-WIRE2: + `dw` (the TP2 prefill reduces of >= 256 rows on the pulled SDMA wire, `saber_hip::DmaWire` +
+/// `ink_dw`; byte-equal to ink_xw55_c16, prefill +2.2..+2.7 % at 16k / 32K, gated on dmawire a2305634; LEDGER
+/// DMA-WIRE2); [`DMAWIRE_CONTROL`] = the rollback (INK-MSG2's default). Stands down by name on one card.
+/// INK-WVFLIP: + `wv` (INK-WAVE2's served cross-chunk wavefront: two grid prefill chunks of the lone admitted
+/// sequence a pair, phase-interleaved on the `dw` wire, the scheduler's 2 x chunk rung only while nothing decodes;
+/// byte-equal served, prefill +4.2..+5.4 % at 4k..32K, update p99 / TTFT / conc-8 tied, single decode -1.30 %
+/// pooled = the user's accepted trade (2026-12-01, "flip it on"), gated on inkwave2 b21e53a9; LEDGER INK-WAVE2,
+/// INK-WVFLIP); [`INKWAVE_CONTROL`] = the rollback (DMA-WIRE2's default). Rides `dw`: stands down by name with it.
+/// INK-FRFLIP: + `fr` (INK-FAR's prefill attention restage: the wm128 launches on `ink_far_db128`; byte-equal 23 / 23
+/// on card 1 and pfc 0 differ, served prefill +3.3 % (16k) / +4.9 % (32K) over 4 pairs, decode untouched, 0 VRAM;
+/// the user's call (2026-12-02, "yes, flip fr so its default"), gated on inkfar; LEDGER INK-FAR, INK-FRFLIP);
+/// [`INKFAR_CONTROL`] = the rollback (INK-WVFLIP's default).
+pub const DEFAULT_INK_FUSE: &str = "all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv,fr";
+pub const INKP30R_CONTROL: &str = "--ink-fuse all17,cl8,r1";
+/// INKL1: the four-launch MoE back half (the control of `l1` = the rollback; INKP30R's default).
+pub const INKL1_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30";
+/// FN-MQFLAT: the FLAT-addressed ink_l1 back half (the control of `mq` = the rollback; INKL1's default).
+pub const INKMQ_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1";
+/// INK-S2: the stack without `l2,gv,g2` (the control of the INK-S2 flip = the rollback; FN-MQFLAT's default).
+pub const INKS2_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq";
+/// INK-MSG2: the stack without `mg` (the control of the INK-MSG2 flip = the rollback; INK-S2's default).
+pub const INKMSG_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2";
+/// DMA-WIRE2: the stack without `dw` (the control of the DMA-WIRE2 flip = the rollback; INK-MSG2's default).
+pub const DMAWIRE_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg";
+/// INK-WVFLIP: the stack without `wv` (the control of the INK-WVFLIP flip = the rollback; DMA-WIRE2's default):
+/// gives back INK-WAVE2's +4.2..+5.4 % prefill for its -1.30 % single decode and the second arena (+2.07 GiB a card).
+pub const INKWAVE_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw";
+/// INK-FRFLIP: the stack without `fr` (the control of the INK-FRFLIP flip = the rollback; INK-WVFLIP's default):
+/// the prefill attention back on `ink_fa35_wm128` (gives back INK-FAR's +3.3 / +4.9 % prefill at 16k / 32K).
+pub const INKFAR_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv";
 pub const DEFAULT_INK_BATCH_PLAIN: &str = "rel,first3";
 pub const DEFAULT_INK_BATCH_APPEND: &str = "graph,pfmm";
 /// INK26: the pre-flip serve defaults as flags (the rollback / the paired control E): INK22's five
@@ -314,7 +381,8 @@ pub struct InkFlags {
     /// INK20: the serve plane's batched speculation (`--ink-serve`): drafts a verify by live
     /// count, `B:K,...` (e.g. `2:2,4:2,8:2`; a live count takes the largest entry <= it, K 0 =
     /// plain decode); every live sequence keeps its own drafter context and the step runs ONE
-    /// multi-sequence verify. INK22: **`2:2,4:2,8:2` IS THE DEFAULT** (stands down by name at
+    /// multi-sequence verify. INK22: `2:2,4:2,8:2` was the default; INK-NSLOTFLIP:
+    /// **`2:7,4:7,8:7` IS THE DEFAULT** (with `--ink-mtp-het 24`; stands down by name at
     /// `--ink-serve-seqs 1`); `off` (or empty) = OFF, the control (drafts only at one live)
     #[arg(long, default_value = DEFAULT_INK_MTP_BATCH)]
     pub ink_mtp_batch: String,
@@ -337,6 +405,18 @@ pub struct InkFlags {
     /// table's K and to 32 multi-verify rows). The walk is unchanged (the MTP law)
     #[arg(long, default_value = "off")]
     pub ink_mtp_bgate: String,
+    /// INK-NSLOT: the HETEROGENEOUS batched round (INK-NSLOTFLIP: 24 = THE DEFAULT; 0 = INK20's
+    /// uniform depth, the control, `INKNSLOT_CONTROL`): `--ink-mtp-het R` drafts every live
+    /// sequence at depth 7 in the one
+    /// batched drafter pass and verifies R rows in all (2..=32; a live count with fewer possible
+    /// rows verifies them all) in ONE multi verify, the rows spread over the sequences by the
+    /// drafts' running-product top-1 probability (the largest first, every sequence >= its
+    /// anchor row). Needs the DFlash2 drafter and a batched table whose K covers 7
+    /// (`--ink-mtp-batch 2:7,4:7,8:7`: the scheduler's reservation). The walk is unchanged.
+    /// Under DSpark it stands down by name (`InkFlags::resolved`); without batched speculation
+    /// (`--ink-mtp-batch off`, one slot) it stands down at the serve boot.
+    #[arg(long, default_value_t = DEFAULT_INK_MTP_HET)]
+    pub ink_mtp_het: u64,
     /// INK23: the serve plane's prompt-prefix cache: N nodes a rank (1..16), each one sequence's
     /// whole cross-token state at a prompt cut (every visit's KV pages + conv states, the
     /// drafter's context); a prompt reloads the longest stored proper prefix and stores its cut
@@ -516,7 +596,8 @@ pub struct InkFlags {
     /// fused form, `ink_xsdc`) + `rt` (the route tail per row, `ink_route_fused_rt`)); `all11` =
     /// the control; `g16` = the 8-bit GEMVs on the 16-wide tile at every N (an arm)
     /// INK22: the default is `all17,cl8` (+ the 2..8-row GEMVs on the column-lane GEMM); `all17`
-    /// = the control
+    /// = the control. INK30: + `r1`; INKP30R: + `p30` (`all17,cl8,r1` = the rollback);
+    /// INKL1: + `l1` (`all17,cl8,r1,p30` = the rollback)
     #[arg(long, default_value = DEFAULT_INK_FUSE)]
     pub ink_fuse: String,
     /// INK15: the prefill GEMMs (M > 8 rows): `pf` = `ink_pf`'s re-tiles (the parents' order, a
@@ -575,6 +656,9 @@ pub struct InkFlags {
     /// INK60: the f16 scale-folded MoE prefill GEMM (`DEFAULT_INK60` = none = the control): f16
     #[arg(long = "ink-p60", default_value = DEFAULT_INK60)]
     pub ink60: String,
+    /// INK-NUM / INK-ROTF: prefill numerics (`DEFAULT_INK_NUM` = i8r,r256; `none` = the rollback): q1p0 | q1p1 | q2p0 | q2p1 | q2p2 | q0p1, i8r | i8c, r128 | r256
+    #[arg(long = "ink-num", default_value = DEFAULT_INK_NUM)]
+    pub ink_num: String,
     /// INK61: the byte-equal prefill stack (`DEFAULT_INK61` = ab; `none` = the control): letters a | b, all
     #[arg(long = "ink-p61", default_value = DEFAULT_INK61)]
     pub ink61: String,
@@ -593,6 +677,12 @@ pub struct InkFlags {
     /// INK60: the reference's top-20 ids a position (`<dir>/<id>.i32`, [rows, 20] i32 little-endian)
     #[arg(long)]
     pub ink_pfk_ref: Option<PathBuf>,
+    /// INK-WAVE (a PRICING probe, never served): `nowait` = the DMA wire's consumers never wait their
+    /// slab (the copy runs beside the compute, its rows unread: garbage numerics, the wavefront's ceiling
+    /// with the copy engine's co-runner tax), `nowire` = `nowait` without the copy (the tax's control);
+    /// `none` = off (the default)
+    #[arg(long, hide = true, default_value = "none")]
+    pub ink_wave_probe: String,
     /// INK54: serve-plane scheduling arms (`DEFAULT_INK54` = none = the control): il<N>
     #[arg(long = "ink-p54", default_value = DEFAULT_INK54)]
     pub ink54: String,
@@ -642,6 +732,10 @@ pub struct InkFlags {
     /// INK14: the 8-bit trunk overlay (`ink14-trunk8/1`; default `<pack>/trunk8`)
     #[arg(long)]
     pub ink_trunk8_dir: Option<PathBuf>,
+    /// INK-ROT: the requantized overlay of `--ink-num i8c` / `r<B>` (`inkrot-overlay/1`; default
+    /// `<pack>/inkrot-<none|h128|h256>`); read only by those arms
+    #[arg(long)]
+    pub ink_rot_dir: Option<PathBuf>,
     /// INK7: the cross-visit arena (MiB)
     #[arg(long, default_value_t = 1_024)]
     pub ink_pass_mib: u64,
@@ -777,6 +871,33 @@ impl InkFlags {
         if f.ink_drafter == "dspark" {
             f.ink_dflash2_path = None;
         }
+        // INK-NSLOTFLIP: the heterogeneous round reads the DFlash2 walk's per-sequence top-1
+        // probabilities (`drafts_multi_conf`); under DSpark it stands down by name and the
+        // default table goes back to INK-NSLOT's control table with it, so `INK51_CONTROL`
+        // rolls the drafter back to its pre-flip batched round (the harness: silent, unused)
+        if f.ink_drafter != "dflash2" && f.ink_mtp_het > 0 {
+            let table = f.ink_mtp_batch == DEFAULT_INK_MTP_BATCH;
+            if f.ink_serve.is_some() {
+                said.push(format!(
+                    "INKNSLOT het: --ink-mtp-het {} STANDS DOWN (drafter {}: only the DFlash2 \
+                     walk reports every sequence's top-1 probabilities){}",
+                    f.ink_mtp_het,
+                    f.ink_drafter,
+                    if table {
+                        format!(
+                            "; --ink-mtp-batch {DEFAULT_INK_MTP_BATCH} -> \
+                             {INKNSLOT_CONTROL_BATCH} with it"
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            f.ink_mtp_het = 0;
+            if table {
+                f.ink_mtp_batch = INKNSLOT_CONTROL_BATCH.into();
+            }
+        }
         let draft = pack_dir.join("draft");
         let has_draft = draft.join("manifest.json").is_file();
         if f.ink_mtp.is_none() && !has_draft {
@@ -851,6 +972,7 @@ impl Default for InkFlags {
             ink_mtp_batch: DEFAULT_INK_MTP_BATCH.into(),
             ink_mtp_gate: "auto".into(),
             ink_mtp_bgate: "off".into(),
+            ink_mtp_het: DEFAULT_INK_MTP_HET,
             ink_prefix_cache: 0,
             ink_prefix_min: 64,
             ink_prefix_cache_verify: false,
@@ -903,11 +1025,13 @@ impl Default for InkFlags {
             ink55: DEFAULT_INK55.into(),
             ink58: DEFAULT_INK58.into(),
             ink60: DEFAULT_INK60.into(),
+            ink_num: DEFAULT_INK_NUM.into(),
             ink61: DEFAULT_INK61.into(),
             ink62: DEFAULT_INK62.into(),
             ink_p62_routes: false,
             ink_pfk: 0,
             ink_pfk_ref: None,
+            ink_wave_probe: "none".into(),
             ink54: DEFAULT_INK54.into(),
             ink43: DEFAULT_INK43.into(),
             ink_p43_trace: false,
@@ -919,6 +1043,7 @@ impl Default for InkFlags {
             ink_chunk: 1_024,
             ink_trunk: None,
             ink_trunk8_dir: None,
+            ink_rot_dir: None,
         }
     }
 }
@@ -1861,13 +1986,20 @@ mod tests {
             DEFAULT_INK_MTP_GATE.to_string(),
             "w8".to_string(),
         );
-        // no DFlash2 pack: DSpark, said by name
+        // no DFlash2 pack: DSpark, said by name (INK-NSLOTFLIP: the het round with it, the
+        // default table back to INK-NSLOT's control table)
         let (r, said) = serve.resolved(&pack);
         assert_eq!(df2(&r), dspark);
         assert_eq!(r.dflash2().unwrap(), None);
         assert!(
-            said.len() == 1 && said[0].starts_with("INK51 drafter: STANDS DOWN"),
+            said.len() == 2
+                && said[0].starts_with("INK51 drafter: STANDS DOWN")
+                && said[1].starts_with("INKNSLOT het: --ink-mtp-het 24 STANDS DOWN"),
             "{said:?}"
+        );
+        assert_eq!(
+            (r.ink_mtp_het, r.ink_mtp_batch.as_str()),
+            (0, INKNSLOT_CONTROL_BATCH)
         );
         // the sibling pack with the iu8 section: DFlash2 iu8 at prod:0.4:2, depth 7
         let sib = root.join("inkling-2-mini-dflash2");
@@ -1882,6 +2014,11 @@ mod tests {
             "iu8".to_string(),
         );
         assert_eq!(df2(&r), want);
+        // INK-NSLOTFLIP: under DFlash2 the het round and the depth-7 table stand
+        assert_eq!(
+            (r.ink_mtp_het, r.ink_mtp_batch.as_str()),
+            (DEFAULT_INK_MTP_HET, DEFAULT_INK_MTP_BATCH)
+        );
         assert_eq!(
             r.dflash2().unwrap().as_deref(),
             Some(pack.join("../inkling-2-mini-dflash2").as_path())
@@ -1899,6 +2036,31 @@ mod tests {
         };
         let (r, said) = rb.resolved(&pack);
         assert_eq!(df2(&r), dspark);
+        // INK-NSLOTFLIP: INK51_CONTROL rolls the batched round back too (by name); an explicit
+        // non-default table is kept; the harness stands the het round down silently
+        assert!(
+            said.len() == 1 && said[0].contains("2:7,4:7,8:7 -> 2:2,4:2,8:2"),
+            "{said:?}"
+        );
+        assert_eq!(
+            (r.ink_mtp_het, r.ink_mtp_batch.as_str()),
+            (0, INKNSLOT_CONTROL_BATCH)
+        );
+        let rbt = InkFlags {
+            ink_mtp_batch: "2:3,8:2".into(),
+            ..rb.clone()
+        };
+        let (r, said) = rbt.resolved(&pack);
+        assert_eq!((r.ink_mtp_het, r.ink_mtp_batch.as_str()), (0, "2:3,8:2"));
+        assert!(said.len() == 1 && !said[0].contains("->"), "{said:?}");
+        let rbc = InkFlags {
+            ink_mtp_het: 0,
+            ink_mtp_batch: INKNSLOT_CONTROL_BATCH.into(),
+            ..rb.clone()
+        };
+        assert!(rbc.resolved(&pack).1.is_empty());
+        let (r, said) = InkFlags::default().resolved(&pack);
+        assert_eq!(r.ink_mtp_het, 0);
         assert!(said.is_empty(), "{said:?}");
         let w8 = InkFlags {
             ink_draft_layers: "w8".into(),

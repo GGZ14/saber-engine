@@ -80,6 +80,11 @@ pub enum PleSourceKind {
     CkptBf16,
     /// Qwen's first-party fp8 table (GATED): 160 B rows + one per-table bf16 scale.
     QwenFp8,
+    /// FITQ-I4 (opt-in `--fn-ple-fmt int8row`): a FITQ container's `int8row` table read IN PLACE
+    /// (FITQ by Morrowmake, Apache-2.0; FORMAT.md §5.3): `row_dim` B rows of `u` (q = u - 128) + one
+    /// fp16 scale a row (the scales are held in RAM, 2 B a row); the staged row is
+    /// bf16(fl32(scale) x fl32(u - 128)) -- the same contract layout as the bf16 source.
+    FitqInt8Row,
 }
 
 /// The gate a gated source must pass.
@@ -121,6 +126,9 @@ pub struct PleIndex {
     pub shards: Vec<PleShard>,
     /// The fp8 table's one scale (1.0 for bf16).
     pub table_scale: f32,
+    /// FITQ-I4: shard `k`'s fp16 scale part (absolute byte offset in its file); empty unless
+    /// [`PleSourceKind::FitqInt8Row`].
+    pub scale_offsets: Vec<u64>,
 }
 
 impl PleIndex {
@@ -156,6 +164,7 @@ impl PleIndex {
         let key = match kind {
             PleSourceKind::CkptBf16 => "ckpt_bf16",
             PleSourceKind::QwenFp8 => "qwen_fp8",
+            PleSourceKind::FitqInt8Row => "fitq_int8row",
         };
         let s = &v["sources"][key];
         let row_bytes = s["row_bytes"]
@@ -163,7 +172,7 @@ impl PleIndex {
             .ok_or_else(|| bad(format!("sources.{key}.row_bytes missing")))?;
         let want = match kind {
             PleSourceKind::CkptBf16 => u64::from(row_dim) * 2,
-            PleSourceKind::QwenFp8 => u64::from(row_dim),
+            PleSourceKind::QwenFp8 | PleSourceKind::FitqInt8Row => u64::from(row_dim),
         };
         if row_bytes != want {
             return Err(bad(format!(
@@ -188,6 +197,7 @@ impl PleIndex {
         }
         let mut files: Vec<PathBuf> = Vec::new();
         let mut shards = Vec::with_capacity(arr.len());
+        let mut scale_offsets = Vec::new();
         let ckpt_dir = s["checkpoint"].as_str().unwrap_or("");
         for (k, sh) in arr.iter().enumerate() {
             if sh["shard"].as_u64() != Some(k as u64) {
@@ -205,7 +215,20 @@ impl PleIndex {
                         .as_str()
                         .ok_or_else(|| bad("qwen_fp8: no file".into()))?,
                 ),
+                // the container's absolute path (no checkpoint-root rewrite: it is not in the ckpt)
+                PleSourceKind::FitqInt8Row => PathBuf::from(
+                    s["file"]
+                        .as_str()
+                        .ok_or_else(|| bad("fitq_int8row: no file".into()))?,
+                ),
             };
+            if kind == PleSourceKind::FitqInt8Row {
+                scale_offsets.push(
+                    sh["scale_offset"]
+                        .as_u64()
+                        .ok_or_else(|| bad(format!("shard {k}: no scale_offset")))?,
+                );
+            }
             let fi = match files.iter().position(|f| *f == path) {
                 Some(i) => i,
                 None => {
@@ -222,7 +245,7 @@ impl PleIndex {
             });
         }
         let table_scale = match kind {
-            PleSourceKind::CkptBf16 => 1.0,
+            PleSourceKind::CkptBf16 | PleSourceKind::FitqInt8Row => 1.0,
             PleSourceKind::QwenFp8 => s["table_scale"]["value"]
                 .as_f64()
                 .ok_or_else(|| bad("qwen_fp8.table_scale.value missing".into()))?
@@ -238,6 +261,7 @@ impl PleIndex {
             files,
             shards,
             table_scale,
+            scale_offsets,
         })
     }
 
@@ -259,7 +283,59 @@ impl PleIndex {
     /// Staged bytes per token.
     #[must_use]
     pub fn bytes_per_token(&self) -> u64 {
-        self.row_bytes * u64::from(self.rows_per_token)
+        self.out_row_bytes() * u64::from(self.rows_per_token)
+    }
+
+    /// FITQ-I4: one STAGED row's bytes (bf16 `row_dim` for the int8row source; else the read row).
+    #[must_use]
+    pub fn out_row_bytes(&self) -> u64 {
+        match self.kind {
+            PleSourceKind::FitqInt8Row => u64::from(self.row_dim) * 2,
+            _ => self.row_bytes,
+        }
+    }
+}
+
+/// FITQ-I4: fp16 bits -> f32 (exact; subnormals, inf, NaN kept).
+#[must_use]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let s = u32::from(h >> 15) << 31;
+    let e = u32::from((h >> 10) & 0x1f);
+    let m = u32::from(h & 0x3ff);
+    let bits = if e == 0 {
+        if m == 0 {
+            s
+        } else {
+            // subnormal: m x 2^-24, exact in f32
+            let v = (m as f32) * (1.0 / 16_777_216.0);
+            return if s != 0 { -v } else { v };
+        }
+    } else if e == 31 {
+        s | 0x7f80_0000 | (m << 13)
+    } else {
+        s | ((e + 112) << 23) | (m << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// FITQ-I4: f32 -> bf16 bits, round to nearest even (NaN kept quiet).
+#[must_use]
+pub fn f32_to_bf16_rne(x: f32) -> u16 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return ((b >> 16) | 0x40) as u16;
+    }
+    let r = b.wrapping_add(0x7fff + ((b >> 16) & 1));
+    (r >> 16) as u16
+}
+
+/// FITQ-I4: one int8row row -> bf16 (FITQ FORMAT §5.3 then the §9 table cast):
+/// `bf16(fl32(fl32(scale) x fl32(u - 128)))`. `out` is `u.len() x 2` bytes (little-endian bf16).
+pub fn dequant_int8row(u: &[u8], scale_bits: u16, out: &mut [u8]) {
+    let sc = f16_to_f32(scale_bits);
+    for (c, &v) in u.iter().enumerate() {
+        let x = sc * (f32::from(v) - 128.0);
+        out[2 * c..2 * c + 2].copy_from_slice(&f32_to_bf16_rne(x).to_le_bytes());
     }
 }
 
@@ -758,6 +834,27 @@ pub struct PrefetchCounts {
     pub wait_ms: f64,
 }
 
+/// FITQ-I4: read every shard's fp16 scale part (int8row source; empty otherwise).
+fn load_scales(index: &PleIndex) -> Result<Vec<u16>, PleError> {
+    use std::os::unix::fs::FileExt as _;
+    if index.kind != PleSourceKind::FitqInt8Row {
+        return Ok(Vec::new());
+    }
+    let io = |e: std::io::Error| PleError::Io(e.to_string());
+    let mut out = Vec::with_capacity(index.rows as usize);
+    let mut buf = vec![0u8; index.rows_per_shard as usize * 2];
+    for (k, sh) in index.shards.iter().enumerate() {
+        let f = File::open(&index.files[sh.file as usize]).map_err(io)?;
+        f.read_exact_at(&mut buf, index.scale_offsets[k])
+            .map_err(io)?;
+        out.extend(
+            buf.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]])),
+        );
+    }
+    Ok(out)
+}
+
 /// The PLE row tier: index + reader pool + RAM row cache.
 #[derive(Debug)]
 pub struct PleTier {
@@ -770,6 +867,11 @@ pub struct PleTier {
     pf: PrefetchCounts,
     /// FN121: the per-batch read log (`Some` = on; `--fn-ple-trace`).
     log: Option<Vec<ReadBatch>>,
+    /// FITQ-I4: every row's fp16 scale bits (int8row source only; 2 B a row in RAM).
+    scales: Vec<u16>,
+    /// FITQ-I4b (`--fn-ple-resident`): the whole table page-cache resident (one read-only shared
+    /// mapping a file; `None` = the row cache + drive reads, the DEFAULT).
+    res: Option<Vec<dio::RoMap>>,
 }
 
 impl PleTier {
@@ -782,7 +884,9 @@ impl PleTier {
     ) -> Result<PleTier, PleError> {
         let rb = index.row_bytes as usize;
         let pool = RowReaderPool::new(&index.files, mode, qd, rb)?;
+        let scales = load_scales(&index)?;
         Ok(PleTier {
+            scales,
             cache: RowCache::new(cache_rows, rb),
             pool,
             index,
@@ -790,7 +894,32 @@ impl PleTier {
             pend: None,
             pf: PrefetchCounts::default(),
             log: None,
+            res: None,
         })
+    }
+
+    /// FITQ-I4b (`--fn-ple-resident`, opt-in): map every table file read-only and fault every
+    /// shard's rows into the page cache NOW (shared between the rank processes: one copy in RAM).
+    /// From here a gather copies rows from the mapping: no row cache, no drive reads (a page the
+    /// kernel evicted since is a major fault, counted as an NVMe read). Returns (bytes, seconds).
+    pub fn make_resident(&mut self) -> Result<(u64, f64), PleError> {
+        let io = |e: std::io::Error| PleError::Io(e.to_string());
+        let t = Instant::now();
+        let maps = self
+            .index
+            .files
+            .iter()
+            .map(|f| dio::RoMap::open(f).map_err(io))
+            .collect::<Result<Vec<_>, _>>()?;
+        let span = self.index.rows_per_shard * self.index.row_bytes;
+        let mut bytes = 0;
+        for sh in &self.index.shards {
+            bytes += maps[sh.file as usize]
+                .populate(sh.offset, span)
+                .map_err(io)?;
+        }
+        self.res = Some(maps);
+        Ok((bytes, t.elapsed().as_secs_f64()))
     }
 
     /// FN121: keep a log of every drive batch ([`Self::take_read_log`]); off by default.
@@ -813,6 +942,9 @@ impl PleTier {
     /// resident test at the device gate; a prefetch still in flight is NOT resident.
     #[must_use]
     pub fn resident(&self, ids: &[u64]) -> u64 {
+        if self.res.is_some() {
+            return ids.len() as u64;
+        }
         ids.iter().filter(|&&r| self.cache.contains(r)).count() as u64
     }
 
@@ -824,6 +956,10 @@ impl PleTier {
     pub fn prefetch(&mut self, ids: &[u64]) -> Result<u64, PleError> {
         self.pf.calls += 1;
         self.pf.asked += ids.len() as u64;
+        if self.res.is_some() {
+            self.pf.cached += ids.len() as u64;
+            return Ok(0);
+        }
         let mut want: Vec<u64> = Vec::new();
         let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let inflight: std::collections::HashSet<u64> = self
@@ -917,9 +1053,10 @@ impl PleTier {
         self.settle()?;
         let t0 = Instant::now();
         let rb = self.index.row_bytes as usize;
-        if staged.len() != ids.len() * rb {
+        let ob = self.index.out_row_bytes() as usize;
+        if staged.len() != ids.len() * ob {
             return Err(PleError::Staging(format!(
-                "{} bytes for {} rows of {rb}",
+                "{} bytes for {} rows of {ob}",
                 staged.len(),
                 ids.len()
             )));
@@ -940,7 +1077,29 @@ impl PleTier {
         c.distinct = distinct.len() as u64;
         let mut rows = vec![0u8; distinct.len() * rb];
         let mut misses: Vec<(usize, u64)> = Vec::new();
+        if let Some(maps) = self.res.as_ref() {
+            // FITQ-I4b: page-cache resident -- copy from the mapping; a major fault = a drive read
+            let f0 = dio::thread_majflt();
+            for (k, &r) in distinct.iter().enumerate() {
+                if r >= self.index.rows {
+                    return Err(PleError::Row {
+                        row: r,
+                        rows: self.index.rows,
+                    });
+                }
+                let sh = &self.index.shards[(r / self.index.rows_per_shard) as usize];
+                let b =
+                    (sh.offset + (r % self.index.rows_per_shard) * self.index.row_bytes) as usize;
+                rows[k * rb..(k + 1) * rb]
+                    .copy_from_slice(&maps[sh.file as usize].bytes()[b..b + rb]);
+            }
+            c.nvme_reads = dio::thread_majflt() - f0;
+            c.cache_hits = c.distinct - c.nvme_reads.min(c.distinct);
+        }
         for (k, &r) in distinct.iter().enumerate() {
+            if self.res.is_some() {
+                break;
+            }
             match self.cache.get(r) {
                 Some(b) => {
                     rows[k * rb..(k + 1) * rb].copy_from_slice(b);
@@ -979,9 +1138,21 @@ impl PleTier {
                 self.cache.insert(r, b);
             }
         }
-        for (p, r) in ids.iter().enumerate() {
-            let k = first[r] as usize;
-            staged[p * rb..(p + 1) * rb].copy_from_slice(&rows[k * rb..(k + 1) * rb]);
+        if self.index.kind == PleSourceKind::FitqInt8Row {
+            // FITQ-I4: one fp16 multiply a row into the bf16 contract layout
+            for (p, r) in ids.iter().enumerate() {
+                let k = first[r] as usize;
+                dequant_int8row(
+                    &rows[k * rb..(k + 1) * rb],
+                    self.scales[*r as usize],
+                    &mut staged[p * ob..(p + 1) * ob],
+                );
+            }
+        } else {
+            for (p, r) in ids.iter().enumerate() {
+                let k = first[r] as usize;
+                staged[p * rb..(p + 1) * rb].copy_from_slice(&rows[k * rb..(k + 1) * rb]);
+            }
         }
         c.total_s = t0.elapsed().as_secs_f64();
         self.total.add(&c);
@@ -1005,7 +1176,7 @@ impl PleTier {
         let i = &self.index;
         format!(
             "pletier: {:?} {} rows x {} B in {} shards over {} file(s), {} rows/token = {} B/token staged | \
-             qd {} | row cache {} rows ({:.1} MiB){}",
+             qd {} | row cache {} rows ({:.1} MiB){}{}",
             i.kind,
             i.rows,
             i.row_bytes,
@@ -1018,8 +1189,18 @@ impl PleTier {
             f64::from(self.cache.capacity()) * i.row_bytes as f64 / f64::from(1u32 << 20),
             if i.kind == PleSourceKind::QwenFp8 {
                 format!(" | GATED fp8 source, table scale {}", i.table_scale)
+            } else if i.kind == PleSourceKind::FitqInt8Row {
+                format!(
+                    " | FITQ int8row in place (FITQ by Morrowmake, Apache-2.0), {} B row scales in RAM, staged bf16",
+                    self.scales.len() * 2
+                )
             } else {
                 String::new()
+            },
+            if self.res.is_some() {
+                " | RESIDENT (whole table page-cache mapped, FITQ-I4b)"
+            } else {
+                ""
             }
         )
     }

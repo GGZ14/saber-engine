@@ -746,6 +746,157 @@ pub const SIG_MACFN3_TOK_SH: &[SigArg] = &[
     a("e_shared", I32),
 ];
 
+/// TQD-D: the tqd4 fused back half (`tqd4_back_h2_tk`, tools/gen_tqd4_back.py): [`SIG_MACFN7_BACK`]
+/// (`a` / `as` = the MACaQ token rows of the shared expert) + the layer's gate_up input signs, the
+/// tqd4 token rows (int8 + sx + sa), the down rows' sa, the shared expert's id and the rank.
+pub const SIG_TQD4_BACK: &[SigArg] = &[
+    a("a", Buffer),
+    a("as", Buffer),
+    a("xgu", Buffer),
+    a("xdn", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("p_gu", Buffer),
+    a("p_dn", Buffer),
+    a("cnt_gu", Buffer),
+    a("cnt_dn", Buffer),
+    a("gu", Buffer),
+    a("q", Buffer),
+    a("q_scale", Buffer),
+    a("y", Buffer),
+    a("topk_w", Buffer),
+    a("route_pos", Buffer),
+    a("w_sg", Buffer),
+    a("bi", Buffer),
+    a("sgate", Buffer),
+    a("out", Buffer),
+    a("sync", Buffer),
+    a("t", I32),
+    a("pmax", I32),
+    a("tc", I32),
+    a("tsh", Buffer),
+    a("tqs", Buffer),
+    a("xt", Buffer),
+    a("xs", Buffer),
+    a("xa", Buffer),
+    a("sad", Buffer),
+    a("e_shared", I32),
+    a("rank", I32),
+];
+
+/// TQD-D: [`SIG_TQD4_BACK`] + FN137's channel (`tqd4_back_h2_far_tk`).
+pub const SIG_TQD4_BACK_FAR: &[SigArg] = &[
+    a("a", Buffer),
+    a("as", Buffer),
+    a("xgu", Buffer),
+    a("xdn", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("p_gu", Buffer),
+    a("p_dn", Buffer),
+    a("cnt_gu", Buffer),
+    a("cnt_dn", Buffer),
+    a("gu", Buffer),
+    a("q", Buffer),
+    a("q_scale", Buffer),
+    a("y", Buffer),
+    a("topk_w", Buffer),
+    a("route_pos", Buffer),
+    a("w_sg", Buffer),
+    a("bi", Buffer),
+    a("sgate", Buffer),
+    a("out", Buffer),
+    a("sync", Buffer),
+    a("t", I32),
+    a("pmax", I32),
+    a("tc", I32),
+    a("tsh", Buffer),
+    a("tqs", Buffer),
+    a("xt", Buffer),
+    a("xs", Buffer),
+    a("xa", Buffer),
+    a("sad", Buffer),
+    a("e_shared", I32),
+    a("rank", I32),
+    a("fa", FAR_ARGS),
+];
+
+/// TQD-B: the tqd4 grouped bodies (`tqd4_{gu,dn}_{m16,m32,pf}_nw{4,8}`, tools/gen_tqd4.py): `recs[slot]` = a
+/// tag-4 record's address (the xptr table, slot = 3 e), `tab[3 item]` = (slot, rows, first route row), `rows[route
+/// row]` = the activation row, int8 X + f32 sx + i32 sa a row, bf16 rotated-basis Y.
+pub const SIG_TQD4_GEMM: &[SigArg] = &[
+    a("recs", Buffer),
+    a("tab", Buffer),
+    a("rows", Buffer),
+    a("x", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+    a("y", Buffer),
+];
+
+/// TQD-I: the tm 4 down + epi fold (`tqd4i_dn_pf_epi`, `tqd4_back`): [`SIG_TQD4_GEMM`] + the down
+/// xptr table (the record's down out signs), grid (N / 128, items).
+pub const SIG_TQD4_GEMM_EPI: &[SigArg] = &[
+    a("recs", Buffer),
+    a("tab", Buffer),
+    a("rows", Buffer),
+    a("x", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+    a("y", Buffer),
+    a("xdn", Buffer),
+];
+
+/// TQD-B: the token rows a layer (sign, had_2048, q8) + the route's tqd4 item table and the down row map.
+pub const SIG_TQD4_TOK: &[SigArg] = &[
+    a("x", Buffer),
+    a("sig", Buffer),
+    a("xq", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+    a("meta", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("tab", Buffer),
+    a("dnrows", Buffer),
+    a("tc", I32),
+    a("pcap", I32),
+    a("e_shared", I32),
+];
+
+/// TQD-B: the down input a routed route row (inverse gate_up rotation, silu, down rotation, q8 a rank).
+pub const SIG_TQD4_SILU: &[SigArg] = &[
+    a("g", Buffer),
+    a("xptr", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("meta", Buffer),
+    a("q", Buffer),
+    a("sc", Buffer),
+    a("sa", Buffer),
+    a("rank", I32),
+    a("e_shared", I32),
+];
+
+/// TQD-B: the down output's inverse rotation in place (routed route rows).
+pub const SIG_TQD4_EPI: &[SigArg] = &[
+    a("y", Buffer),
+    a("xptr", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("meta", Buffer),
+    a("e_shared", I32),
+];
+
 /// MACFN3: the down input a route row (bf16 silu(g) * u, the expert's own t from `xptr[3e + 2]`, had32,
 /// the iu8 law); `vdbg` (nullable) = the oracle's copy of the pre-transform v.
 pub const SIG_MACFN3_SILU: &[SigArg] = &[
@@ -1354,6 +1505,36 @@ pub const SIG_SABER_AR_WHT: &[SigArg] = &[
     a("acq", I32),
 ];
 
+/// Q27-WAVE2: `sar_dw6_encode_dw` -- the wht6 one-shot's push into this rank's DMA-wire send slot
+/// (+ the local pack), its first wave waiting the slot's `pulled >= ps`.
+pub const SIG_SAR_DW6_ENCODE: &[SigArg] = &[
+    a("in", Buffer),
+    a("send", Buffer),
+    a("loc_pack", Buffer),
+    a("n_groups", I32),
+    a("n_chunks", I32),
+    a("scale_off_bytes", I64),
+    a("pulled", Buffer),
+    a("ps", I32),
+];
+/// Q27-WAVE2: `sar_dw6_wb` -- one wave's system-scope release (no arguments).
+pub const SIG_SAR_DW6_WB: &[SigArg] = &[];
+/// Q27-WAVE2: `sar_dw6_decode_dw` -- the one-shot's reduce over the pulled window slot, its first
+/// wave waiting `flag >= fs`; the last workgroup out writes `ack = as` (ticket `ctr`).
+pub const SIG_SAR_DW6_DECODE: &[SigArg] = &[
+    a("win", Buffer),
+    a("loc_pack", Buffer),
+    a("out", Buffer),
+    a("n_groups", I32),
+    a("n_chunks", I32),
+    a("scale_off_bytes", I64),
+    a("flag", Buffer),
+    a("fs", I32),
+    a("ctr", Buffer),
+    a("ack", Buffer),
+    a("as", I32),
+];
+
 /// P27-1b's split PUSH half (`saber_ar_split_2rank_wht6_bf16_push`): the one-shot's arguments, then
 /// the host's monotone `flag_val` the LAST-arriving block raises the peer's split flag to.
 pub const SIG_SABER_AR_SPLIT_PUSH: &[SigArg] = &[
@@ -1706,6 +1887,121 @@ pub const SIG_FN_T8_A8W8_LDC: &[SigArg] = &[
     a("ldc", I32),
 ];
 
+/// I8-TRUNK-B1 `fn86i_t8_q8w8_n64_ldc(a, w, ws, c, m, n, k, ldc)`: the iu8 trunk GEMM with the int8 act
+/// quant in its A staging (a = the ROTATED bf16 row; ws = f32 [N] row scales).
+pub const SIG_FN86I_Q8W8: &[SigArg] = &[
+    p("a", 2),
+    p("w", 1),
+    p("ws", 4),
+    p("c", 2),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+    a("ldc", I32),
+];
+
+/// I8-TRUNK-B1 `fn_i8r_rot_q8_g2048(x, signs, q, qs, xr, k)`: x * signs -> FWHT-2048 -> int8 1 x 128
+/// codes + f32 scales (+ the rotated bf16 row when `xr` is non-null).
+pub const SIG_FN_I8R_ROT: &[SigArg] = &[
+    p("x", 2),
+    p("signs", 4),
+    p("q", 1),
+    p("qs", 4),
+    p("xr", 2),
+    a("k", I32),
+];
+
+/// I8-TRUNK-B3 `fn111i_t8_rq8w8_n64_m<MR>_ldc(a, sg, w, ws, c, m, n, k, ldc)`: the iu8 out / o GEMM
+/// with the rotation (x * signs -> FWHT-2048 -> int8 1 x 128) in its own prologue (a = the UNROTATED
+/// bf16 rows, K = 2,048; sg = f32 [K] signs; ws = f32 [N] row scales).
+pub const SIG_FN111I_RQ8: &[SigArg] = &[
+    p("a", 2),
+    p("sg", 4),
+    p("w", 1),
+    p("ws", 4),
+    p("c", 2),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+    a("ldc", I32),
+];
+
+/// I8-TRUNK-B4 `fn_gdn_norm_r8_sig_t256(x, z, zs, w, out, q, scales, n, eps, sg)`: family 1's GDN
+/// gated norm (bf16 out still stored) + the out_proj input's rotated int8 codes / 1 x 128 scales.
+pub const SIG_FN_GDN_NORM_R8: &[SigArg] = &[
+    p("x", 2),
+    p("z", 2),
+    a("zs", I64),
+    p("w", 2),
+    p("out", 2),
+    p("q", 1),
+    p("scales", 4),
+    a("n", I32),
+    a("eps", F32),
+    p("sg", 4),
+];
+
+/// I8-TRUNK-B4 `fn111i_t8_p8w8_n64_ldc(a, as, w, ws, c, m, n, k, ldc)`: the iu8 out / o GEMM on the
+/// producer's ROTATED int8 row (a = int8 codes [M, 2048], as = f32 1 x 128 scales [M, 16]).
+pub const SIG_FN111I_P8: &[SigArg] = &[
+    p("a", 1),
+    p("as", 4),
+    p("w", 1),
+    p("ws", 4),
+    p("c", 2),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+    a("ldc", I32),
+];
+
+/// I8-TRUNK-B4 `fn164i_far_p8w8_n64_h2048`: [`SIG_FN111I_P8`] + FN164's channel `FarArgs`.
+pub const SIG_FN164I_P8_FAR: &[SigArg] = &[
+    p("a", 1),
+    p("as", 4),
+    p("w", 1),
+    p("ws", 4),
+    p("c", 2),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+    a("ldc", I32),
+    a("fa", FAR_ARGS),
+];
+
+/// I8-TRUNK-B3 `fn164i_far_rq8w8_n64_m<MR>_h2048`: [`SIG_FN111I_RQ8`] + FN164's channel `FarArgs`.
+pub const SIG_FN164I_RQ8_FAR: &[SigArg] = &[
+    p("a", 2),
+    p("sg", 4),
+    p("w", 1),
+    p("ws", 4),
+    p("c", 2),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+    a("ldc", I32),
+    a("fa", FAR_ARGS),
+];
+
+/// I8-TRUNK-B3 `fn86i_t8_rq8w8_sfx_m<MR>_ldc(a, sg, w8, ws8, c, m, n8, k, ldc, nbx8, w16, cs, ns)`:
+/// the merged in-projection -- the rotated iu8 prefix (workgroups x < nbx8, the rotation in the
+/// prologue) + family 4's bf16 suffix on the UNROTATED row.
+pub const SIG_FN86I_RQ8W8_SFX: &[SigArg] = &[
+    p("a", 2),
+    p("sg", 4),
+    p("w8", 1),
+    p("ws8", 4),
+    p("c", 2),
+    a("m", I32),
+    a("n8", I32),
+    a("k", I32),
+    a("ldc", I32),
+    a("nbx8", I32),
+    p("w16", 2),
+    p("cs", 2),
+    a("ns", I32),
+];
+
 /// FN61g `fn_t8r_a8w8_gather_m16n64(a, w, as, ws, cand, c, m, ncols, k, rows, kk, cstride, ldc)`:
 /// the drafter's exact rerank scored from the preshuffled W8 head (each candidate column the W8
 /// head GEMM's logit, bit for bit).
@@ -1842,6 +2138,57 @@ pub const SIG_FN86_GDN_FUSED_NQ8: &[SigArg] = &[
     p("nq", 1),
     p("nsc", 4),
     a("neps8", F32),
+];
+
+/// I8-TRUNK-B4 `fn86i_gdn_fused_update_nr8_fc_f16s_w4k128v128_ab1`: [`SIG_FN86_GDN_FUSED_NQ8`] + the
+/// rotation's signs (f32 [2048]) and the self-resetting arrival counter (one i32, zero at rest); `nq` /
+/// `nsc` take the rotated int8 codes + f32 1 x 128 scales.
+pub const SIG_FN86I_GDN_FUSED_NR8: &[SigArg] = &[
+    a("x", Buffer),
+    a("xpitch", I64),
+    a("wgt", Buffer),
+    a("bias", Buffer),
+    a("cstate", Buffer),
+    a("cs_seq", I64),
+    a("cs_dim", I64),
+    a("cs_tok", I64),
+    a("state_len_max", I32),
+    a("cache_idx", Buffer),
+    a("ci_stride", I64),
+    a("naccept", Buffer),
+    a("cu", Buffer),
+    a("n_seqs", I32),
+    a("h", I32),
+    a("hg", I32),
+    a("maxq", I32),
+    a("q", Buffer),
+    a("k", Buffer),
+    a("v", Buffer),
+    a("av", Buffer),
+    a("bv", Buffer),
+    a("ab_stride", I64),
+    a("a_log", Buffer),
+    a("dt_bias", Buffer),
+    a("state", Buffer),
+    a("st_slot", I64),
+    a("st_head", I64),
+    a("o", Buffer),
+    a("sidx", Buffer),
+    a("sidx_stride", I64),
+    a("scale", F32),
+    a("sp_thr", F32),
+    a("bar", Buffer),
+    a("num_wg", I32),
+    a("o_rows", I32),
+    p("nz", 2),
+    a("nzs", I64),
+    p("nw8", 2),
+    p("nout", 2),
+    p("nq", 1),
+    p("nsc", 4),
+    a("neps8", F32),
+    p("i8sg", 4),
+    p("i8ctr", 4),
 ];
 
 /// FN86c family 5 `fn86_gdn_recurrent_nq8_fc_*[_rc]`: the fc recurrent update's arguments
@@ -2070,6 +2417,23 @@ pub const SIG_FN_ATTNFUSE_COMBINE_GATE_Q8: &[SigArg] = &[
     a("gs", I32),
 ];
 
+/// I8-TRUNK-B4 `fn_attnfuse_combine_gate_r8_h256`: [`SIG_FN_ATTNFUSE_COMBINE_GATE_Q8`] + the rotation's
+/// signs and the per-token arrival counters; `q` / `scales` take the rotated int8 codes + 1 x 128 scales.
+pub const SIG_FN_ATTNFUSE_COMBINE_GATE_R8: &[SigArg] = &[
+    a("a", SABER_ARGS),
+    a("splits", I32),
+    a("tile", I32),
+    p("gate", 2),
+    p("gated", 2),
+    p("q", 1),
+    p("scales", 4),
+    a("n", I32),
+    a("hd", I32),
+    a("gs", I32),
+    p("i8sg", 4),
+    p("i8ctr", 4),
+];
+
 /// FN6 `fn_idx_q_compress_h128`: the QSA indexer's q norm + rope and the group-of-4 pooled,
 /// normed, roped compressed-key store (docs/EXEC.md section 13, the indexer-cache contract).
 pub const SIG_FN_IDX_Q_COMPRESS: &[SigArg] = &[
@@ -2132,6 +2496,25 @@ pub const SIG_FN_QSA_UNION: &[SigArg] = &[
     a("wstride", I64),
     p("kslot", 4),
     p("kmask", 4),
+    p("kbits", 1),
+    p("nkeys", 4),
+    a("kstride", I64),
+];
+
+/// QW4-WP2a `fn_qsa_union_r64` (`flashnext_qsa_g8`): `fn_qsa_union` at a 64-row CTA (GQA 8's 48-row
+/// prefill CTA) -- u64 row masks (`who`, `kmask`), kbits [ncta, kstride / 8, 64].
+pub const SIG_FN_QSA_UNION_R64: &[SigArg] = &[
+    p("sel", 4),
+    p("pos", 8),
+    a("m", I32),
+    a("R", I32),
+    a("cps", I32),
+    p("bt", 4),
+    a("max_blocks", I32),
+    p("who", 8),
+    a("wstride", I64),
+    p("kslot", 4),
+    p("kmask", 8),
     p("kbits", 1),
     p("nkeys", 4),
     a("kstride", I64),
@@ -4307,6 +4690,64 @@ pub const SIG_INK_GEMV_GATE_PUSH: &[SigArg] = &[
     a("ctr", Buffer),
 ];
 
+/// INKL1 (`hip/ink_l1.hip`): FN148's gate_up cell + the SwiGLU / act quant of the tile's rows by its last arriver.
+pub const SIG_INK_L1_GU: &[SigArg] = &[
+    a("a", Buffer),
+    a("xptr", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("as", Buffer),
+    a("p", Buffer),
+    a("cnt", Buffer),
+    a("c", Buffer),
+    a("n", I32),
+    a("k", I32),
+    a("pmax", I32),
+    a("gsplit", I32),
+    a("row_slot", Buffer),
+    a("q", Buffer),
+    a("ld_q", I32),
+    a("scale", Buffer),
+    a("i", I32),
+    a("gc", F32),
+    a("uc", F32),
+    a("pmax", Buffer),
+    a("tick", Buffer),
+];
+
+/// INKL1: FN148's down cell + the combine (+ push) of each token by its last local route's arriver.
+pub const SIG_INK_L1_DN: &[SigArg] = &[
+    a("a", Buffer),
+    a("xptr", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("as", Buffer),
+    a("p", Buffer),
+    a("cnt", Buffer),
+    a("c", Buffer),
+    a("n", I32),
+    a("k", I32),
+    a("pmax", I32),
+    a("gsplit", I32),
+    a("pos", Buffer),
+    a("wts", Buffer),
+    a("y", Buffer),
+    a("ld_y", I32),
+    a("acc", I32),
+    a("pwin", Buffer),
+    a("ld_win", I32),
+    a("pflags", Buffer),
+    a("ctr", Buffer),
+    a("t", I32),
+    a("tick", Buffer),
+];
+
 /// INK10: `ink_combine_push`: the MoE combine + the push of its row.
 pub const SIG_INK_COMBINE_PUSH: &[SigArg] = &[
     a("c", Buffer),
@@ -4938,6 +5379,50 @@ pub const SIG_INK_DF2_WALK: &[SigArg] = &[
     a("ptoks", Buffer),
     a("pstride", I32),
 ];
+/// QW4-DFP-A2: `qw4_df2_mv_bf16` (`hip/qw4_df2.hip`): f32 rows x bf16 weight rows -> f32.
+pub const SIG_QW4_DF2_MV_BF16: &[SigArg] = &[
+    a("x", Buffer),
+    a("ldx", I32),
+    a("w", Buffer),
+    a("K", I32),
+    a("out", Buffer),
+    a("ldo", I32),
+    a("M", I32),
+    a("N", I32),
+];
+/// QW4-DFP-A2b: `qw4_df2_rerank16` (`hip/qw4_df2.hip`): the head's exact rerank of the int2 screen's
+/// candidates + their top 16.
+pub const SIG_QW4_DF2_RERANK16: &[SigArg] = &[
+    a("x", Buffer),
+    a("ldx", I32),
+    a("w", Buffer),
+    a("K", I32),
+    a("cid", Buffer),
+    a("kc", I32),
+    a("cand", Buffer),
+    a("unary", Buffer),
+];
+/// QW4-DFP-A2c: `qw4_df2_blk8` (`hip/qw4_df2.hip`): the W8 head screen's top 8 of every 64-column
+/// block a row (the int2 scorer's bmax / bidx layout).
+pub const SIG_QW4_DF2_BLK8: &[SigArg] = &[
+    a("lg", Buffer),
+    a("ld", I32),
+    a("n", I32),
+    a("nblk", I32),
+    a("bmax", Buffer),
+    a("bidx", Buffer),
+    a("kc", I32),
+];
+/// QW4-DFP-A2c: `qw4_df2_gather128` (`hip/qw4_df2.hip`): `dflash_topk_f32_gather_k80` at k <= 128.
+pub const SIG_QW4_DF2_GATHER128: &[SigArg] = &[
+    a("x", Buffer),
+    a("thresh", Buffer),
+    a("vals", Buffer),
+    a("idx", Buffer),
+    a("rows", I32),
+    a("n", I32),
+    a("k", I32),
+];
 /// INK20: the multi-sequence verify glue (`hip/ink_mv.hip`): the segmented sconv, the history
 /// entry and the rollback of B sequences x W chained rows at once.
 pub const SIG_INK_MV_SCONV: &[SigArg] = &[
@@ -4961,6 +5446,38 @@ pub const SIG_INK_MV_HIST: &[SigArg] = &[
     a("C", I32),
     a("W", I32),
     a("hist", Buffer),
+];
+/// INK-NSLOT: the heterogeneous multi-verify glue (`ink_mvh_*`, docs/INKLING2.md INK-NSLOT).
+pub const SIG_INK_MVH_SCONV: &[SigArg] = &[
+    a("x", Buffer),
+    a("ld_x", I32),
+    a("w", Buffer),
+    a("st", Buffer),
+    a("row_seq", Buffer),
+    a("resid", Buffer),
+    a("ld_r", I32),
+    a("o", Buffer),
+    a("ld_o", I32),
+    a("row_j", Buffer),
+    a("C", I32),
+];
+pub const SIG_INK_MVH_HIST: &[SigArg] = &[
+    a("st", Buffer),
+    a("row_seq", Buffer),
+    a("x", Buffer),
+    a("ldx", I32),
+    a("C", I32),
+    a("Wm", I32),
+    a("r0s", Buffer),
+    a("lens", Buffer),
+    a("hist", Buffer),
+];
+pub const SIG_INK_MVH_COMMIT: &[SigArg] = &[
+    a("tab", Buffer),
+    a("keeps", Buffer),
+    a("row_seq", Buffer),
+    a("r0s", Buffer),
+    a("Wm", I32),
 ];
 pub const SIG_INK_MV_COMMIT: &[SigArg] = &[
     a("tab", Buffer),
@@ -5001,6 +5518,96 @@ pub const SIG_INK_I8_GEMM: &[SigArg] = &[
     a("N", I32),
     a("K", I32),
     a("acc", I32),
+];
+
+/// INK-NUM: `ink_num_i8r_*` -- INK58's tile arguments + one f32 scale a column (`swc`, the `_c` form).
+pub const SIG_INK_NUM_I8R: &[SigArg] = &[
+    a("qa", Buffer),
+    a("sa", Buffer),
+    a("w", Buffer),
+    a("ldw", I32),
+    a("sc", Buffer),
+    a("ldsc", I32),
+    a("swc", Buffer),
+    a("c", Buffer),
+    a("ldc", I32),
+    a("M", I32),
+    a("N", I32),
+    a("K", I32),
+    a("acc", I32),
+];
+
+/// INK-NUM: `ink_num_q8r` -- per-row int8 codes (x, ldx, qa, sa, K).
+pub const SIG_INK_NUM_Q8R: &[SigArg] = &[
+    a("x", Buffer),
+    a("ldx", I32),
+    a("qa", Buffer),
+    a("sa", Buffer),
+    a("K", I32),
+];
+
+/// INK-ROT: `ink_rot_q8r_h<B>` / `ink_rot_q8g_h<B>` -- rotated per-row int8 codes (x, ldx, sg, qa, sa, K).
+pub const SIG_INK_ROT_Q8: &[SigArg] = &[
+    a("x", Buffer),
+    a("ldx", I32),
+    a("sg", Buffer),
+    a("qa", Buffer),
+    a("sa", Buffer),
+    a("K", I32),
+];
+
+/// DMA-WIRE: `ink_dw_round` -- own f32 [n] -> bf16 (xw55's round).
+pub const SIG_INK_DW_ROUND: &[SigArg] = &[
+    a("x", Buffer),
+    a("y", Buffer),
+    a("n", I64),
+    a("pulled", Buffer),
+    a("ps", I32),
+];
+/// DMA-WIRE2: `ink_dw_wb` -- one wave's system-scope release (no arguments).
+pub const SIG_INK_DW_WB: &[SigArg] = &[];
+/// DMA-WIRE: `ink_dw_fold` -- out f32 [n] = f32(own16) + f32(peer16) (xw55_c16's fold).
+pub const SIG_INK_DW_FOLD: &[SigArg] = &[
+    a("own", Buffer),
+    a("peer", Buffer),
+    a("out", Buffer),
+    a("n", I64),
+];
+/// DMA-WIRE: `ink_dw_sconv` -- `ink_sconv_resid` over rows [r0, T) on the fold of (own16, peer16).
+pub const SIG_INK_DW_SCONV: &[SigArg] = &[
+    a("own", Buffer),
+    a("peer", Buffer),
+    a("ld_x", I32),
+    a("w", Buffer),
+    a("st_in", Buffer),
+    a("st_out", Buffer),
+    a("resid", Buffer),
+    a("ld_r", I32),
+    a("o", Buffer),
+    a("ld_o", I32),
+    a("r0", I32),
+    a("T", I32),
+    a("C", I32),
+    a("flag", Buffer),
+    a("fs", I32),
+    a("ctr", Buffer),
+    a("ack", Buffer),
+    a("as", I32),
+];
+
+/// INK-MSG: `ink_mg_t16[_c3]` -- the prefill message gate in one launch (norm2 + bws_s6 + msg_out_r8).
+pub const SIG_INK_MG: &[SigArg] = &[
+    a("h", Buffer),
+    a("ld_h", I32),
+    a("m", Buffer),
+    a("ld_m", I32),
+    a("wd", Buffer),
+    a("wf", Buffer),
+    a("wg", Buffer),
+    a("o", Buffer),
+    a("ld_o", I32),
+    a("T", I32),
+    a("eps", F32),
 ];
 
 /// INK29: `ink29_msg_norm2`: [rmsnorm(h) ; rmsnorm(m)] a row -> f32 [T, 2D].
@@ -5111,6 +5718,16 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "ink29_out_gate_q8" | "ink29_out_gate_q8_b16" => SIG_INK29_OUT_GATE_Q8,
         "ink29_msg_norm2" => SIG_INK29_MSG_NORM2,
         "ink_gemv_f32_w8" | "ink_gemv_n16_f32_w8" | "ink_gemm_f32_w8" => SIG_INK_W8_GEMM,
+        // INK-GEMV: the branchless twins carry their parents' signatures
+        "ink_gv_f32_w8" => SIG_INK_W8_GEMM,
+        "ink_gv_gate_f32_w8" => SIG_INK_W8_GATE,
+        "ink_gv_gate_push_w8" => SIG_INK_W8_GATE_PUSH,
+        "ink_gv3_f32_w8" => SIG_INK_W8_GEMV3,
+        // INK-GEMV2: the split-walk twins carry their parents' signatures
+        "ink_g2_f32_w8" => SIG_INK_W8_GEMM,
+        "ink_g2_gate_f32_w8" => SIG_INK_W8_GATE,
+        "ink_g2_gate_push_w8" => SIG_INK_W8_GATE_PUSH,
+        "ink_g2v3_f32_w8" => SIG_INK_W8_GEMV3,
         // INK15: the prefill GEMM re-tiles (`hip/ink_pf.hip`): the parents' signatures
         k if k.starts_with("ink_gemm_pf_f32_w8_t") => SIG_INK_W8_GEMM,
         k if k.starts_with("ink_gemm_pf_f32_bf16_t") => SIG_INK_GEMM,
@@ -5133,6 +5750,8 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         }
         "ink_gemv_n16_f32_bf16" | "ink_gemv_n32_f32_bf16" => SIG_INK_GEMM,
         "ink_combine_push" | "ink_combine_push_p" => SIG_INK_COMBINE_PUSH,
+        "ink_l1_gu" | "ink_l1mq_gu" => SIG_INK_L1_GU,
+        "ink_l1_dn" | "ink_l1_dn_push" | "ink_l1mq_dn" | "ink_l1mq_dn_push" => SIG_INK_L1_DN,
         "ink_xsd" | "ink_xsd_l" | "ink_xsd2" | "ink_xsd_p" => SIG_INK_XSD,
         "ink_xsd_pw" => SIG_INK_XSD_W,
         "ink_xsdc_pw" => SIG_INK_XSDC_W,
@@ -5178,6 +5797,30 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "ink_df2_f2bf" => SIG_INK_DF2_F2BF,
         "ink_df2_pick" => SIG_INK_DF2_PICK,
         "ink_df2_walk" => SIG_INK_DF2_WALK,
+        // QW4-DFP-A2: the Qwen4 twin (`hip/qw4_df2.hip`, tools/gen_qw4_df2.py): the parents' arguments;
+        // cat5 = cat4's (five planes), + the new bf16 GEMV
+        "qw4_df2_cat5" => SIG_INK_DF2_CAT4,
+        // QW4-DFP-A4: cat5 from the engine's bf16 tap buffer (same args, bf16 taps)
+        "qw4_df2_cat5h" => SIG_INK_DF2_CAT4,
+        "qw4_df2_rms" => SIG_INK_DF2_RMS,
+        "qw4_df2_hnr" => SIG_INK_DF2_HNR,
+        "qw4_df2_ring" => SIG_INK_DF2_RING,
+        "qw4_df2_conv" => SIG_INK_DF2_CONV,
+        "qw4_df2_attn" => SIG_INK_DF2_ATTN,
+        "qw4_df2_rows" => SIG_INK_DF2_ROWS,
+        "qw4_df2_top16" => SIG_INK_DF2_TOP16,
+        "qw4_df2_f2bf" => SIG_INK_DF2_F2BF,
+        "qw4_df2_pick" => SIG_INK_DF2_PICK,
+        "qw4_df2_walk" => SIG_INK_DF2_WALK,
+        "qw4_df2_i8_w8" => SIG_INK_I8_GEMM,
+        // QW4-DFP-B2: the same contract, grid (M / 16, N / 16)
+        "qw4_df2_i8_w8m" => SIG_INK_I8_GEMM,
+        "qw4_df2_mv_bf16" => SIG_QW4_DF2_MV_BF16,
+        "qw4_df2_rerank16" => SIG_QW4_DF2_RERANK16,
+        "qw4_df2_attn4" => SIG_INK_DF2_ATTN,
+        "qw4_df2_mv_ks" => SIG_QW4_DF2_MV_BF16,
+        "qw4_df2_blk8" => SIG_QW4_DF2_BLK8,
+        "qw4_df2_gather128" => SIG_QW4_DF2_GATHER128,
         "ink_dr6_argmax_map_p" => SIG_INK_DR6_ARGMAX_MAP_P,
         "ink_dr3_hnr" => SIG_INK_DR3_HNR,
         "ink_dr3_attn" => SIG_INK_DR3_ATTN,
@@ -5187,6 +5830,9 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "ink_dr3_argmax_map" => SIG_INK_DR3_ARGMAX_MAP,
         "ink_mv_hist" => SIG_INK_MV_HIST,
         "ink_mv_commit" => SIG_INK_MV_COMMIT,
+        "ink_mvh_sconv" => SIG_INK_MVH_SCONV,
+        "ink_mvh_hist" => SIG_INK_MVH_HIST,
+        "ink_mvh_commit" => SIG_INK_MVH_COMMIT,
         "ink_route_fused" => SIG_INK_ROUTE_FUSED,
         "ink_kv_conv_post_append" => SIG_INK_KV_CONV,
         "ink_post_norm_route_e128" => SIG_INK_ROUTE,
@@ -5214,6 +5860,21 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "ink_attn_bias_sink_v1" => SIG_INK_ATTN_V1,
         "ink_fa_rt8" | "ink_fa_rt16" | "ink_fa_rt8t" | "ink_fa35_wm" | "ink_fa35_wm32"
         | "ink_fa35_wm128" => SIG_INK_FA_RT,
+        // INK-FAR (`hip/ink_far.hip`): the restaged wm128 twins carry wm128's arguments
+        "ink_far_wm128" | "ink_far_db128" => SIG_INK_FA_RT,
+        // INK-NUM (`hip/ink_num.hip`): the 8-bit attention twins carry wm128's arguments
+        k if k.starts_with("ink_num_fa") => SIG_INK_FA_RT,
+        k if k.starts_with("ink_num_i8r_") => SIG_INK_NUM_I8R,
+        "ink_num_q8r" => SIG_INK_NUM_Q8R,
+        // INK-ROT (`hip/ink_rot.hip`): the rotated per-row quantizers
+        k if k.starts_with("ink_rot_q8") => SIG_INK_ROT_Q8,
+        // INK-MSG (`hip/ink_msg.hip`): the fused prefill message gate
+        "ink_mg_t16" | "ink_mg_t16_n768" => SIG_INK_MG,
+        // DMA-WIRE (`hip/ink_dw.hip`): the DMA wire's c16 consumers
+        "ink_dw_round" => SIG_INK_DW_ROUND,
+        "ink_dw_fold" => SIG_INK_DW_FOLD,
+        "ink_dw_wb" => SIG_INK_DW_WB,
+        "ink_dw_sconv" => SIG_INK_DW_SCONV,
         "ink_fa55_ks128" => SIG_INK55_KS,
         "ink_fa55_comb" => SIG_INK55_COMB,
         "ink_sconv_rows" => SIG_INK_SCONV_ROWS,
@@ -5233,6 +5894,16 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     if let Some(sig) = macaq_twin_signature(kernel) {
         return Some(sig);
     }
+    // ---- QW4-WP2a3: the H-2048 glue / draft twins (`qw4::GLUE_TWINS`) take their parent's signature.
+    if let Some(parent) = crate::qw4::glue_twin_parent(kernel) {
+        return signature_for(parent);
+    }
+    // ---- end QW4-WP2a3
+    // ---- QW4-WP2d: the WMAX-8 walk / H-2048 push GEMV twins take their parent's signature.
+    if let Some(parent) = crate::qw4::wp2d_twin_parent(kernel) {
+        return signature_for(parent);
+    }
+    // ---- end QW4-WP2d
     let sig = if kernel.starts_with("dflash_hadi8_act_") {
         SIG_DFLASH_HADI8_ACT
     } else if kernel.starts_with("dflash_hadi8_conv_") {
@@ -5344,7 +6015,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         && (kernel.ends_with("_rp") || kernel.ends_with("_rps") || kernel.ends_with("_rpo"))
     {
         SIG_FN_HC_DOWN_RP
-    } else if kernel.starts_with("fn_hc_down_") {
+    } else if kernel.starts_with("fn_hc_down_") || kernel.starts_with("fn179_down_") {
+        // FN179: the lean prefill downs take their bf16 parent's arguments
         SIG_FN_HC_DOWN
     } else if kernel.starts_with("fn_hc_up_") {
         SIG_FN_HC_UP
@@ -5356,7 +6028,41 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_WMMA_PROBE
     } else if kernel == "fn_hc_sig_probe" {
         SIG_FN_HC_SIG_PROBE
+    } else if kernel == "fn_gdn_norm_r8_sig_t256" || kernel == "fn_gdn_norm_r8b_sig_t256" {
+        SIG_FN_GDN_NORM_R8
+    } else if kernel == "fn111i_t8_p8w8_n64_ldc" {
+        SIG_FN111I_P8
+    } else if kernel == "fn164i_far_p8w8_n64_h2048" {
+        SIG_FN164I_P8_FAR
+    } else if kernel == "fn86i_gdn_fused_update_nr8_fc_f16s_w4k128v128_ab1"
+        || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1"
+    {
+        SIG_FN86I_GDN_FUSED_NR8
+    } else if kernel == "fn_attnfuse_combine_gate_r8_h256"
+        || kernel == "fn_attnfuse_combine_gate_r8b_h256"
+    {
+        SIG_FN_ATTNFUSE_COMBINE_GATE_R8
+    } else if kernel.starts_with("fn111i_t8_rq8w8_n64_m")
+        || kernel.starts_with("fn111i_t8_rq8bw8_n64_m")
+    {
+        SIG_FN111I_RQ8
+    } else if kernel.starts_with("fn164i_far_rq8w8_n64_m")
+        || kernel.starts_with("fn164i_far_rq8bw8_n64_m")
+    {
+        SIG_FN164I_RQ8_FAR
+    } else if kernel.starts_with("fn86i_t8_rq8w8_sfx_m")
+        || kernel.starts_with("fn86i_t8_rq8bw8_sfx_m")
+        || kernel.starts_with("fn86i_t8_rq8gw8_sfx_n128_m")
+    {
+        SIG_FN86I_RQ8W8_SFX
+    } else if kernel == "fn86i_t8_q8w8_n64_ldc" {
+        SIG_FN86I_Q8W8
+    } else if kernel == "fn_i8r_rot_q8_g2048" || kernel == "fn_i8r_rot_q8_b128" {
+        SIG_FN_I8R_ROT
     } else if kernel == "fn_t8_a8w8_bs128_ldc"
+        // I8-TRUNK-B1: the iu8 twins take the fp8 parents' signature (ws = f32 [N] row scales)
+        || kernel == "fn_t8i_a8w8_bs128_ldc"
+        || kernel == "fn111i_t8_a8w8_n64_ldc"
         || kernel == "fn111_t8_a8w8_n64_ldc"
         || kernel == "fn141_t8_a8w8_n64_pf4_ldc"
         || (kernel.starts_with("fn_t8p_a8w8_") && kernel.ends_with("_ldc"))
@@ -5424,7 +6130,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_DRAFT_PACK
     } else if kernel == "fn_draft_select" {
         SIG_FN_DRAFT_SELECT
-    } else if kernel == "fn_pick_top64_bf16" {
+    } else if kernel == "fn_pick_top64_bf16" || kernel == "fn_pick_top64_bf16_r" {
+        // FN-STACK2: the register-resident twin takes its parent's arguments
         SIG_FN_PICK_TOP64
     } else if kernel == "fn_xmiss_e256" {
         SIG_FN_XMISS
@@ -5496,6 +6203,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_QSA_TOPK
     } else if kernel == "fn_qsa_union" || kernel.starts_with("fn128_qsa_union_s") {
         SIG_FN_QSA_UNION
+    } else if kernel == "fn_qsa_union_r64" {
+        SIG_FN_QSA_UNION_R64
     } else if kernel.starts_with("fn_qsa_attn_prefill_")
         || kernel.starts_with("fn124_qsa_attn_prefill_")
     {
@@ -5647,11 +6356,35 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_MACFN7_BACK_FAR
     } else if kernel.starts_with("macfn7_back_h2_") {
         SIG_MACFN7_BACK
-    } else if kernel.starts_with("macfn3_i4_") || kernel.starts_with("macfn9_i4") {
+    } else if kernel.starts_with("macfn3_i4_")
+        || kernel.starts_with("macfn9_i4")
+        || kernel.starts_with("mqflat_i4_")
+    {
         // MACFN9: moe_macfn3's GEMM body (the cached-W / W-stationary prefill forms), the same args
         // MACFN3: int8 A, `xptr[3e + {0,1}]` = the tag-3 record's int4 codes (layout 17) + f32 row
         // scales, int32 split-K partials
         SIG_MOE_GROUPED
+    } else if kernel == "tqd4_back_h2_far_tk" {
+        SIG_TQD4_BACK_FAR
+    } else if kernel == "tqd4_back_h2_tk" {
+        SIG_TQD4_BACK
+    } else if kernel.starts_with("tqd4i_dn_pf_epi") {
+        SIG_TQD4_GEMM_EPI
+    } else if kernel.starts_with("tqd4_gu_")
+        || kernel.starts_with("tqd4_dn_")
+        // TQD-I: the tm 4 gate_up at two n tiles a block (grid (N / 32, items))
+        || kernel.starts_with("tqd4i_gu_")
+        // TQD-H: the tm 4 prefill cells (`tqd4_back`), the tqd4 GEMM args at grid (N / 128, items)
+        || kernel.starts_with("tqd4h_gu_")
+        || kernel.starts_with("tqd4h_dn_")
+    {
+        SIG_TQD4_GEMM
+    } else if kernel == "tqd4_tok_t256" {
+        SIG_TQD4_TOK
+    } else if kernel == "tqd4_silu_t256" || kernel == "tqd4_silu_w8_t256" {
+        SIG_TQD4_SILU
+    } else if kernel == "tqd4_epi_t256" || kernel == "tqd4_epi_w8_t256" {
+        SIG_TQD4_EPI
     } else if kernel == "macfn3_tok_hadi8_t256" {
         SIG_MACFN3_TOK
     } else if kernel == "macfn3_tok_hadi8_sh_t256" {
@@ -5664,9 +6397,13 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel == "fn111_moe_route_lds_dpp_nt512"
         || kernel.starts_with("fn163_route_")
         || kernel.starts_with("fn163_attr_route_")
+        // ---- QW4-WP2a2 (Qwen4 MoE twins, `moe_route_q4` / `moe_route163_q4`): the parents' ABI
+        || kernel.starts_with("moe_route_topk8_sort_")
+        || kernel == "fn111_moe_route_lds_dpp_nt512_e256_topk8"
+    // ---- end QW4-WP2a2
     {
         SIG_MOE_ROUTE
-    } else if kernel == "moe_combine_bf16" {
+    } else if kernel == "moe_combine_bf16" || kernel == "moe_combine_bf16_topk8" {
         SIG_MOE_COMBINE
     } else if kernel.starts_with("add_rms_quant") {
         SIG_ADD_RMS_QUANT
@@ -5723,6 +6460,12 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     {
         // CMP27S: the wave-parallel body takes the served one-shot's kernargs unchanged
         SIG_SABER_AR_WHT
+    } else if kernel == "sar_dw6_encode_dw" {
+        SIG_SAR_DW6_ENCODE
+    } else if kernel == "sar_dw6_wb" {
+        SIG_SAR_DW6_WB
+    } else if kernel == "sar_dw6_decode_dw" {
+        SIG_SAR_DW6_DECODE
     } else if kernel.starts_with("saber_ar_split_2rank_wht") && kernel.ends_with("_push_nb") {
         // P27-1d: the split all-reduce (P27-1b's halves + P27-1c's fewer-blocks push). The
         // reduce half takes the one-shot's arguments unchanged.

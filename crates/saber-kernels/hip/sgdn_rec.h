@@ -9,6 +9,7 @@
 //   h = h + u * k, on = on + h * q (from 0) + pair; [gated row norm]; o = away16(on); [state snapshot].
 #pragma once
 #include "sgdn_conv.h"
+#include "i8r_rot.h"
 
 namespace sgdn {
 
@@ -214,10 +215,13 @@ __device__ __forceinline__ u32x2 e4m3x8(const float* x) {
   return u32x2{(u32)lo, (u32)hi};
 }
 
-// RC = scale by the reciprocal constant (the _rc arm) instead of the division
-template <bool RC>
+// RC = scale by the reciprocal constant (the _rc arm) instead of the division; NOQ (I8-TRUNK-B4) = the norm's
+// bf16 store alone (the rotated int8 row is the launch's last arriver's, i8r_rot.h)
+// R8B (I8-TRUNK-B6, NQ8 4): after the bf16 store the 16-lane half wave rotates its head's 128 values (= one
+// had_128 block = one 1 x 128 group; i8r::rot8_b128) into nq (int8) / nsc[r8 * H + hv] -- no last arriver.
+template <bool RC, bool NOQ = false, bool R8B = false>
 __device__ __forceinline__ void nq8_head_row(const u16* __restrict__ o, int H, const Nq8Args& t, long r8, int hv,
-                                             int l) {
+                                             int l, const float* i8sg = nullptr) {
   const long base = (r8 * H + hv) * kDim + 8 * l;
   const u32x4 ow = *(const u32x4*)(o + base);
   const u32x4 zw = *(const u32x4*)(t.nz + r8 * t.nzs + (long)hv * kDim + 8 * l);
@@ -242,6 +246,14 @@ __device__ __forceinline__ void nq8_head_row(const u16* __restrict__ o, int H, c
     nb[e + 1] = bf(hi);
   }
   *(u32x4*)(t.nout + base) = u32x4{nw[0], nw[1], nw[2], nw[3]};
+  if constexpr (R8B) {
+    float v8[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) v8[e] = nb[e] * i8sg[hv * kDim + 8 * l + e];
+    i8r::rot8_b128(v8, (signed char*)t.nq + base, t.nsc + r8 * H + hv);
+    return;
+  }
+  if constexpr (NOQ) return;
   float amax = 0.0f;
 #pragma unroll
   for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(nb[e]));
@@ -255,10 +267,12 @@ __device__ __forceinline__ void nq8_head_row(const u16* __restrict__ o, int H, c
 }
 
 // the tail over a (sequence, head)'s rows, one 16-lane half-wave a row
-template <bool RC>
-__device__ __forceinline__ void nq8_tail(const u16* o, int H, const Nq8Args& t, int bos, int T, int hv) {
+template <bool RC, bool NOQ = false, bool R8B = false>
+__device__ __forceinline__ void nq8_tail(const u16* o, int H, const Nq8Args& t, int bos, int T, int hv,
+                                         const float* i8sg = nullptr) {
   const int tid = threadIdx.x;
-  for (int t8 = tid >> 4; t8 < T; t8 += 16) nq8_head_row<RC>(o, H, t, (long)bos + t8, hv, tid & 15);
+  for (int t8 = tid >> 4; t8 < T; t8 += 16)
+    nq8_head_row<RC, NOQ, R8B>(o, H, t, (long)bos + t8, hv, tid & 15, i8sg);
 }
 
 // ============================================================================ fused update (spec 2.4.3)
@@ -310,9 +324,13 @@ __device__ __forceinline__ void fused_pad_phase(const FusedArgs& a) {
   }
 }
 
-// NQ8: 0 = none, 1 = the norm + quant tail (scale by division), 2 = the same with the reciprocal scale (_rc)
+// NQ8: 0 = none, 1 = the norm + quant tail (scale by division), 2 = the same with the reciprocal scale (_rc),
+// 3 = I8-TRUNK-B4: the norm's bf16 rows, then the launch's LAST arriving workgroup writes every row's rotated
+// int8 codes + 1 x 128 scales into nq / nsc (i8r_rot.h; H x 128 == 2,048; i8ctr zero at rest, self-resetting)
+// 4 = I8-TRUNK-B6: as 3 with the had_128 block rotation done by each head row's half wave in the tail (R8B)
 template <int KIND, bool AB_BF16, bool CARRY, int NQ8 = 0>
-__device__ __forceinline__ void fused_update(const FusedArgs& a, const Nq8Args* tail = nullptr) {
+__device__ __forceinline__ void fused_update(const FusedArgs& a, const Nq8Args* tail = nullptr,
+                                             const float* i8sg = nullptr, int* i8ctr = nullptr) {
   fused_conv_phase(a);
   grid_barrier(a.bar, a.num_wg);
   RecArgs r;
@@ -326,7 +344,7 @@ __device__ __forceinline__ void fused_update(const FusedArgs& a, const Nq8Args* 
     if constexpr (NQ8 != 0) {
       const int bos = a.cu[n], T = a.cu[n + 1] - bos;
       __syncthreads();
-      nq8_tail<NQ8 == 2>(a.o, a.H, *tail, bos, T, hv);
+      nq8_tail<NQ8 == 2, NQ8 == 3, NQ8 == 4>(a.o, a.H, *tail, bos, T, hv, i8sg);
     }
   }
   fused_pad_phase(a);
@@ -336,7 +354,15 @@ __device__ __forceinline__ void fused_update(const FusedArgs& a, const Nq8Args* 
     const int first = a.cu[a.nseq];
     for (int row = first + blockIdx.x; row < a.o_rows; row += a.num_wg)
       for (int hv = threadIdx.x >> 4; hv < a.H; hv += 16)
-        nq8_head_row<NQ8 == 2>(a.o, a.H, *tail, row, hv, threadIdx.x & 15);
+        nq8_head_row<NQ8 == 2, NQ8 == 3, NQ8 == 4>(a.o, a.H, *tail, row, hv, threadIdx.x & 15, i8sg);
+  }
+  if constexpr (NQ8 == 3) {
+    __shared__ float i8lds[2048];
+    __shared__ int i8last;
+    if (!i8r::arrive_last(i8ctr, a.num_wg, i8last)) return;
+    for (int row = 0; row < a.o_rows; ++row)
+      i8r::rot_row_t256((const __bf16*)(tail->nout + (long)row * 2048), i8sg, (signed char*)tail->nq + (long)row * 2048,
+                        tail->nsc + (long)row * 16, i8lds);
   }
 }
 

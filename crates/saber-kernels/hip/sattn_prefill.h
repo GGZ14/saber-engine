@@ -18,6 +18,9 @@ struct PrefillSpec {
   static constexpr bool KV8 = KV8_, QK8 = QK8_, PV8 = PV8_, LIST = LIST_;
   static constexpr Skip SK = SK_;
   static constexpr int kWaves = 24, kRows = 384, kBQ = 384 / GQA, kTile = 48;
+  // QSA list masks: rows of one CTA in the kbits plane ([cta][k / 8][kBitRows]); 32 holds kBQ <= 32
+  // (GQA >= 12, Flash-Next), 64 holds GQA 8's 48-row CTA (QW4-WP2a).
+  static constexpr int kBitRows = kBQ <= 32 ? 32 : 64;
   static constexpr int kEB = KV8 ? 1 : 2;
   static constexpr int kKRow = 264, kVRow = 56;            // LDS row strides (elements)
   static constexpr int kVJobs = KV8 ? 24 : 48;             // transposing loads per tile
@@ -72,7 +75,7 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
   const long tok = (long)seq * ql + qrow;
   const int klimit = nctx - ql + qpos;  // unclamped row
   const uint8_t* bits = nullptr;
-  if constexpr (S::LIST) bits = uk.kbits + (long)cta * uk.kstride * 4 + qil;
+  if constexpr (S::LIST) bits = uk.kbits + (long)cta * uk.kstride * (S::kBitRows / 8) + qil;
 
   const float kd = a.kscale ? a.kscale[seq * a.nkvh + kvh] : 1.0f;
   const float mul = (a.sm_scale * kd) * kLog2e;
@@ -198,7 +201,7 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
       const int kb = tile * 48 + 16 * mt + 8 * hh;
       uint32_t mbyte = 0;
       if constexpr (S::LIST) {
-        mbyte = bits[(kb >> 3) * 32];
+        mbyte = bits[(kb >> 3) * S::kBitRows];
         if constexpr (S::SK == Skip::Wave) {
           if (!wave_any(mbyte != 0u)) continue;
         } else if constexpr (S::SK == Skip::HalfVote) {

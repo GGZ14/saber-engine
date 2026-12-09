@@ -42,7 +42,7 @@ struct UnionKeys {
   cints kslot;             // [cta][k] page * 16 + slot, ascending key position
   const uint8_t* kbits;    // [cta][k / 8][row] visibility byte, bit e = key 8 b + e
   cints nkeys;             // [cta] listed keys
-  long kstride;            // keys per cta row of kslot (kbits: kstride * 4 bytes per cta)
+  long kstride;            // keys per cta row of kslot (kbits: kstride * kBitRows / 8 bytes per cta; 4 at GQA >= 12)
 };
 static_assert(sizeof(UnionKeys) == 32, "UnionKeys is the 32-byte QSA kernarg");
 

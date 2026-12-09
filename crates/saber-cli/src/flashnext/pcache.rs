@@ -42,7 +42,7 @@ use saber_mem::kv_tier::{prefix_keys, PAGE_TOKENS};
 use saber_mem::prefix_tree::{Cursor, CutLaw, Key, RamTree};
 use std::collections::HashMap;
 
-use super::{plan, LayerKind, Live, Pools, Rank, LAYERS, RING};
+use super::{geo_layers, plan, LayerKind, Live, Pools, Rank};
 
 const MAGIC: u64 = 0x4e46_3435_6332_5043; // "CP2c54FN"
 /// The fixed header fields (u64 each) before the stash.
@@ -160,11 +160,11 @@ fn regions(
             None
         }
     };
-    for l in 0..=LAYERS as usize {
+    for l in 0..=geo_layers() as usize {
         let v = p.seq(slot, l);
-        if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
-            out.push(vec![(v.ring, RING * 256)]);
-            out.push(vec![(v.ringp, RING * 24)]);
+        if l == geo_layers() as usize || plan::kind(l as u32) == LayerKind::Qsa {
+            out.push(vec![(v.ring, crate::flashnext::exec::ring() * 256)]);
+            out.push(vec![(v.ringp, crate::flashnext::exec::ring() * 24)]);
             match paged.as_ref() {
                 Some(runs) => out.push(
                     runs.iter()
@@ -488,9 +488,9 @@ pub(super) fn staging_bytes(pools: &Pools, max_ctx: u32, max_chunk: u32) -> u64 
     let regs: u64 = regions(pools, 0, max_ctx, 0, 0, IxView::Sizes)
         .map_or(0, |r| flat(&r).iter().map(|x| x.1).sum());
     let kv = u64::from(max_chunk.div_ceil(PAGE_TOKENS) + 2)
-        * u64::from(saber_mem::kv_tier::QSA_LAYERS)
+        * u64::from(crate::flashnext::kvwire::geo_kv_layers())
         * super::super::kvwire::BB;
-    hdr_len(super::W as usize * 2) as u64 + kv + regs
+    hdr_len(super::geo_w() as usize * 2) as u64 + kv + regs
 }
 
 /// FN45c3: the `<|im_start|>` id of the checkpoint's `tokenizer.json` (None: no such token, no
@@ -640,8 +640,25 @@ impl Header {
     }
 }
 
+/// QW4-KV8b: `regs` with every segment longer than `cap` cut into consecutive pieces of at most
+/// `cap` bytes (same bytes, same order: the snapshot's flat region stream is unchanged). A 1M
+/// prompt's paged index store is one run of ~38k pages (38 MiB) -- past the 16 MiB bounce.
+fn bounce_pieces(regs: &[(u64, u64)], cap: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(regs.len());
+    for &(a, n) in regs {
+        let mut o = 0;
+        while o < n {
+            let m = (n - o).min(cap);
+            out.push((a + o, m));
+            o += m;
+        }
+    }
+    out
+}
+
 /// FN45c3: the device regions between the pools and the pageable `snap` at `at`, through the
-/// pinned bounce in groups (D2H when `h2d` is false).
+/// pinned bounce in groups (D2H when `h2d` is false; QW4-KV8b: a segment past the bounce moves
+/// in bounce-sized pieces).
 fn move_regions_bounced(
     rk: &Rank<'_, '_>,
     bounce: &mut PinnedBuf,
@@ -650,6 +667,8 @@ fn move_regions_bounced(
     regs: &[(u64, u64)],
     h2d: bool,
 ) -> anyhow::Result<usize> {
+    let pieces = bounce_pieces(regs, BOUNCE as u64);
+    let regs = &pieces[..];
     let mut o = at;
     let mut i = 0;
     while i < regs.len() {
@@ -696,7 +715,7 @@ fn move_kv_bounced(
         .context("the prompt cache needs the tiered KV")?;
     // FN68b: the tier's page bytes at the boot's dtype (bf16 = `kvwire::BB`, fp8 = half);
     // FN68d: each layer's own (the MTP layer's twin at its dtype), layer-major
-    let q = saber_mem::kv_tier::QSA_LAYERS as usize;
+    let q = crate::flashnext::kvwire::geo_kv_layers() as usize;
     let lbb: Vec<usize> = {
         let k = kv.borrow();
         (0..q as u32).map(|l| k.layer_bb(l) as usize).collect()
@@ -1479,7 +1498,7 @@ fn kv_lbb(rk: &Rank<'_, '_>) -> anyhow::Result<Vec<usize>> {
         .as_ref()
         .context("the prefix tree needs the tiered KV")?;
     let k = kv.borrow();
-    Ok((0..saber_mem::kv_tier::QSA_LAYERS)
+    Ok((0..crate::flashnext::kvwire::geo_kv_layers())
         .map(|l| k.layer_bb(l) as usize)
         .collect())
 }
@@ -2258,6 +2277,34 @@ pub(super) fn tree_reload(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn qw4kv8b_bounce_pieces_cut_a_long_segment_and_keep_the_byte_stream() {
+        let cap = super::BOUNCE as u64;
+        // the 1M needle's index run (38,912 pages of 1,024 B) between two small regions
+        let regs = [(0x1000, 256), (0x10_0000, 39_845_888), (0x900_0000, 24)];
+        let p = super::bounce_pieces(&regs, cap);
+        assert!(p.iter().all(|&(_, n)| n > 0 && n <= cap));
+        assert_eq!(p.len(), 5);
+        assert_eq!(p[1], (0x10_0000, cap));
+        assert_eq!(p[2], (0x10_0000 + cap, cap));
+        assert_eq!(p[3], (0x10_0000 + 2 * cap, 39_845_888 - 2 * cap));
+        // the same bytes in the same order: the pieces of each segment tile it exactly
+        let bytes = |v: &[(u64, u64)]| -> Vec<(u64, u64)> {
+            let mut e: Vec<(u64, u64)> = Vec::new();
+            for &(a, n) in v {
+                match e.last_mut() {
+                    Some(l) if l.0 + l.1 == a => l.1 += n,
+                    _ => e.push((a, n)),
+                }
+            }
+            e
+        };
+        assert_eq!(bytes(&p), bytes(&regs));
+        // segments at or under the bounce pass through unchanged
+        assert_eq!(super::bounce_pieces(&regs[..1], cap), regs[..1].to_vec());
+        assert_eq!(super::bounce_pieces(&[(8, cap)], cap), vec![(8, cap)]);
+    }
+
+    #[test]
     fn lrd_a_system_prompt_that_changes_every_request_is_new_every_time() {
         use super::{TreeCounts, SYS_SEEN};
         let mut c = TreeCounts::default();
@@ -2747,8 +2794,8 @@ mod tests {
     fn the_pinned_bounce_is_all_the_cache_pins_and_holds_a_block_group() {
         assert_eq!(staging_bound(65_536, 8192), BOUNCE as u64);
         assert_eq!(staging_bound(10_240, 2048), BOUNCE as u64);
-        let one =
-            saber_mem::kv_tier::QSA_LAYERS as usize * super::super::super::kvwire::BB as usize;
+        let one = crate::flashnext::kvwire::geo_kv_layers() as usize
+            * super::super::super::kvwire::BB as usize;
         assert!(
             BOUNCE / one >= 64,
             "a bounce moves at least 64 blocks of every layer"

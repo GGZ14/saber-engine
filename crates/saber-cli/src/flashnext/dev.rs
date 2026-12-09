@@ -7,7 +7,12 @@ use saber_exec::loader::FunctionTable;
 use saber_hip::{DevicePtr, Event, EventFlags, HipThread, MallocFlags, Stream, StreamFlags};
 use saber_model::qwen4_exp::layer_graph::Group;
 
-use super::exec::{Emitter, FarChan, HcPre, Reduce, RpChan, EPS, H, W};
+use super::exec::{geo_h, geo_w, Emitter, FarChan, HcPre, Reduce, RpChan, EPS};
+
+/// QW4-WP1c: the hidden the device-reduce kernels' grids are built at (FAR_SLICES x 128,
+/// MIX_WGS x 64; the payload capacities): Flash-Next's 2,560. At another hidden the far / mix /
+/// low-latency routes stand down (counted) until WP2b's twins carry that hidden.
+pub const KERNEL_H: u64 = 2560;
 use super::kern::{ArenaSizes, Arg};
 
 /// The 27B's reduce rules (`saber_gfx1201.toml [ar]`), the constants the harness's `ArPair` used.
@@ -65,7 +70,7 @@ pub const AR_MB: u64 = 16 << 20;
 /// size is a kernel argument (layout, not arithmetic: the reduce's bytes do not depend on it).
 #[must_use]
 pub fn ar_mb(max_chunk: u32) -> u64 {
-    let need = u64::from(max_chunk) * H * 6 / 8;
+    let need = u64::from(max_chunk) * geo_h() * 6 / 8;
     let mut mb = AR_MB;
     while need > mb / 2 {
         mb *= 2;
@@ -130,7 +135,7 @@ pub fn ll_scratch_off(mb: u64) -> u64 {
     rp_scratch_off(mb) + (384 << 10)
 }
 /// FN114b: the flag-in-data window's payload a slot (`flashnext_ar.hip`'s caller contract).
-pub const LL_PAYLOAD: u64 = HCRR_MAX_ROWS * H * 2;
+pub const LL_PAYLOAD: u64 = HCRR_MAX_ROWS * KERNEL_H * 2;
 /// FN114b: the tail (the race checker's check flags + words, slot 0) after the payload and its zero-mask
 /// words (one u32 a 16-byte word: `flashnext_ar.hip`'s `LL_PAYLOAD16`).
 pub const LL_TAIL_OFF: u64 = LL_PAYLOAD + LL_PAYLOAD / 4;
@@ -177,7 +182,7 @@ pub fn far_scratch_off(mb: u64) -> u64 {
     super::dstep::win_off(mb) + (64 << 10)
 }
 /// FN137: the fused channel's payload a slot (the fused back half serves T <= 64).
-pub const FAR_PAYLOAD: u64 = HCRR_MAX_ROWS * H * 2;
+pub const FAR_PAYLOAD: u64 = HCRR_MAX_ROWS * KERNEL_H * 2;
 /// FN137: the fused back half's symbol at a split pair (`moe_grouped_far`).
 #[must_use]
 pub fn far_symbol(gu_ks: u32, dn_ks: u32) -> String {
@@ -205,7 +210,7 @@ pub fn mix_scratch_off(mb: u64) -> u64 {
     far_scratch_off(mb) + (384 << 10)
 }
 /// FN164: the fused mixer channel's payload a slot (the decode forms' <= 64 rows).
-pub const MIX_PAYLOAD: u64 = HCRR_MAX_ROWS * H * 2;
+pub const MIX_PAYLOAD: u64 = HCRR_MAX_ROWS * KERNEL_H * 2;
 /// FN164: the parents a fused out / o projection replaces (`flashnext_t8far`'s `fn164_far_<parent>`;
 /// the decode cells of `Emitter::w8_gemm_q` at N = ldc = 2,560: FN111's n64 tile and FN141's ring
 /// (<= 16 rows), FN61e's d2w4 (<= 32) and d4w4 (<= 64) tiles).
@@ -221,6 +226,25 @@ pub fn mix_symbol(parent: &str) -> Option<String> {
     MIX_PARENTS
         .contains(&parent)
         .then(|| format!("fn164_far_{parent}"))
+}
+
+/// QW4-WP6e: whether FN164's push GEMV has a body at `hidden` (Flash-Next's 2,560 = the parent
+/// objects, Qwen4's 2,048 = `flashnext_t8far_h2048` via `qw4::t8far_symbol`, which the emitter's
+/// launch resolves) -- the workgroups it exchanges are [`mix_wgs`] of 64 columns.
+#[must_use]
+pub fn mix_hidden_ok(hidden: u64) -> bool {
+    u32::try_from(hidden).is_ok_and(|h| {
+        hidden % 64 == 0
+            && hidden / 64 <= MIX_WGS
+            && saber_kernels::qw4::t8far_symbol("fn164_delay", h).is_some()
+    })
+}
+
+/// QW4-WP6e: the workgroups (= call counters / flags used of FN164's [`MIX_WGS`]) a push GEMV at
+/// `hidden` exchanges: 40 at 2,560, 32 at 2,048.
+#[must_use]
+pub const fn mix_wgs(hidden: u64) -> u64 {
+    hidden / 64
 }
 
 /// FN164 (`--fn-mixer-ar-push`): where the mixer-out reduce rides the out / o projection.
@@ -304,8 +328,8 @@ impl ArPair {
 
     fn decode_exact_at(&self, ems: &[Emitter<'_>], n_elem: u64) -> bool {
         self.decode_exact
-            && n_elem % H == 0
-            && n_elem / H <= DECODE_EXACT_MAX_ROWS
+            && n_elem % geo_h() == 0
+            && n_elem / geo_h() <= DECODE_EXACT_MAX_ROWS
             && !ems.is_empty()
             && ems.iter().all(|e| e.ar_decode)
     }
@@ -319,7 +343,7 @@ impl ArPair {
     /// the PAYLOAD band only (b8 x w4 = 32 rows = 160 KiB) and so refused a reduce FN78 makes exact.
     pub fn decode_form_exact_law(&self, rows: u64, what: &str) -> anyhow::Result<()> {
         anyhow::ensure!(rows >= 1, "{what}: an empty reduce");
-        let payload = rows * H * 2;
+        let payload = rows * geo_h() * 2;
         if payload < self.rules.quant_min_bytes {
             return Ok(());
         }
@@ -351,11 +375,11 @@ impl ArPair {
         self.decode_form_exact_law(rows, what)?;
         let was = em.ar_decode;
         em.ar_decode = true;
-        let lossy = self.lossy(std::slice::from_ref(em), rows * H);
+        let lossy = self.lossy(std::slice::from_ref(em), rows * geo_h());
         let out = if lossy {
             Err(anyhow::anyhow!("{what}: the reduce would run on wht6"))
         } else {
-            self.reduce(std::slice::from_mut(em), &[input], rows * H, false)
+            self.reduce(std::slice::from_mut(em), &[input], rows * geo_h(), false)
         };
         em.ar_decode = was;
         Ok(out?[0])
@@ -506,7 +530,6 @@ impl Reduce for ArPair {
         if self.gp {
             self.calls_gp += 1;
         }
-        let _ = H;
         Ok(outs)
     }
 
@@ -515,11 +538,13 @@ impl Reduce for ArPair {
             return None;
         }
         // the kernel exchanges FAR_SLICES combine slices of 128 columns (its flag words)
-        const { assert!(FAR_SLICES * 128 == H) };
+        const { assert!(FAR_SLICES * 128 == KERNEL_H) };
         // the exact decode-form reduce only (FN78's law), at the fused back half's rows
+        // QW4-WP1c: the kernel's grid is KERNEL_H's; another hidden stands down (WP2b's twin)
         if self.lossy(ems, n_elem)
-            || n_elem % H != 0
-            || n_elem / H > HCRR_MAX_ROWS
+            || geo_h() != KERNEL_H
+            || n_elem % geo_h() != 0
+            || n_elem / geo_h() > HCRR_MAX_ROWS
             || !ems.iter().all(|e| e.ar_decode)
             || far_scratch_off(self.mb) + FAR_PAYLOAD > self.mb
         {
@@ -565,11 +590,14 @@ impl Reduce for ArPair {
             return None;
         }
         // the kernel exchanges MIX_WGS workgroups of 64 columns (its flag / counter words)
-        const { assert!(MIX_WGS * 64 == H) };
+        const { assert!(MIX_WGS * 64 == KERNEL_H) };
         // the exact decode-form reduce only (FN78's law), at the decode cells' rows
+        // QW4-WP1c: the kernel's grid is KERNEL_H's; QW4-WP6e: or a hidden with a t8far twin
+        // (`mix_hidden_ok`: 2,048's `_h2048`, routed at the launch); another stands down
         if self.lossy(ems, n_elem)
-            || n_elem % H != 0
-            || n_elem / H > HCRR_MAX_ROWS
+            || !mix_hidden_ok(geo_h())
+            || n_elem % geo_h() != 0
+            || n_elem / geo_h() > HCRR_MAX_ROWS
             || !ems.iter().all(|e| e.ar_decode)
             || mix_scratch_off(self.mb) + MIX_PAYLOAD > self.mb
         {
@@ -609,8 +637,9 @@ impl Reduce for ArPair {
     fn rp_channel(&mut self, ems: &[Emitter<'_>], n_elem: u64) -> Option<Vec<RpChan>> {
         let a = self.rules;
         if self.lossy(ems, n_elem)
-            || n_elem % H != 0
-            || n_elem / H > super::exec::DECODE_RP_MAX_ROWS
+            || geo_h() != KERNEL_H
+            || n_elem % geo_h() != 0
+            || n_elem / geo_h() > super::exec::DECODE_RP_MAX_ROWS
             || rp_scratch_off(self.mb) + n_elem * 2 > self.mb
         {
             return None;
@@ -649,9 +678,14 @@ impl Reduce for ArPair {
     ) -> anyhow::Result<(Vec<u64>, Vec<Option<HcPre>>)> {
         let a = self.rules;
         let nbytes = n_elem * 2;
-        let m = n_elem / H;
+        let m = n_elem / geo_h();
         let on = ems.iter().all(|e| e.rules.hc.rr_producer);
-        if !on || self.lossy(ems, n_elem) || n_elem % H != 0 || m > HCRR_MAX_ROWS {
+        if !on
+            || self.lossy(ems, n_elem)
+            || geo_h() != KERNEL_H
+            || n_elem % geo_h() != 0
+            || m > HCRR_MAX_ROWS
+        {
             let outs = self.reduce(ems, ins, n_elem, carry)?;
             let n = outs.len();
             return Ok((outs, vec![None; n]));
@@ -668,14 +702,14 @@ impl Reduce for ArPair {
                 em.arena.take(nbytes, super::kern::Seed::None)?
             };
             // x' and rr outlive this layer's scratch (the next layer's first mix reads them)
-            let x = em.arena.carry[slot].take(m * W * 2)?;
+            let x = em.arena.carry[slot].take(m * geo_w() * 2)?;
             let rr = em.arena.carry[slot].take(m * 4 * 4)?;
             let (s, p) = (self.st[r], self.st[1 - r]);
             let (res, inj) = next[i];
             em.run_pub(
                 "fn_ar_exact_hcrr_bf16",
                 [m, 1, 1],
-                H / 8,
+                geo_h() / 8,
                 vec![
                     Arg::P(ins[i]),
                     Arg::P(p.scratch + hcrr_scratch_off(self.mb)),
@@ -1038,7 +1072,7 @@ impl Emitter<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ar_ledger_bytes, ar_loc_bytes, ar_mb, ArRules, AR_MB, AR_WHT_GROUP, H};
+    use super::{ar_ledger_bytes, ar_loc_bytes, ar_mb, geo_h, ArRules, AR_MB, AR_WHT_GROUP};
     use crate::flashnext::run::{MAX_ROWS, WIDE_ROWS_MAX};
 
     /// The bytes one wht6 reduce of `n` elements writes into `loc` (packed symbols, then f32
@@ -1063,7 +1097,7 @@ mod tests {
         // every chunk width a boot can serve, its widest reduce = rows x hidden
         for rows in 1..=WIDE_ROWS_MAX {
             for mb in [ar_mb(rows), ar_mb(rows.max(MAX_ROWS))] {
-                let n = u64::from(rows) * H;
+                let n = u64::from(rows) * geo_h();
                 if n * 6 / 8 > mb / 2 {
                     continue; // the emitter refuses it (payload over the mailbox)
                 }
@@ -1082,7 +1116,7 @@ mod tests {
         // the finding: the served 8,192-row chunk at mb 32 MiB
         let mb = ar_mb(8192);
         assert_eq!(mb, 32 << 20);
-        let n = 8192 * H;
+        let n = 8192 * geo_h();
         assert_eq!(n, 20_971_520);
         assert_eq!(loc_old(mb), 17_829_888);
         assert_eq!(loc_need(mb, n), 18_087_936);

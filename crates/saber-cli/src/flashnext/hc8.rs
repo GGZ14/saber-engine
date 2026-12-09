@@ -33,6 +33,18 @@ pub const BF16_CLASS: &str = "hc";
 /// Target mixing matrices: 48 layers x 2 connections x (down, up) + the final mixer's two.
 pub const RECORDS: usize = 194;
 
+/// QW4-WP6: the target mixers at the boot geometry (`4 x layers + 2`: [`RECORDS`] on Flash-Next,
+/// 162 on Qwen4).
+#[must_use]
+pub fn records() -> usize {
+    let g = super::boot_geom();
+    if g.is_flashnext() {
+        RECORDS
+    } else {
+        g.hc_mixers() as usize
+    }
+}
+
 /// The reference's group: 128 along K for a down (K = 10,240), K / 4 for an up (K = 320 -> 80).
 #[must_use]
 pub fn group(k: usize) -> usize {
@@ -157,10 +169,11 @@ pub fn shared_bytes(pack: &Path) -> anyhow::Result<u64> {
         })?)?;
     let recs = v["records"].as_array().context("records")?;
     ensure!(
-        recs.len() == RECORDS,
-        "{}: {} records (want {RECORDS})",
+        recs.len() == records(),
+        "{}: {} records (want {})",
         p.display(),
-        recs.len()
+        recs.len(),
+        records()
     );
     v["bytes"].as_u64().context("bytes")
 }
@@ -182,7 +195,11 @@ pub fn dropped_bf16(pack: &Path) -> anyhow::Result<u64> {
             n += 1;
         }
     }
-    ensure!(n == RECORDS, "{n} target mixing matrices (want {RECORDS})");
+    ensure!(
+        n == records(),
+        "{n} target mixing matrices (want {})",
+        records()
+    );
     Ok(tot)
 }
 
@@ -199,6 +216,8 @@ pub fn build(pack: &Path) -> anyhow::Result<(usize, u64)> {
         pf.display()
     );
     let recs = PackRecs::open(&pack, &ckpt_dir(&pack)?)?;
+    // QW4-WP3: 4 x layers + 2 target mixers of the PACK's geometry (Flash-Next: RECORDS).
+    let want = super::trunk4::manifest_geom(&pack)?.hc_mixers() as usize;
     let tmp = pack.join("shared").join(format!("{STEM}.pack.tmp"));
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     let (mut outr, mut off) = (Vec::new(), 0u64);
@@ -230,8 +249,8 @@ pub fn build(pack: &Path) -> anyhow::Result<(usize, u64)> {
         off += b.len() as u64 + pad;
     }
     ensure!(
-        outr.len() == RECORDS,
-        "{} target mixing matrices (want {RECORDS})",
+        outr.len() == want,
+        "{} target mixing matrices (want {want})",
         outr.len()
     );
     f.into_inner().context("flush")?.sync_all()?;
