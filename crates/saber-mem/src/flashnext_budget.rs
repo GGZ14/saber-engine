@@ -94,6 +94,89 @@ pub struct RuntimeParams {
     pub prefill_arena: u64,
     /// Decode + head arena.
     pub decode_arena: u64,
+    /// QW4-WP1: the model geometry of the runtime classes (Flash-Next's by default).
+    pub geom: LedgerGeom,
+}
+
+/// QW4-WP1: the per-rank geometry the runtime classes are sized by -- [`geometry`]'s consts for
+/// Flash-Next ([`LedgerGeom::FLASHNEXT`]), the checkpoint's dims for another family member
+/// ([`LedgerGeom::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerGeom {
+    /// GDN layers.
+    pub gdn_layers: u64,
+    /// GDN v-heads a rank x k dim x v dim.
+    pub gdn_state_elems_per_layer: u64,
+    /// GDN conv channels a rank x (kernel - 1), bf16.
+    pub gdn_conv_bytes_per_layer: u64,
+    /// One PLE conv history row: the HC width x bf16 (replicated).
+    pub ple_conv_row_bytes: u64,
+    /// Expert records a rank (layers x local experts or half records).
+    pub expert_records: u64,
+    /// The xptr tables: layers x 2 GEMMs x (local experts + shared) x 3 pointers x 8 B.
+    pub xptr_bytes: u64,
+}
+
+impl LedgerGeom {
+    /// Flash-Next at TP=2 EP=2: exactly [`geometry`]'s consts.
+    pub const FLASHNEXT: LedgerGeom = LedgerGeom {
+        gdn_layers: geometry::GDN_LAYERS,
+        gdn_state_elems_per_layer: geometry::GDN_STATE_ELEMS_PER_LAYER,
+        gdn_conv_bytes_per_layer: geometry::GDN_CONV_BYTES_PER_LAYER,
+        ple_conv_row_bytes: geometry::PLE_CONV_ROW_BYTES,
+        expert_records: geometry::EXPERT_RECORDS,
+        xptr_bytes: geometry::XPTR_BYTES,
+    };
+
+    /// The per-rank classes' geometry from the model's dims: `layers` decoder layers, of them
+    /// `gdn_layers` GDN; `hv_rank` GDN value heads a rank of `k` x `v`; `conv_rank` conv channels a
+    /// rank at kernel `conv_kernel`; HC width `hc_width`; `eloc` local experts (or half records'
+    /// experts) a rank.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn of(
+        layers: u64,
+        gdn_layers: u64,
+        hv_rank: u64,
+        k: u64,
+        v: u64,
+        conv_rank: u64,
+        conv_kernel: u64,
+        hc_width: u64,
+        eloc: u64,
+    ) -> LedgerGeom {
+        LedgerGeom {
+            gdn_layers,
+            gdn_state_elems_per_layer: hv_rank * k * v,
+            gdn_conv_bytes_per_layer: conv_rank * (conv_kernel - 1) * 2,
+            ple_conv_row_bytes: hc_width * 2,
+            expert_records: layers * eloc,
+            xptr_bytes: layers * 2 * (eloc + 1) * 3 * 8,
+        }
+    }
+
+    /// PLE conv bytes a sequence at `spec` (FN6's two ping-pong slots of `9 + spec` rows).
+    #[must_use]
+    pub const fn ple_conv_bytes_per_seq(&self, spec: u64) -> u64 {
+        2 * (geometry::PLE_CONV_STATE_ROWS + spec) * self.ple_conv_row_bytes
+    }
+}
+
+/// QW4-WP1: the KV bytes a token a rank (bf16) and the indexer's compressed-key bytes a token, for
+/// `kv_layers` attention layers (QSA + MTP), `kv_heads_rank` x `head_dim`, an indexer key of
+/// `idx_dim` compressed by `compress`: Flash-Next (13, 1, 256, 128, 4) = (13,312, 832).
+#[must_use]
+pub const fn kv_token_bytes(
+    kv_layers: u64,
+    kv_heads_rank: u64,
+    head_dim: u64,
+    idx_dim: u64,
+    compress: u64,
+) -> (u64, u64) {
+    (
+        kv_layers * 2 * kv_heads_rank * head_dim * 2,
+        kv_layers * idx_dim * 2 / compress,
+    )
 }
 
 impl Default for RuntimeParams {
@@ -107,6 +190,7 @@ impl Default for RuntimeParams {
             gdn_state: StateDtype::F16,
             prefill_arena: 1024 * MIB,
             decode_arena: 512 * MIB,
+            geom: LedgerGeom::FLASHNEXT,
         }
     }
 }
@@ -144,7 +228,7 @@ impl RuntimeParams {
     /// The runtime classes of one rank.
     #[must_use]
     pub fn classes(&self) -> Vec<Class> {
-        use geometry::*;
+        let g = &self.geom;
         let state_b = match self.gdn_state {
             StateDtype::F16 => 2,
             StateDtype::F32 => 4,
@@ -158,16 +242,19 @@ impl RuntimeParams {
             ),
             Class::new(
                 "fn.gdn_state",
-                slots * GDN_LAYERS * GDN_STATE_ELEMS_PER_LAYER * state_b,
+                slots * g.gdn_layers * g.gdn_state_elems_per_layer * state_b,
             ),
-            Class::new("fn.gdn_conv", slots * GDN_LAYERS * GDN_CONV_BYTES_PER_LAYER),
+            Class::new(
+                "fn.gdn_conv",
+                slots * g.gdn_layers * g.gdn_conv_bytes_per_layer,
+            ),
             Class::new(
                 "fn.ple_conv",
-                self.max_seqs * ple_conv_bytes_per_seq(self.gdn_slots_per_seq.saturating_sub(1)),
+                self.max_seqs * g.ple_conv_bytes_per_seq(self.gdn_slots_per_seq.saturating_sub(1)),
             ),
             Class::new("fn.arena.prefill", self.prefill_arena),
             Class::new("fn.arena.decode", self.decode_arena),
-            Class::new("xtier.xptr", XPTR_BYTES),
+            Class::new("xtier.xptr", g.xptr_bytes),
         ]
     }
 }
@@ -635,5 +722,47 @@ impl HostBudget {
                 "demand (misses read from NVMe on their layer)"
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod qw4_tests {
+    use super::*;
+
+    #[test]
+    fn qw4_ledger_geometry_of_flashnext_dims_is_the_old_consts() {
+        // Flash-Next at tp2 EP: 48 layers, 36 GDN, 24 v heads a rank of 128 x 128, conv 5,120 a
+        // rank at kernel 4, HC width 10,240, 256 local experts.
+        assert_eq!(
+            LedgerGeom::of(48, 36, 24, 128, 128, 5120, 4, 10_240, 256),
+            LedgerGeom::FLASHNEXT
+        );
+        assert_eq!(kv_token_bytes(13, 1, 256, 128, 4), (13_312, 832));
+        assert_eq!(RuntimeParams::default().geom, LedgerGeom::FLASHNEXT);
+        for spec in 0..5 {
+            assert_eq!(
+                LedgerGeom::FLASHNEXT.ple_conv_bytes_per_seq(spec),
+                geometry::ple_conv_bytes_per_seq(spec)
+            );
+        }
+        // Qwen4-35B-A3B at tp2 with the tp2 half records: 40 layers, 30 GDN, 16 v heads a rank,
+        // conv 4,096 a rank, HC width 8,192, 256 experts' halves a rank (docs/QWEN4-35B.md §2).
+        let q = LedgerGeom::of(40, 30, 16, 128, 128, 4096, 4, 8192, 256);
+        assert_eq!(q.expert_records, 10_240);
+        assert_eq!(q.gdn_state_elems_per_layer, 16 * 128 * 128);
+        assert_eq!(q.xptr_bytes, 40 * 2 * 257 * 3 * 8);
+        assert_eq!(kv_token_bytes(11, 1, 256, 128, 4), (11_264, 704));
+        let rt = RuntimeParams {
+            geom: q,
+            ..RuntimeParams::default()
+        };
+        let fnx = RuntimeParams::default().classes();
+        let c = rt.classes();
+        let get = |v: &[Class], n: &str| v.iter().find(|c| c.name == n).unwrap().bytes;
+        assert_eq!(
+            get(&c, "fn.gdn_state") * 36 * 24,
+            get(&fnx, "fn.gdn_state") * 30 * 16
+        );
+        assert_eq!(get(&c, "fn.ple_conv") * 10, get(&fnx, "fn.ple_conv") * 8);
     }
 }

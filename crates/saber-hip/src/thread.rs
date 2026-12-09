@@ -235,6 +235,17 @@ pub enum Job<'a> {
         /// Bits of the word compared.
         mask: u32,
     },
+    /// `hipStreamWriteValue32`: the command processor writes `value` into the 32-bit word at
+    /// `word` once every command queued before it on `stream` has completed (DMA-WIRE: the CP
+    /// written words of FN72b's law). The host does not block.
+    StreamWriteValue32 {
+        /// Stream the write is ordered on.
+        stream: &'a Stream,
+        /// The device word written (4 bytes; local, or a peer's with peer access enabled).
+        word: DeviceAddr,
+        /// The value.
+        value: u32,
+    },
     /// `hipStreamSynchronize`.
     SyncStream {
         /// Stream to drain.
@@ -324,6 +335,11 @@ pub(crate) enum RawJob {
         value: u32,
         mask: u32,
     },
+    StreamWriteValue32 {
+        stream: RawStream,
+        word: DeviceAddr,
+        value: u32,
+    },
     SyncStream {
         stream: RawStream,
     },
@@ -344,6 +360,7 @@ impl RawJob {
             | RawJob::MemcpyPeer { stream, .. }
             | RawJob::Memset { stream, .. }
             | RawJob::StreamWaitValueGte { stream, .. }
+            | RawJob::StreamWriteValue32 { stream, .. }
             | RawJob::SyncStream { stream } => (s(stream), None),
             RawJob::RecordEvent { event, stream } | RawJob::StreamWaitEvent { stream, event } => {
                 (s(stream), e(event))
@@ -581,6 +598,15 @@ impl RawJob {
                 value,
                 mask,
             },
+            Job::StreamWriteValue32 {
+                stream,
+                word,
+                value,
+            } => RawJob::StreamWriteValue32 {
+                stream: stream.raw,
+                word,
+                value,
+            },
             Job::SyncStream { stream } => RawJob::SyncStream { stream: stream.raw },
             Job::SyncEvent { event } => RawJob::SyncEvent { event: event.raw },
             Job::DeviceSynchronize => RawJob::DeviceSynchronize,
@@ -665,6 +691,11 @@ impl RawJob {
             } => unsafe {
                 lib.stream_wait_value32_gte(ctx, stream.as_ptr(), word.as_ptr(), value, mask)
             },
+            RawJob::StreamWriteValue32 {
+                stream,
+                word,
+                value,
+            } => unsafe { lib.stream_write_value32(ctx, stream.as_ptr(), word.as_ptr(), value) },
             RawJob::SyncStream { stream } => unsafe {
                 lib.stream_synchronize(ctx, stream.as_ptr())
             },
@@ -1156,6 +1187,12 @@ impl HipThread {
             return Ok(0);
         }
         let raw: Vec<RawJob> = jobs.iter().map(RawJob::lower).collect::<Result<_>>()?;
+        self.run_raw(raw)
+    }
+
+    /// [`HipThread::run_batch`] on jobs already lowered (DMA-WIRE: [`crate::DmaWire`] issues
+    /// peer copies between raw addresses it bounds-checked itself).
+    pub(crate) fn run_raw(&self, raw: Vec<RawJob>) -> Result<usize> {
         let n = raw.len();
         // FN59: a batch of asynchronous jobs overtakes the background lane unless it names one of
         // its streams or events; one holding a host-blocking job drains it.
@@ -1221,6 +1258,13 @@ impl HipThread {
             Job::SyncStream { stream },
         ])
         .map(|_| ())
+    }
+
+    /// `hipStreamIsCapturing`: whether `stream` is being captured into a graph (DMA-WIRE refuses
+    /// to issue into a capture: its words and peer copies are eager-only by design).
+    pub fn stream_is_capturing(&self, stream: &Stream) -> Result<bool> {
+        let raw = stream.raw;
+        self.run(move |lib, ctx| unsafe { lib.stream_is_capturing(ctx, raw.as_ptr()) })
     }
 
     /// `hipMemcpyPeerAsync`: copy between two devices over the P2P link.

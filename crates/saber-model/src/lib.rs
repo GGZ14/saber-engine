@@ -25,6 +25,7 @@ pub mod draft;
 pub mod graph;
 pub mod inkling2;
 pub mod qwen4_exp;
+pub mod qwen4chat;
 pub mod template;
 pub mod tokenizer;
 

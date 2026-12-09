@@ -53,6 +53,7 @@
 
 pub mod affinity;
 mod device;
+mod dma_wire;
 mod error;
 mod ffi;
 mod handles;
@@ -63,6 +64,9 @@ pub mod shmline;
 mod thread;
 
 pub use device::{ArchSource, DeviceAttribute, DeviceInfo, HipVersion, Topology};
+pub use dma_wire::{
+    cut as dw_cut, DmaWire, DwStats, SlabPlan, WireSeq, DW_ALIGN, DW_KMAX, DW_PULLED,
+};
 pub use error::{Error, HipError, Result};
 pub use ffi::{
     DeviceSchedule, EventFlags, IpcMemHandle, MallocFlags, MemcpyKind, StreamCaptureMode,

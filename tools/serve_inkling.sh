@@ -30,6 +30,35 @@
 # is the default. Rollback: pass `--ink-p61 none` (the shipped bodies).
 # INK62: the NVFP4 MoE prefill GEMM on the 64 x 256 tile with the prefetched slab (`--ink-p62 w`, byte-equal)
 # is the default. Rollback: pass `--ink-p62 none` (FN153's 64 x 128 tile).
+# INKP30R: INK30's latency twins (`--ink-fuse all17,cl8,r1,p30`: DPP / permlanex16 forms of ink_xsd, ink_xsdc,
+# ink_combine_push, ink_msg_z3, ink_msg_out3n; byte-equal) are the default. Rollback: pass `--ink-fuse all17,cl8,r1`.
+# INKL1: the NVFP4 MoE back half in two launches at the decode tile (`--ink-fuse all17,cl8,r1,p30,l1`: ink_l1's
+# gate_up + SwiGLU + quant, down + combine + push; byte-equal) is the default. Rollback: pass `--ink-fuse all17,cl8,r1,p30`.
+# FN-MQFLAT: that back half on GLOBAL weight addressing (`--ink-fuse all17,cl8,r1,p30,l1,mq`: ink_l1mq, A staged first
+# branchless, LDS-only slab barriers; byte-equal) is the default. Rollback: pass `--ink-fuse all17,cl8,r1,p30,l1`.
+# INK-S2: + `l2,gv,g2` (`--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2`: the decode visit's MoE scratch outside the zeroed
+# region + the 8-bit trunk GEMVs on ink_gv / ink_g2; byte-equal) is the default. Rollback: pass `--ink-fuse all17,cl8,r1,p30,l1,mq`.
+# INK-MSG2: + `mg` (`--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg`: the prefill message gate in one launch above
+# 127 rows, ink_mg_t16_n768; byte-equal) is the default. Rollback: pass `--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2`.
+# DMA-WIRE2: + `dw` (`--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw`: the TP2 prefill reduces of >= 256 rows on the
+# pulled SDMA wire, saber_hip::DmaWire + ink_dw; byte-equal) is the default. Rollback: pass `--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg`.
+# INK-WVFLIP: + `wv` (`--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv`: INK-WAVE2's served wavefront, two grid
+# prefill chunks of the lone admitted sequence a pair on the dw wire; byte-equal, prefill +4.2..+5.4 %, single decode
+# -1.30 % accepted by the user; +2.07 GiB a card) is the default. Rollback: pass `--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw`.
+# INK-FRFLIP: + `fr` (`--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv,fr`: INK-FAR's prefill attention restage,
+# the wm128 launches on ink_far_db128; byte-equal, prefill +3.3 / +4.9 % at 16k / 32K, 0 VRAM) is the default.
+# Rollback: pass `--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv`.
+# INK-NSLOTFLIP: INK-NSLOT's uneven-depth verify (`--ink-mtp-batch 2:7,4:7,8:7 --ink-mtp-het 24`: batched rounds
+# draft 7 a stream in the one DFlash2 pass and spread 24 verify rows by the running top-1 product; byte-equal,
+# BetterBench conc-8 +7.9 %, single tied, 0 % KV) is the default; under DSpark it stands down by name (the table back
+# to 2:2,4:2,8:2). Boot line `INKNSLOT boot` (echoed below). Rollback: pass `--ink-mtp-batch 2:2,4:2,8:2 --ink-mtp-het 0`.
+# INK-ROTF: the prefill trunk's per-row activation scales on block-Hadamard-256-rotated rows (`--ink-num i8r,r256`)
+# are the default. They read a rotated overlay (`inkrot-overlay/1`, ~272 MiB a rank) at <pack>/inkrot-h256 (or
+# `--ink-rot-dir DIR`, mounted yourself), built once from the pack's own records:
+#   python3 tools/pack/build_inkrot_overlay.py --checkpoint <the pack's checkpoint> --base <pack> \
+#       --out $SABER_NVME/saber-packs/<name>-inkrot-h256 --rot h256 --forms b && ln -s <that dir> <pack>/inkrot-h256
+# Without it (or when its records' sha256 do not bind to the served pack, or on one card) the server STANDS DOWN
+# to `--ink-num none` and prints `INKROT FALLBACK` (echoed below). Rollback: pass `--ink-num none`.
 # OpenAI-compatible: /v1/models, /v1/chat/completions, /v1/completions; served name Inkling-2-Mini.
 # Logs: podman logs -f saber-inkling-serve. Refuses to start while another Saber server holds the cards.
 set -uo pipefail
@@ -118,4 +147,10 @@ for i in $(seq 1 600); do
 done
 $CTR logs "$CNAME" 2>&1 | grep -q 'inkserve listening' || { echo "never listened in 600 s" >&2; exit 1; }
 $CTR logs "$CNAME" 2>&1 | grep -E '^inkpaths' | head -1
+# INK-ROTF: the rotated prefill trunk's state (bound overlay records, or the loud stand-down to `--ink-num none`)
+$CTR logs "$CNAME" 2>&1 | grep -E '^INKROT (boot|FALLBACK)' | cut -c1-240
+$CTR logs "$CNAME" 2>&1 | grep -E '^(INKNSLOT boot|INKNSLOT het)' | head -2 | cut -c1-240
+if [ "$TP" = 2 ] && ! [ -f "$PACK/inkrot-h256/manifest.json" ]; then
+  echo "== NOTE: no rotation overlay at $PACK/inkrot-h256: serving --ink-num none (see the INK-ROTF note at the top of $0)" >&2
+fi
 echo "== $(date '+%T') serving after ${i} s: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT/v1  (model Inkling-2-Mini)"

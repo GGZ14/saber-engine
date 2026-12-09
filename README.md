@@ -26,6 +26,9 @@ the MXFP4-expert pack is the one-variable rollback (`FN_EXPERTS_FMT=mxfp4`).
 the model's own NVFP4 / MXFP8 experts and an 8-bit attention trunk, with a DFlash2 drafter
 ([`Launch80/Inkling-2-Mini-DFlash2-SABER`](https://huggingface.co/Launch80/Inkling-2-Mini-DFlash2-SABER), 1.3 GB) by
 default; see "Inkling 2 Mini" below.
+**Qwen4-35B-A3B** (MoE, 256 experts, a 1,048,576-token context) is served by the same binary on two cards through
+Flash-Next's runtime at Qwen4's geometry, with MACaQ int4 experts, an 8-bit trunk, fp8 KV and its MTP layer as the
+drafter; its pack is not hosted yet (see "Qwen4-35B-A3B" below).
 
 ## What you need
 
@@ -33,7 +36,7 @@ default; see "Inkling 2 Mini" below.
 |---|---|
 | GPUs | 2x Radeon AI PRO R9700 (gfx1201), PCIe; one card works for TP=1 |
 | OS / runtime | Linux with the ROCm kernel driver (`/dev/kfd`, `/dev/dri`) and **podman or docker** |
-| Host | a fast NVMe for the weight packs (`/mnt/nvme/saber-packs`, or any storage root with `SABER_NVME`; 27B about 28 GB; Flash-Next 210.6 GB: the 71.1 GB MACaQ pack plus the 139.5 GB of its original checkpoint it reads, under `models/`; Inkling 2 Mini 22.0 GB: the 20.73 GB pack and its 1.3 GB DFlash2 drafter) |
+| Host | a fast NVMe for the weight packs (`/mnt/nvme/saber-packs`, or any storage root with `SABER_NVME`; 27B about 28 GB; Flash-Next 210.6 GB: the 71.1 GB MACaQ pack plus the 139.5 GB of its original checkpoint it reads, under `models/`; Inkling 2 Mini 22.0 GB: the 20.73 GB pack and its 1.3 GB DFlash2 drafter; Qwen4-35B-A3B about 126 GB: the 20 GB pack plus the 106 GB checkpoint it reads, under `models/`) |
 | Weights | the prebuilt packs from `tools/fetch_packs.sh`: 27B ~28 GB (`27b-macaq-w4a8-nari3`, TP=2) or ~26 GB (`27b-macaq-w4a8-nari3-tp1`, one card); Flash-Next `flashnext` = the 71.1 GB MACaQ pack + 83 of the checkpoint's 131 shards (139.5 GB) = 210.6 GB (the MXFP4 rollback, `flashnext-mxfp4`: 74.2 GB + the same 83-shard subset = 213.7 GB); Inkling 2 Mini `inkling` = the 20.73 GB pack + the 1.3 GB DFlash2 drafter pack, no checkpoint download |
 
 All builds and GPU runs happen inside the dev container, so the host needs no ROCm toolchain.
@@ -399,8 +402,22 @@ keys). At a 32k context with the drafter the shared verify pass adds +17-25 % de
 quant fused (`--ink-p61 ab`) and the NVFP4 expert GEMM on a 64 x 256 tile with the next slab prefetched
 (`--ink-p62 w`) are byte-equal to the earlier bodies; the cross-card prefill reduce sends a bf16 coded wire
 (`--ink-p55 c16`, a numerics change whose decode KL sits inside the measured perturbation floor). All four are the
-default (`none` is each one's rollback). Two cards, one sequence: 6,045 / 6,451 / 6,364 / 6,292 / 6,114 / 5,778
-tok/s at 1k / 2k / 4k / 8k / 16k / 32k prompt tokens (TTFT 5.67 s at 32k), +2.3-3.1 % over `--ink-p62 none`.
+default (`none` is each one's rollback). **Since then, also the default** (each byte-equal to its rollback unless
+named): the fused set `--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv,fr` -- `dw` sends the two-card prefill
+reduces of 256 rows or more over a pulled SDMA copy-engine wire, `wv` pairs two prefill chunks of a lone sequence
+across that wire (+4.2..+5.4 % prefill, +2.07 GiB a card), `fr` restages prefill attention (+3.3 / +4.9 % at 16k /
+32k); each list without its last entry is that step's rollback. `--ink-num i8r,r256` puts the prefill trunk's
+per-row int8 activation scales on block-Hadamard-256 rotated rows (a numerics change, KL-neutral at -0.55 %
+[-3.10, +2.11]; prefill +3.4..+3.7 % at 16k / 32k; rollback `--ink-num none`). It reads a rotation overlay
+(`inkrot-overlay/1`, ~272 MiB a rank) at `<pack>/inkrot-h256`, built once with `tools/pack/build_inkrot_overlay.py`
+(see the top of `tools/serve_inkling.sh`); without it, or on one card, the server stands down to `--ink-num none`
+and prints `INKROT FALLBACK`. Batched rounds draft 7 tokens a stream and spread 24 verify rows by confidence
+(`--ink-mtp-batch 2:7,4:7,8:7 --ink-mtp-het 24`, BetterBench `--quick` 8 concurrent +7.9 %; rollback
+`--ink-mtp-batch 2:2,4:2,8:2 --ink-mtp-het 0`). A conv-state race that made odd prefill chunk sizes
+non-reproducible from run to run is fixed. Two cards, one sequence, every default on: 6,291 / 6,938 / 7,394 / 7,392
+/ 7,241 / 6,898 tok/s prefill at 1k / 2k / 4k / 8k / 16k / 32k prompt tokens; BetterBench `--quick` single stream
+175.0-188.2 tok/s (mean 180.2), 8 concurrent 345.2-352.4 tok/s (mean 349.4), update p99 28.5 ms, TTFT p50 79 ms
+(4 runs).
 Text only, 4,096 tokens a sequence by default (`--ink-serve-ctx` raises it), up to 8 sequences.
 One download serves both layouts: the pack's `tp1/` folder (286 KB) is the one-card view of the same files
 (`tools/pack/build_ink2_tp1.py`, checked by `tools/pack/check_ink2_tp1.py`). On one R9700 the weights take
@@ -410,6 +427,44 @@ reference sits 1 % above the two-card envelope (first-token KL inside it).
 The pack is a derivative of [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 (Thinking Machines Lab), Apache-2.0 like the base model (its NOTICE lists the changes); use is also subject to the
 base model's acceptable use policy. The repository is public: the download needs no login.
+
+**Qwen4-35B-A3B.** `tools/serve_qwen4.sh` serves [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+on two cards (TP=2, model id `Qwen4-35B-A3B`; `stop`, `--no-build`, `PORT=`, `SABER_NVME=` and `SABER_BIN=` work as
+in the other launchers). The engine is Flash-Next's, driven by one runtime geometry read from the pack (`QwGeom`)
+plus Qwen4's own kernel twins (`*_qw4`, GQA-8 attention, the 64-row QSA union, the 2,048-wide glue / MTP / draft
+bodies). The defaults: the pack's MACaQ int4 routed and shared experts split across the cards (`--fn-experts tp2`),
+the 8-bit trunk with fp8 HC mixers and an 8-bit head (`--fn-trunk w8-hc8-head`), fp8 (e4m3) KV at the pack's
+calibrated `kv_scales.json` with the MTP layer's KV in bf16 (`FN_KV=bf16` is the control; masked KL vs bf16 KV
++0.06 % / +2.4 % on two prompt sets; KV 2.75 -> 1.50 GiB a rank at 262k), the MTP layer as the drafter with MXFP4
+experts (`--fn-mtp auto --fn-mtp-experts auto`), thinking on (`FN_THINKING=off`), the checkpoint's full 1,048,576
+positions (`MAX_CTX=262144` for a smaller boot), a fixed host allocator threshold (`--fn-malloc fixed`: glibc's
+adaptive mmap threshold had cost 8-concurrent fp8 runs ~10 %) and a compact drafter-round issue build. The chat
+plane is the model's own: Saber's encoder over `tiktoken.model` (`reasoning_effort` xhigh / high / low / off,
+`preserve_thinking`), the reasoning parser (the `reasoning` field) and the model's tool-call detector; no Jinja is
+rendered. Measured on two R9700s (BetterBench `--quick`, two runs): single stream 265.4 / 266.7 tok/s, 8 concurrent
+939.1 / 946.3 tok/s, update p99 9.7 / 9.8 ms, TTFT p50 36 / 35 ms; prefill 10.4k / 12.5k / 11.5k / 11.1k / 9.9k
+tok/s at 2k / 8k / 16k / 32k / 64k depth (bf16 KV); a needle at 1,047,548 tokens is found (TTFT 384 s with fp8
+KV); GSM8K 96 / 100 with thinking off.
+**The Qwen4 pack is not hosted.** The launcher reads `$SABER_NVME/saber-packs/qwen4-35b-macaq-tp2-trunk8` (18 GB
+of its own plus 2.1 GB of shared members) and the checkpoint at `$SABER_NVME/models/Qwen4-35B-A3B` (106 GB, which
+the pack references for its bf16 records and the n-gram table). The pack's layout, dense and trunk members come
+from this tree's Flash-Next builder (`tools/pack/build_flashnext_pack.py`, `tools/pack/build_mtp_x4.py`) and its
+checker is `tools/pack/check_qw4_pack.py`, but the MACaQ routed-expert quantizer that produced the shipped tier
+(a calibrated, GPU-run recipe) is not part of this release, so a Qwen4 pack cannot yet be built from this tree
+alone. Until it is published, `PACK=<dir>` points the launcher at a pack you have.
+**Opt-in arms (none is the default):** `--fn-spec auto-df2 --fn-spec-df2-k 1 --fn-draft-pack DIR --fn-budget-mib
+27500` drafts with a DFlash2 block drafter when one sequence is live and with the MTP layer above that (BetterBench
+`--quick` vs the default: single stream +17.2 %, 8 concurrent -3.8 %, update p99 13.8 vs 9.75 ms, TTFT +5.5 ms;
+prompt cache and prefix tree off on such a boot). Its drafter pack is built from the public
+[`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (Apache-2.0) with
+`python3 tools/pack/build_ink2_dflash2.py --src <its download> --out $SABER_NVME/saber-packs/qwen4-dflash2-incoai-w8`
+(about 1 GB). `--fn-trunk w8i-hc8-head` (+ `--fn-i8r-rot had128 --fn-i8r-overlay DIR`) is a rotated int8 trunk on an
+overlay from `tools/pack/i8r_pack.py` (KL -6.8 % vs the default, decode within +1 %). `--fn-experts-fmt tqd4` serves
+a pack whose routed experts are trellis-coded (`tqd`, the FITQ format; masked KL -19.6 % vs the MACaQ pack, decode
+slower) and `--fn-experts-fmt tqdmix` an expert tier imported from a FITQ file by `tools/pack/fitq_import.py`
+(KL -25.0 % vs the MACaQ pack); `--fn-ple-fmt int8row` (+ `--fn-ple-resident`) reads a FITQ int8row n-gram table and
+embedding. FITQ is by Morrowmake (Apache-2.0, see NOTICE). `fitq_import.py`, `i8r_pack.py` and `tqd4check.py` import
+reference readers that are not in this release yet.
 
 **The n-gram (PLE) table.** Flash-Next's per-layer-embedding table is the n-gram lookup behind every
 token: 320,001,536 rows of 160 bf16 values (95.4 GiB, 128 shards, tensors named

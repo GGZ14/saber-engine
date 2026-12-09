@@ -64,7 +64,12 @@ pub fn records(ck: &Ckpt, rules: &VisionRules) -> anyhow::Result<Vec<Record>> {
 /// # Errors
 /// An existing member, the checkpoint, or the writes.
 pub fn build(pack: &Path, ckpt: &Path) -> anyhow::Result<u64> {
-    let rules = VisionRules::flashnext()?;
+    let mut rules = VisionRules::flashnext()?;
+    // QW4-WP3: the merger's output width is the PACK's (Qwen4 2,048); the tower is the same. A
+    // directory without a manifest (the FN55 host test's) keeps Flash-Next's rules.
+    if pack.join("manifest.json").exists() {
+        rules.model.out_hidden = super::trunk4::manifest_geom(pack)?.vision_out;
+    }
     let dir = pack.join(DIR);
     let files: Vec<_> = (0..RANKS)
         .map(|r| dir.join(format!("rank{r}.pack")))

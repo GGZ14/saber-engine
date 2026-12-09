@@ -35,6 +35,14 @@ __device__ __forceinline__ floatx8 vg_wmma(bf16x8 a, bf16x8 b, floatx8 c) {
 union FnVec8 { uint4 u4; __bf16 h[8]; bf16x8 v; };
 
 // ------------------------------------------------------------------------------ constants
+// QW4-WP2b: THE GEOMETRY. Flash-Next's is the default and its every symbol compiles to the same
+// instructions as before this block existed (ISA-diffed); a translation unit that defines
+// FN_GEOM_QW4 before including this file (crates/saber-kernels/hip/*_qw4.hip) gets Qwen4-35B-A3B's
+// 4 x 2,048 at rank 256: 256 + 4 columns = 17 column tiles (16 lora + 1 inject), partial stride
+// 272. The cfg knobs below carry each geometry's A-slab chunk / ring depth (kw % KC == 0 at the
+// sps the cfg serves, (KC / 16) % PF == 0); the cfg NAMES (waves x tiles) are the same in both,
+// only gridDim.z (G = ceil(tiles / (NW x T))) and these chunk sizes differ.
+#ifndef FN_GEOM_QW4
 #define FN_H 2560                  // hidden per stream
 #define FN_S 4                     // hc_count
 #define FN_W (FN_H * FN_S)         // 10,240
@@ -43,6 +51,28 @@ union FnVec8 { uint4 u4; __bf16 h[8]; bf16x8 v; };
 #define FN_PSTR 336                // partial row stride (21 column tiles x 16)
 #define FN_A_WAVES 7               // down: 21 tiles = 3 per wave
 #define FN_A_TPW 3
+#define FN_KC1 320                 // the 320-chunk cfgs (m1w3t1*, m2w7t3, m2w21t1): kw 640 at sps 4
+#define FN_PF1 10                  //   their ring (half a chunk)
+#define FN_PF1Q 20                 //   m1w3t1q's ring (the whole chunk)
+#define FN_KC2 640                 // the 640-chunk cfgs (m1w7t1*): kw 1,280 at sps 2
+#define FN8_UG 80                  // the hc8 up's scale group along K (K / 4, FN108's law)
+#define FN8_UGS 5                  //   in 16-k steps
+#else
+#define FN_H 2048                  // hidden per stream
+#define FN_S 4                     // hc_count
+#define FN_W (FN_H * FN_S)         // 8,192
+#define FN_R 256                   // hc_lowrank
+#define FN_NI 4                    // injection logits
+#define FN_PSTR 272                // partial row stride (17 column tiles x 16)
+#define FN_A_WAVES 7               // down (FN5 control arm): 21 slots >= 17 tiles (dead slots clamp)
+#define FN_A_TPW 3
+#define FN_KC1 256                 // kw 512 at sps 4 (and 256 / 1,024 / 2,048 at sps 8 / 2 / 1)
+#define FN_PF1 8
+#define FN_PF1Q 16
+#define FN_KC2 512                 // kw 1,024 at sps 2
+#define FN8_UG 64                  // K / 4 = 64 (hc8::group: K < 1,024 -> K / 4)
+#define FN8_UGS 4
+#endif
 
 // ------------------------------------------------------------------------------ exp / sigmoid
 // hc_ref.hexp, op for op: clamp, Cody-Waite with a 16-bit ln2_hi, degree-7 Horner, ldexpf. The
@@ -871,10 +901,10 @@ __device__ __forceinline__ void fn_hc_down2_body(
   FN_DOWN2(fn_hc_down_finalrr_v2_##CFG, 3, MF, 0, NW, T, KC, PF)
 // cfg m<MF>w<NW>t<T>: G = 21 / (NW * T) column groups; KC = the slab chunk (kw % KC == 0).
 // FN11 hold 1 also measured (and dropped): m1w7t3, m1w1t1, m4w7t3, m4w21t1 (LEDGER FN11).
-FN_DOWN2_CFG(m1w7t1, 1, 7, 1, 640, 8)
-FN_DOWN2_CFG(m1w3t1, 1, 3, 1, 320, 10)
-FN_DOWN2_CFG(m2w7t3, 2, 7, 3, 320, 4)
-FN_DOWN2_CFG(m2w21t1, 2, 21, 1, 320, 10)
+FN_DOWN2_CFG(m1w7t1, 1, 7, 1, FN_KC2, 8)
+FN_DOWN2_CFG(m1w3t1, 1, 3, 1, FN_KC1, FN_PF1)
+FN_DOWN2_CFG(m2w7t3, 2, 7, 3, FN_KC1, 4)
+FN_DOWN2_CFG(m2w21t1, 2, 21, 1, FN_KC1, FN_PF1)
 // FN49b: the decode cfgs with the norm's 5-hop butterfly on DPP / permlanex16 (`d`): the same
 // partners in the same order -- byte-identical to the cfg without `d` by construction (gated).
 #define FN_DOWN2D(NAME, MODE, MF, NINJ, NW, T, KC, PF)                                            \
@@ -892,8 +922,8 @@ FN_DOWN2_CFG(m2w21t1, 2, 21, 1, 320, 10)
   FN_DOWN2D(fn_hc_down_expand_v2_##CFG, 1, MF, 4, NW, T, KC, PF)                                    \
   FN_DOWN2D(fn_hc_down_combine_v2_##CFG, 2, MF, 4, NW, T, KC, PF)                                   \
   FN_DOWN2D(fn_hc_down_final_v2_##CFG, 2, MF, 0, NW, T, KC, PF)
-FN_DOWN2D_CFG(m1w7t1d, 1, 7, 1, 640, 8)
-FN_DOWN2D_CFG(m1w3t1d, 1, 3, 1, 320, 10)
+FN_DOWN2D_CFG(m1w7t1d, 1, 7, 1, FN_KC2, 8)
+FN_DOWN2D_CFG(m1w3t1d, 1, 3, 1, FN_KC1, FN_PF1)
 // FN85: the combine downs of the decode bands with the exact two-rank reduce in their prologue
 // (`_rp`; `blk` = this rank's partial + the reduce's channel). `_rps` / `_rpo` = GATE CONTROLS.
 #define FN_DOWN2RP(NAME, DPP, RP, MF, NW, T, KC, PF)                                              \
@@ -909,11 +939,11 @@ FN_DOWN2D_CFG(m1w3t1d, 1, 3, 1, 320, 10)
         src, blk, inj, hid, nw, wdn, wij, part, rr, cnt, lora, inj_out, m, sps, eps, peer_base,   \
         my_base, out, peer_flags, my_flags, ctl, slot_stride16, drain, acq);                      \
   }
-FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1d_rp, 1, 1, 1, 3, 1, 320, 10)
-FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1_rp, 0, 1, 1, 3, 1, 320, 10)
-FN_DOWN2RP(fn_hc_down_combine_v2_m1w7t1_rp, 0, 1, 1, 7, 1, 640, 8)
-FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1d_rps, 1, 2, 1, 3, 1, 320, 10)
-FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1d_rpo, 1, 3, 1, 3, 1, 320, 10)
+FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1d_rp, 1, 1, 1, 3, 1, FN_KC1, FN_PF1)
+FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1_rp, 0, 1, 1, 3, 1, FN_KC1, FN_PF1)
+FN_DOWN2RP(fn_hc_down_combine_v2_m1w7t1_rp, 0, 1, 1, 7, 1, FN_KC2, 8)
+FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1d_rps, 1, 2, 1, 3, 1, FN_KC1, FN_PF1)
+FN_DOWN2RP(fn_hc_down_combine_v2_m1w3t1d_rpo, 1, 3, 1, 3, 1, FN_KC1, FN_PF1)
 
 // ---- the up's quant tail (B7), shared by the v2 ups: the last arrival of the row block.
 // The row's amax over every column group's partial: all loads in flight, combined with an LDS
@@ -2311,6 +2341,6 @@ __device__ __forceinline__ void fn_hc_down3_body(
 // cfg m1w3t1<p|q> (FN11's M = 1 geometry): p = prefetched slab + 16-slice tail, ring 10 deep;
 // q = the same with the ring the whole chunk deep (20). m1w7t1p: FN11's M 2..64 geometry with the
 // prefetch (one pass up to 4 rows at kc 640 with FB 2) + the 16-slice tail.
-FN_DOWN3_CFG(m1w3t1p, 1, 3, 1, 320, 10, 16, 1)
-FN_DOWN3_CFG(m1w3t1q, 1, 3, 1, 320, 20, 16, 1)
-FN_DOWN3_CFG(m1w7t1p, 1, 7, 1, 640, 8, 16, 2)
+FN_DOWN3_CFG(m1w3t1p, 1, 3, 1, FN_KC1, FN_PF1, 16, 1)
+FN_DOWN3_CFG(m1w3t1q, 1, 3, 1, FN_KC1, FN_PF1Q, 16, 1)
+FN_DOWN3_CFG(m1w7t1p, 1, 7, 1, FN_KC2, 8, 16, 2)

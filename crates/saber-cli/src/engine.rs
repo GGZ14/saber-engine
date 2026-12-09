@@ -829,6 +829,13 @@ fn scheduler_config(
             buckets.push(Bucket::prefill(shape.rows, ctx_band, true));
         }
     }
+    // Q27-WAVE3 (`q27wv`): the pair's step -- two grid chunks, offered only with nothing
+    // decoding (the busy cap below) and only when filled (the fill rule below: no prompt's cut
+    // moves); the engine re-cuts it at the grid and pairs the lone sequence's.
+    let pair_top = f.pair_rows / 2;
+    if f.pair_rows > 0 {
+        buckets.push(Bucket::prefill(f.pair_rows, ctx_band, true));
+    }
     buckets.dedup();
     SchedulerConfig::for_mock(
         buckets,
@@ -864,7 +871,32 @@ fn scheduler_config(
             (!f.decode_bands.is_empty()).then_some(ragged_ceiling),
         );
         // C7: the fill rule over the engine's own rungs (0 = the padded law).
-        let prefill = c.prefill.clone().with_fill_above(fill_above);
+        let mut prefill = c.prefill.clone().with_fill_above(fill_above);
+        if pair_top > 0 {
+            let fill = if fill_above == 0 {
+                pair_top
+            } else {
+                fill_above.min(pair_top)
+            };
+            prefill = prefill
+                .with_fill_above(fill)
+                .with_busy_max(pair_top)
+                .with_pair_tail(f.pair_tail);
+            println!(
+                "Q27WV sched: a {}-row step (two grid chunks) only while nothing decodes and only \
+                 filled (Q27-AR partial B {}): 2983 -> {:?}, 4000 -> {:?}, 6000 -> {:?}, 32000 -> {:?}",
+                f.pair_rows,
+                if f.pair_tail > 0 {
+                    format!(">= {} rows (q27wt)", f.pair_tail)
+                } else {
+                    "off".to_owned()
+                },
+                prefill.cut(2983),
+                prefill.cut(4000),
+                prefill.cut(6000),
+                prefill.cut(32000)
+            );
+        }
         if fill_above > 0 {
             println!(
                 "prefillfill: rungs above {fill_above} row(s) are fill-only (C7): 4000 -> {:?}, \

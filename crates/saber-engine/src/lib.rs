@@ -67,6 +67,7 @@ pub mod macaq;
 pub mod mixed_class;
 pub mod null;
 pub mod park;
+pub mod q27dw;
 pub mod race;
 pub mod selector_rank;
 pub mod small_chunk;

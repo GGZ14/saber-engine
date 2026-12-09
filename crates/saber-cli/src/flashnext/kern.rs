@@ -15,7 +15,7 @@ use saber_kernels::manifest::{KernelDecl, Manifest};
 use saber_model::qwen4_exp::layer_graph::Group;
 
 /// The code objects the Flash-Next prefill forward launches (FN4-FN6, FN9b, FN11, the 27B's AR).
-pub const PLUGINS: [&str; 60] = [
+pub const PLUGINS: [&str; 70] = [
     "flashnext_hc",
     "flashnext_glue",
     "flashnext_attn",
@@ -48,6 +48,8 @@ pub const PLUGINS: [&str; 60] = [
     "flashnext_mtp8",
     // FN57: the step's seam pick on the card (`--fn-pick device`)
     "flashnext_pick",
+    // FN-STACK2: the seam pick's register-resident twin (`--fn-pick-reg on`)
+    "flashnext_pick2",
     // FN119: the device sampler + acceptance twin (`--fn-device-step check`)
     "flashnext_dstep",
     // FN119 round 2: the issue-ahead's device half (`--fn-device-step ahead`)
@@ -75,12 +77,26 @@ pub const PLUGINS: [&str; 60] = [
     "flashnext_attnfuse",
     // FN61g: the drafter's exact rerank on the W8 head (`--fn-trunk w8-head`)
     "flashnext_trunk8r",
+    // I8-TRUNK-B2: the rotated int8 trunk (`--fn-trunk w8i-hc8-head`)
+    "flashnext_trunk8i",
+    // I8-TRUNK-B4: family 1's GDN-half twin writing the rotated int8 row
+    "flashnext_trunk8i_f1",
+    // I8-TRUNK-B5: family 7's twin writing the rotated int8 o_proj row (out of `flashnext_attnfuse`)
+    "flashnext_attnfuse_r8",
+    // I8-TRUNK-B6: the had_128 block-rotation twins (`--fn-i8r-rot had128`): rq8b cells + f1 / f7 / f5
+    "flashnext_trunk8i_b128",
+    "flashnext_attnfuse_r8b",
+    "flashnext_gdn_fc_r8b",
+    // I8-TRUNK-B7: the had_128 in-staging in-projection (`--fn-i8r-inproj stage`)
+    "flashnext_trunk8i_s128",
     // FN108: the HC mix on fp8 mixing matrices (`--fn-trunk w8-hc8` / `w8-hc8-head`)
     "flashnext_hc8",
     // FN122b: the fp8-mixer HC down's PREFILL tiles (`--fn-prefill-tiles hc`)
     "flashnext_hc8p",
     // FN131: the fp8-mixer HC down at the decode forms re-tiled by phase (`--fn-hc-down split`)
     "flashnext_hc131",
+    // FN179: the lean prefill HC down (`--fn-prefill-hc-down lean`)
+    "flashnext_hc179",
     // FN141: the drained-ring twins (`--fn-k141`)
     "flashnext_hc141",
     "flashnext_t8141",
@@ -107,9 +123,100 @@ pub const PLUGINS: [&str; 60] = [
     "moe_macfn7",
     // MACFN9: the MACaQ prefill tiles (`--fn-macaq-prefill wc`)
     "moe_macfn9",
+    // FN-MQFLAT: the MACaQ prefill cells' GLOBAL twins (`--fn-macaq-prefill go`)
+    "moe_mqflat",
     "saber_ar_exact",
     "saber_ar_wht",
 ];
+
+/// QW4-WP6: the code objects a boot at geometry `g` loads. Flash-Next: [`PLUGINS`] exactly (the
+/// same order). Another geometry: the HC objects of its `hcgeom` row in place of Flash-Next's (the
+/// SAME symbol names, so never both; FN179's arm has no twin and is not loaded: a launch of it is
+/// refused by name), then the Qwen4 twin objects (`qw4::OBJECTS` + `qw4::MOE_OBJECTS`), whose
+/// symbols are found by `exec::qw4_symbol`. A geometry with no HC row is refused by name.
+pub fn plugins_for(g: &saber_model::qwen4_exp::QwGeom) -> anyhow::Result<Vec<&'static str>> {
+    use saber_kernels::flashnext::hcgeom;
+    if g.is_flashnext() {
+        return Ok(PLUGINS.to_vec());
+    }
+    let hg = hcgeom::for_model(g.hc_count, g.hidden, g.hc_lowrank).with_context(|| {
+        format!(
+            "{}: no compiled HC objects for {} x {} rank {}",
+            g.family.model_type(),
+            g.hc_count,
+            g.hidden,
+            g.hc_lowrank
+        )
+    })?;
+    let fnx = hcgeom::FLASHNEXT;
+    let swap = [
+        (fnx.hc, Some(hg.hc)),
+        (fnx.hc8, Some(hg.hc8)),
+        (fnx.hc8p, Some(hg.hc8p)),
+        (fnx.hc131, Some(hg.hc131)),
+        (fnx.hc141, Some(hg.hc141)),
+        (fnx.hc179.expect("Flash-Next builds FN179"), hg.hc179),
+    ];
+    let mut v: Vec<&'static str> = PLUGINS
+        .iter()
+        .filter_map(|p| match swap.iter().find(|(f, _)| f == p) {
+            Some((_, to)) => *to,
+            None => Some(*p),
+        })
+        .collect();
+    v.extend(saber_kernels::qw4::OBJECTS);
+    v.extend(saber_kernels::qw4::MOE_OBJECTS);
+    // TQD-B: the tqd4 expert bodies + route glue (Qwen4's tp2 half shapes only; a pack whose expert
+    // tier is tag 4 names them, `--fn-experts-fmt auto|tqd4`)
+    v.push(saber_kernels::moe::PLUGIN_TQD4);
+    // TQD-D: the tqd4 fused back half (the fused train on a tag-4 pack)
+    v.push(saber_kernels::moe::PLUGIN_TQD4_BACK);
+    Ok(v)
+}
+
+/// QW4-WP6: the boot geometry's code objects ([`plugins_for`] of `boot_geom`).
+pub fn plugins() -> anyhow::Result<Vec<&'static str>> {
+    plugins_for(super::boot_geom())
+}
+
+/// FITQ-I2: [`plugins`] for a boot of expert format `fmt`: a tag-5 (FITQ import) boot loads the generic-by-code
+/// `tqdmix` / `tqdmix_back` objects IN PLACE of `tqd4` / `tqd4_back` (the same symbols, the same ABI; never both:
+/// symbols resolve by name across the loaded objects); every other format's list is [`plugins`]' byte for byte.
+pub fn plugins_fmt(fmt: saber_mem::xtier::XtierFormat) -> anyhow::Result<Vec<&'static str>> {
+    let mut v = plugins()?;
+    if fmt == saber_mem::xtier::XtierFormat::TqdMix {
+        for p in v.iter_mut() {
+            if *p == saber_kernels::moe::PLUGIN_TQD4 {
+                *p = saber_kernels::moe::PLUGIN_TQDMIX;
+            } else if *p == saber_kernels::moe::PLUGIN_TQD4_BACK {
+                *p = saber_kernels::moe::PLUGIN_TQDMIX_BACK;
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// FITQ-I2: the [`saber_exec::PluginSet::functions_as`] aliases of a boot of expert format `fmt`: the `tqdmix`
+/// twins answer the route's `tqd4` / `tqd4_back` lookups; every other format none.
+#[must_use]
+pub fn plugin_aliases(
+    fmt: saber_mem::xtier::XtierFormat,
+) -> &'static [(&'static str, &'static str)] {
+    if fmt == saber_mem::xtier::XtierFormat::TqdMix {
+        &[
+            (
+                saber_kernels::moe::PLUGIN_TQDMIX,
+                saber_kernels::moe::PLUGIN_TQD4,
+            ),
+            (
+                saber_kernels::moe::PLUGIN_TQDMIX_BACK,
+                saber_kernels::moe::PLUGIN_TQD4_BACK,
+            ),
+        ]
+    } else {
+        &[]
+    }
+}
 
 /// One explicit kernel argument.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,17 +240,38 @@ pub struct Decls {
 }
 
 impl Decls {
-    /// Parse the manifests under `prebuilt`.
+    /// Parse the manifests under `prebuilt` (the boot geometry's objects, [`plugins`]).
     pub fn load(prebuilt: &Path) -> anyhow::Result<Decls> {
+        Self::load_objects(prebuilt, &plugins()?)
+    }
+
+    /// QW4-WP6: the manifests of `objects` (a geometry's [`plugins_for`]). Outside Flash-Next's set
+    /// a symbol declared by a twin / geometry object and another object is refused by name (a twin
+    /// must never shadow, or be shadowed by, a parent's body); Flash-Next's set loads as before.
+    pub fn load_objects(prebuilt: &Path, objects: &[&'static str]) -> anyhow::Result<Decls> {
+        let strict = objects != PLUGINS.as_slice();
         let mut by_sym = BTreeMap::new();
-        for p in PLUGINS {
+        for &p in objects {
             let m = Manifest::load(prebuilt.join(format!("{p}.manifest.toml")))
                 .with_context(|| format!("{p}.manifest.toml"))?;
             for k in m.kernel {
-                by_sym.insert(k.name.clone(), (p, k));
+                let name = k.name.clone();
+                if let Some((q, _)) = by_sym.insert(name.clone(), (p, k)) {
+                    // (Flash-Next's own set declares FN119's walk in two objects: kept as is)
+                    ensure!(
+                        !strict || q == p || (PLUGINS.contains(&q) && PLUGINS.contains(&p)),
+                        "{name}: in two code objects of the boot geometry's set ({q}, {p})"
+                    );
+                }
             }
         }
         Ok(Decls { by_sym })
+    }
+
+    /// Every (symbol, object) pair.
+    #[cfg(test)]
+    pub fn by_sym_names(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.by_sym.iter().map(|(k, (p, _))| (k.as_str(), *p))
     }
 
     /// The plugin and declaration of `sym`.

@@ -768,8 +768,10 @@ enum Cmd {
 
     /// The TP=2 decode step as ONE graph per rank, its 129 all-reduces captured as nodes
     StepTp2 {
-        /// The TP=2 device-final tier pack directory
-        #[arg(long, default_value = "/packs/qwen38-27b-nvfp4-devfinal")]
+        /// The TP=2 device-final tier pack directory (ST27: the served 27B pack by default; the
+        /// graph follows the pack -- head kind, MACaQ producers, W8 / iu8 GEMMs -- through the
+        /// served engine's builder)
+        #[arg(long, default_value = "/packs/qwen38-27b-macaq21-iu8-bc3-nari3a1c")]
         pack: PathBuf,
 
         /// Plan the head on EVERY row instead of the sampled ones, as one combined plan.
@@ -944,6 +946,12 @@ enum Cmd {
 
         #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
         hip_lib: String,
+
+        /// ST27: the launch-rule levers both ranks plan under: `served` (the launcher's defaults,
+        /// `saber_engine::device::RuleLevers::served`) or `bare` (the committed rules alone, the
+        /// pre-ST27 plans)
+        #[arg(long, default_value = "served", value_parser = ["served", "bare"])]
+        levers: String,
     },
 
     /// P5's drafter side: the DFlash2 drafter as a PLAN -- every launch declared, every route
@@ -1386,6 +1394,10 @@ enum Cmd {
     /// all 2^32 patterns (+ the card probe's hash table), the walk + distribution cases with the
     /// real sampler's answers. No GPU.
     Fn119Oracle(flashnext::dstep::OracleArgs),
+
+    /// QW4-DFP-A2: the Qwen4 DFlash2 drafter on one card vs the host oracle at every anchor of the
+    /// reference taps (gate b) + the drafter round's measured device time at b1. Needs a GPU.
+    Qw4Df2gate(flashnext::df2::GateArgs),
 
     /// FN50: add Qwen's first-party fp8 MTP experts to a Flash-Next pack as an ADDITIONAL file per
     /// rank (`rank<r>/mtp_fp8.{pack,json}`; the pack's existing files are never rewritten). No GPU.
@@ -2098,7 +2110,7 @@ enum Cmd {
         /// accepted no-op (it prints what the default resolved to). `--engine-no-decode-fusion`
         /// is the unfused control
         #[arg(long, num_args = 0..=1, default_missing_value = "default",
-              value_parser = ["default", "h37", "all", "h40", "h42"])]
+              value_parser = ["default", "h37", "all", "nor3", "h40", "h42"])]
         engine_decode_fusion: Option<String>,
 
         /// --engine real, **PAIRING CONTROL** (N8): `saber engine --no-decode-fusion` on the serve
@@ -2205,7 +2217,9 @@ enum Cmd {
         /// chain of 7; the control). A form the boot cannot run is REFUSED BY NAME and runs `off`
         /// (`spectree` boot line); today the 10-row tree verify form is not built, so `ancestor9`
         /// runs the chain and builds the tree plans from the proposal's lattice (counted)
-        #[arg(long, default_value = "ancestor9", value_parser = ["off", "ancestor9"])]
+        /// DF16: `best16` = the 16-row tree verify (E4-3's objects) at b1 only (`--engine-max-seqs 1`;
+        /// refused by name above), a pricing arm.
+        #[arg(long, default_value = "ancestor9", value_parser = ["off", "ancestor9", "best16"])]
         engine_spec_tree: String,
 
         /// --engine real (P27-W2-3): the SAMPLED tree acceptance law -- `off` (the default: a
@@ -3096,7 +3110,7 @@ enum Cmd {
         /// to rank 1 by value: a pair where one rank fuses its reduces and the other does not is
         /// two protocols
         #[arg(long, num_args = 0..=1, default_missing_value = "default",
-              value_parser = ["default", "h37", "all", "h40", "h42"])]
+              value_parser = ["default", "h37", "all", "nor3", "h40", "h42"])]
         decode_fusion: Option<String>,
 
         /// **PAIRING CONTROL** (N8): plan the decode step unfused (the op sequence before ws-h37).
@@ -4359,6 +4373,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             rank_of,
             port,
             hip_lib,
+            levers,
         } => {
             let args = step_tp2::StepTp2Args {
                 no_slot_reuse,
@@ -4394,6 +4409,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 rank: rank_of,
                 port,
                 hip_lib: hip_lib.clone(),
+                levers,
             };
             let bad = if args.rank.is_some() {
                 let hip = open_hip(&hip_lib)?;
@@ -4661,6 +4677,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
 
         Cmd::FlashnextProfile(a) => fn_profile::run(&a),
         Cmd::Fn119Oracle(a) => flashnext::dstep::oracle(&a),
+        Cmd::Qw4Df2gate(a) => flashnext::df2::gate(&a),
         Cmd::FlashnextPack {
             pack,
             fp8_ckpt,
@@ -6923,8 +6940,10 @@ mod prod_argv_tests {
             let src = include_str!("main.rs");
             let src = src.split("#[cfg(test)]").next().unwrap_or(src);
             assert_eq!(
-                src.matches(r#"default_value = "ancestor9", value_parser = ["off", "ancestor9"]"#)
-                    .count(),
+                src.matches(
+                    r#"default_value = "ancestor9", value_parser = ["off", "ancestor9", "best16"]"#
+                )
+                .count(),
                 1,
                 "serve defaults to the tree"
             );

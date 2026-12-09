@@ -29,12 +29,12 @@ use serde_json::{json, Value};
 
 use super::dev::{ArPair, ArRules, RankDev};
 use super::exec::{
-    emit_layer, emit_post, ChunkConsts, Ctl, Dims, Emitter, HcW, LayerIn, LayerOut, LayerState,
-    LayerW, Pending, Reduce, Resident, XptrHook, H, PLE_HIST, RING, VOCAB, W,
+    emit_layer, emit_post, geo_h, geo_w, ChunkConsts, Ctl, Dims, Emitter, HcW, LayerIn, LayerOut,
+    LayerState, LayerW, Pending, Reduce, Resident, XptrHook, VOCAB,
 };
-use super::kern::{Arena, ArenaSizes, Bump, Decls, ALIGN, PLUGINS};
+use super::kern::{Arena, ArenaSizes, Bump, Decls, ALIGN};
 use super::model::{self, Owned, Src, P};
-use super::plan::{self, LAYERS, PLE_LAYER};
+use super::plan::{self, geo_layers, PLE_LAYER};
 use super::store::{embed_rows, Ckpt, PackRecs};
 use crate::xtier_flags::XtierFlags;
 
@@ -51,9 +51,20 @@ pub const DEFAULT_FN_MACAQ_SHARED: &str = "auto";
 /// token rows inside (`fused-tk`) under the fused train (the binary's default), MACFN5's seven-launch
 /// MACaQ train under `--fn-moe-train legacy` (the rollback); the default EXPERT FORMAT is unchanged.
 pub const DEFAULT_FN_MACAQ_BACK: &str = "auto";
+/// QW4-KV8b: each worker process's glibc malloc thresholds (`--fn-malloc`): `fixed` = pinned at
+/// boot ([`saber_hip::process::malloc_fixed`]), `dynamic` = glibc's adaptive thresholds (the
+/// control, every boot before QW4-KV8b).
+pub const DEFAULT_FN_MALLOC: &str = "fixed";
 /// MACFN9 (2026-11-22, LEDGER MACFN9): `--fn-macaq-prefill legacy` = MACFN3b's / MACFN5's tm 4 MACaQ
 /// prefill cells (the default and the control); `wc` = their cached-W twins (`moe_macfn9`, byte-equal).
 pub const DEFAULT_FN_MACAQ_PREFILL: &str = "legacy";
+/// TQD-G (2026-12-05, LEDGER TQD-G): `--fn-tqd4-prefill tqdg` = the tqd4 prefill route's silu / epi glue
+/// on one wave a row (`tqd4_silu_w8_t256` / `tqd4_epi_w8_t256` in `tqd4_back`, byte-equal); `legacy` =
+/// TQD-B's one-block-a-tile `tqd4_silu_t256` / `tqd4_epi_t256` (the control). TQD-H (2026-12-07): `tqdh`
+/// = tqdg + the tm 4 band's gate_up on `moe::tqd4h_pf_symbol` (byte-equal; `tqdg` = the control).
+/// TQD-I (2026-12-07): `tqdi` (THE DEFAULT since the TQD-I merge) = tqdh + the tm 4 band's down with the epi pass folded
+/// (`moe::TQD4I_DN_EPI_SYMBOL`, byte-equal; `tqdh` = the control).
+pub const DEFAULT_FN_TQD4_PREFILL: &str = "tqdi";
 /// FN38: `--fn-max-chunk`'s default. FN44 (the user's word, 2026-09-30 ~20:30 CDT, on FN43b's
 /// numbers): 8,192 rows -- with the arena borrow, `always` and the 128-slot ring above 2,048 rows
 /// (8k prompt 2,429 -> 1,169 ms; served 8k load +40 %, ITL p50 +5 %). The control arm is the old
@@ -627,7 +638,48 @@ pub const ROPE_POS: u32 = 65_536;
 /// mirrors (< 16 MiB), rounded up to 0.5 GiB.
 pub const FN_PLANE_PINNED: u64 = 1 << 29;
 /// FN51: the longest context any boot may plan (the checkpoint's `max_position_embeddings`).
+/// QW4-WP1: Flash-Next's value; a geometry's own is [`rope_pos_max`] (QW4-WP6c: the engine reads
+/// that; this const is the tests' Flash-Next control).
+#[cfg(test)]
 pub const ROPE_POS_MAX: u32 = 262_144;
+/// QW4-WP1: the ledger's runtime-class geometry of `g` at TP=2 EP=2 (the expert records a rank:
+/// layers x experts / 2; Flash-Next's = `LedgerGeom::FLASHNEXT`, the pre-QW4 consts).
+pub fn ledger_geom(
+    g: &saber_model::qwen4_exp::QwGeom,
+) -> anyhow::Result<saber_mem::flashnext_budget::LedgerGeom> {
+    let r = g.shard(2).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(saber_mem::flashnext_budget::LedgerGeom::of(
+        u64::from(g.layers),
+        u64::from(g.gdn_layers()),
+        u64::from(r.hv),
+        u64::from(g.gdn_k_dim),
+        u64::from(g.gdn_v_dim),
+        u64::from(r.conv),
+        u64::from(g.gdn_conv_kernel),
+        u64::from(g.hc_width()),
+        u64::from(r.eloc),
+    ))
+}
+
+/// QW4-WP1: the longest context a boot of geometry `g` may plan (its `max_position_embeddings`:
+/// 262,144 Flash-Next, 1,048,576 Qwen4-35B-A3B).
+#[must_use]
+pub fn rope_pos_max(g: &saber_model::qwen4_exp::QwGeom) -> u32 {
+    g.max_positions
+}
+/// QW4-WP6c: the pools' context law at the BOOT geometry (`super::boot_geom()`): a context past its
+/// `max_position_embeddings` is refused by name (Flash-Next 262,144 = [`ROPE_POS_MAX`] as before;
+/// Qwen4-35B-A3B 1,048,576). Before QW4-WP6c the three sites read the Flash-Next constant, which
+/// refused every Qwen4 boot past 262,144.
+pub fn check_pools_ctx(ctx: u32) -> anyhow::Result<()> {
+    let max = rope_pos_max(super::boot_geom());
+    ensure!(
+        ctx <= max,
+        "the pools' context {ctx} past the checkpoint's {max} positions"
+    );
+    Ok(())
+}
+
 /// FN51: the rope table's positions at a boot of pools context `ctx` (`max(ctx, ROPE_POS)`).
 #[must_use]
 pub fn rope_pos(ctx: u32) -> u32 {
@@ -675,6 +727,12 @@ pub struct FnFlags {
     /// offline reference at every prompt position (`tools/capture/macfn3/m3kl.py`). OFF by default.
     #[arg(long, hide = true)]
     pub fn_dump_all: bool,
+    /// QW4-WP6b: with `--fn-dump`, capture ONLY the final hidden (the head's input) of every
+    /// position: no per-layer kinds, no per-layer read-back (the full capture is ~1 MB a token).
+    /// The served-quality KL input (`tools/capture/qw4/q4fin_teacher.py` builds the teacher-format
+    /// dir `qw4_score.py logits` reads). OFF by default.
+    #[arg(long, hide = true)]
+    pub fn_dump_fin: bool,
     /// Flash-Next (FN14): the pairing CONTROL -- run every decode step EAGERLY (FN13's form). The
     /// default replays one hipGraph per (decode bucket 1/2/4/8, PLE parity), captured on first use.
     #[arg(long)]
@@ -1090,6 +1148,24 @@ pub struct FnFlags {
     /// `power/pm_qos_latency_tolerance_us`.
     #[arg(long)]
     pub fn_ple_drive_keepalive_ms: Option<u64>,
+    /// FITQ-I4 (opt-in, never auto; absent = `bf16` = the checkpoint's bf16 rows, the DEFAULT): the
+    /// PLE n-gram table's and the token embedding's storage. `int8row` = a FITQ container's int8row
+    /// table read in place (`ple/ple_index.json` source `fitq_int8row`, written by
+    /// `tools/pack/fitq_import.py ple`) + its int8row embedding in host RAM, each row dequantized on
+    /// the host to the bf16 contract (FITQ FORMAT §5.3; FITQ by Morrowmake, Apache-2.0).
+    #[arg(long)]
+    pub fn_ple_fmt: Option<String>,
+    /// FITQ-I4b (opt-in, never auto; absent = the row cache + drive reads, the DEFAULT): map the
+    /// WHOLE PLE table read-only and fault it into the page cache at boot (shared by the rank
+    /// processes: one copy in RAM -- 20.5 GB int8row, 41 GB bf16), so no decode step reads the
+    /// drive. The row cache is not allocated under it.
+    #[arg(long)]
+    pub fn_ple_resident: bool,
+    /// FITQ-I4b (a DIAGNOSTIC; every byte unchanged; 0 = off): the CLI decode sleeps this many ms
+    /// before every 8th step (t = 8, 16, ..; outside the step's timer) -- the idle-gap first-token
+    /// probe of the keep-awake-off case (the drive's first read after >= 110 ms idle).
+    #[arg(long, default_value_t = 0)]
+    pub fn_decode_gap_ms: u64,
     /// Flash-Next (FN121, bit-exact: placement + timing only; absent =
     /// [`super::ple121::DEFAULT_FN_PLE_PREFETCH`] = `off` = today, the control): the cold PLE
     /// drive-read tail's fixes, `all` or a comma set of `cand` (THE PLE PREFETCH LAW: after every
@@ -1133,6 +1209,38 @@ pub struct FnFlags {
     /// the steps' `gate_ms`).
     #[arg(long)]
     pub fn_gate_time: bool,
+    /// FN177 (a DIAGNOSTIC, off): the host turn of every prefill chunk -- one `fnpf177 rank<r>:`
+    /// line a chunk with the host laps around stage (alloc / PLE gather / embed rows / the two
+    /// pageable H2D copies), elastic tick + demand, kv consts, tier begin, the layer issue, the
+    /// wait and the tier end, plus the device ms (ev.0 .. ev.1) and the host gap since this
+    /// rank's previous prefill call returned (the serve plane's send turn). No byte moves.
+    #[arg(long)]
+    pub fn_pf_laps: bool,
+    /// FN178 / FN181 (`on` = THE DEFAULT since FN181, 2026-11-29; `off` = the control): the
+    /// prefill chunk pipeline -- the
+    /// serve plane sends each non-last chunk's command with the prompt's next ids (up to the
+    /// widest chunk), and while the chunk runs on the card a host thread gathers the next
+    /// chunk's PLE rows + embedding rows into host buffers; the next chunk's stage uses them when
+    /// its ids AND its PLE hash ids equal the prefetched ones (a pure function of both: bytes
+    /// identical), else gathers as today (counted). Only the H2D stays on the boundary. End line
+    /// `fnpfpipe178 rank<r>:`. `--fn-pf-laps` adds the drafter rows' wall / device split
+    /// (`fnpf178` lines).
+    #[arg(long, default_value = DEFAULT_FN_PF_PIPE, value_parser = ["on", "off"])]
+    pub fn_pf_pipe: String,
+    /// FN187 (THE DEFAULT since FN188 -- absent = `on`; `off` = the control and the rollback): the
+    /// drafter's prefill-form
+    /// rows (`mtp_rows`: a chunk's drafter rows in pieces of <= 512) run WITHOUT a host sync a
+    /// piece -- each piece's constants, KV slots, page row and embedding rows are staged into a
+    /// pinned ring (4 slots) and sent async on the step stream, the piece's events kept, and the
+    /// rank waits ONCE at the end of the rows (a ring slot is refilled only after the piece that
+    /// used it four pieces back ended). Same kernels, same order, same inputs: only the host waits
+    /// move. The KV tier's page-table mirror is guarded (an upload that would rewrite a mirror range
+    /// still in flight syncs first, counted). Needs the MTP drafter: an explicit `on` without
+    /// `--fn-mtp` is refused, the default stands down (SPEC 0 / harness boots run the synced form);
+    /// an explicit `on` is refused on a 27B pack (a bare 27B boot boots). Applies under `--fn-mixed` and the prompt cache unchanged (the rows end synced, as
+    /// today). End line `fnpfmtp187 rank<r>:`.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub fn_pf_mtp_async: Option<String>,
     /// Flash-Next: the HOST pre-flight (no card): prompts, the PLE hash vs FN3's ids, the embedding
     /// rows vs FN3's, the dry-run launch law, the ledger at this budget.
     #[arg(long)]
@@ -1190,6 +1298,21 @@ pub struct FnFlags {
     /// [`FnFlags::default_mtp`]; the resolved value is `fn_mtp`.
     #[arg(long = "fn-mtp", value_name = "auto|0|k")]
     pub fn_mtp_arg: Option<FnMtp>,
+    /// QW4-DFP (docs/QW4-DFLASH2.md): the speculative drafter. `mtp` (THE DEFAULT) = the MTP layer
+    /// under `--fn-mtp`; `dflash2` = the DFlash2 block drafter of `--fn-draft-pack` (Qwen4 only,
+    /// mutually exclusive with `--fn-mtp k|auto`; `--fn-mtp` resolves to 0 under it). Round A1: the
+    /// flag, the pack and geometry checks; a dflash2 boot refuses by name until the loop is wired.
+    /// QW4-DFP-B3: `auto-df2` = both drafters resident, DFlash2 at decode buckets <=
+    /// `--fn-spec-df2-k`, the MTP layer (`--fn-mtp auto`, the default's path) above (opt-in).
+    #[arg(long = "fn-spec", value_name = "mtp|dflash2|auto-df2", default_value = super::df2spec::DEFAULT_FN_SPEC)]
+    pub fn_spec: String,
+    /// QW4-DFP-B3: the widest decode bucket `--fn-spec auto-df2` drafts with DFlash2 (1 | 2 | 4).
+    #[arg(long = "fn-spec-df2-k", value_name = "1|2|4", default_value_t = super::df2spec::DEFAULT_AUTO_K)]
+    pub fn_spec_df2_k: u32,
+    /// QW4-DFP: the DFlash2 drafter pack (`ink2-dflash2/1`, e.g.
+    /// `/mnt/nvme/saber-packs/qwen4-dflash2-incoai-w8`); only with `--fn-spec dflash2`.
+    #[arg(long = "fn-draft-pack", value_name = "DIR")]
+    pub fn_draft_pack: Option<PathBuf>,
     /// The resolved `--fn-mtp` ([`FnFlags::resolved`]; not a flag).
     #[arg(skip)]
     pub fn_mtp: FnMtp,
@@ -1225,8 +1348,36 @@ pub struct FnFlags {
     /// verify step's outcome (accepted drafts a sequence), its width, rows and wall, as one JSON
     /// line a decode step (rank 0) at this path. Syncs every drafter pass, runs the passes eager and
     /// the FN119 round un-ahead (like the check arm): its walls are not the served walls.
+    /// FN174 (line `"v": 2`): runs under `--spec-couple on` too -- a coupled sampled row is KEPT
+    /// (its drafts are the race winners, not the top-1 ids) and every row carries, per draft
+    /// position, the DRAFTED token's prob (T 1 and the drafter's own s / T law over each rank's
+    /// top_k), its logit margin and its race margin, the accept flag, 1 / T and top_k.
     #[arg(long)]
     pub fn_mtp_conf_log: Option<PathBuf>,
+    /// Flash-Next (FN182, an ARM; absent = `off` = THE DEFAULT and the control): the b1
+    /// CONFIDENCE STOP -- at one running sequence under the issue-ahead step the drafter round's
+    /// passes after the first [`super::cstop::PRE_PASSES`] are issued one at a time, each only once
+    /// the previous pass's merged candidate top mass (both ranks' int2-tail scores, 8 bytes swapped)
+    /// mapped through FN175's isotonic table keeps the running product >= `--fn-conf-stop-theta`;
+    /// the next verify's width follows the drafts kept. Boots the b1 cap at 4 drafts
+    /// ([`super::cstop::CONF_STOP_TABLE`]) unless `--fn-mtp-table` is given. Target bytes are
+    /// depth-invariant (FN24's width-1 class). End line `fncstop182 rank0:`.
+    #[arg(long)]
+    pub fn_conf_stop: Option<String>,
+    /// Flash-Next (FN182): the stop's bar on the running product of calibrated acceptances
+    /// (absent = [`super::cstop::DEFAULT_FN_CONF_STOP_THETA`]; needs `--fn-conf-stop on`).
+    #[arg(long)]
+    pub fn_conf_stop_theta: Option<f64>,
+    /// Flash-Next (FN183): the GDN snapshot pools' LIVE-ROW TAIL -- `on`: a sequence region holds
+    /// `pool_w - 1` snapshot rows and the step tables send the widest verify row's snapshot to the
+    /// sequence's own live (prefill side-1) row, idle once a sequence decodes (the batch base one
+    /// row lower, every GDN index + 1, so slot 0's live row is index 1, never the null slot): the
+    /// b1 width 5 of `--fn-conf-stop on` boots with AUTO_TABLE's snapshot bytes (b > 1 keep their
+    /// widths and their forms); `off` = FN182's uniform `pool_w` rows (the control). Absent = `on`
+    /// under `--fn-conf-stop on`, else `off` (the default boot is unchanged). Needs MTP verify and
+    /// `--fn-pools-layout seq`.
+    #[arg(long)]
+    pub fn_pools_tail: Option<String>,
     /// Flash-Next (FN33): the drafter's head on the device chain's passes -- `bf16` (FN22's pass:
     /// the shared bf16 head over the whole vocabulary half, the control) or `int2` (the 27B's int2
     /// scorer picks the top `--fn-draft-head-k` candidates of the rank's half, the target head's
@@ -1415,6 +1566,13 @@ pub struct FnFlags {
     /// line is the which-path count.
     #[arg(long, default_value = DEFAULT_FN_HC_DOWN)]
     pub fn_hc_down: String,
+    /// Flash-Next (FN179): the PREFILL dq down (`m8w21t1k64qb`, every fp8-mixer mix of >= the dq
+    /// floor's rows at sps 1) -- `none` (THE DEFAULT: the shipped `flashnext_hc8p` down, the
+    /// control) or `lean` (the ADDED `flashnext_hc179` down: 64-row blocks, sps 1 specialized,
+    /// 110 VGPRs = two workgroups a WGP; byte-equal to the parent, LEDGER FN179). The `fnpfd179`
+    /// line is the which-path count.
+    #[arg(long, default_value = DEFAULT_FN_PREFILL_HC_DOWN)]
+    pub fn_prefill_hc_down: String,
     /// Flash-Next (FN141): the drained-ring twins whose ADDED symbols run -- `none` (THE DEFAULT:
     /// every shipped symbol, the control) or `all` / a list of `up` (the fp8-mixer decode up s1d:
     /// loads at entry + one-round q8 tail + select-free RNE, `flashnext_hc141`), `t8` (the out / o
@@ -1486,6 +1644,14 @@ pub struct FnFlags {
     /// 512 experts local). Needs `--fn-experts tp2` and the slab4 form.
     #[arg(long, default_value = "ep", value_parser = ["ep", "tp2"])]
     pub fn_mtp_split: String,
+    /// QW4-KV8b (byte-neutral, host-side only): each worker process's glibc malloc thresholds.
+    /// `fixed` (the default) pins `M_MMAP_THRESHOLD` 32 MiB + `M_TRIM_THRESHOLD` ~2 GiB at boot:
+    /// the drafter round's 4.2 MiB chain-input images (built per variant + the FN119c check, every
+    /// b > 1 verify step) come from the heap instead of fresh mmaps whose page faults landed on
+    /// the step's critical path in one rank of the fp8-KV Qwen4 boot (conc-8 -4..-13 %).
+    /// `dynamic` = glibc's adaptive thresholds (the control). End line `fnmalloc rank<r>:`.
+    #[arg(long, default_value = DEFAULT_FN_MALLOC, value_parser = ["fixed", "dynamic"])]
+    pub fn_malloc: String,
     /// Flash-Next (FN80b-2): the TARGET's routed experts -- `ep` (THE DEFAULT and the rollback:
     /// rank r owns experts [256r, +256) whole) or `tp2` (the ARM: every rank holds half r of every
     /// expert's intermediate dimension from the pack's `rank<r>/experts.tp2.xtier` (FN80a), both
@@ -1509,7 +1675,7 @@ pub struct FnFlags {
     /// IS THE DEFAULT = `macaq` whenever the boot is `--fn-experts tp2` on a pack carrying the MACaQ
     /// tier (the launcher's served pack `qwen38-flashnext-macaq-tp2-trunk8`), `mxfp4` on any other
     /// pack / form; `mxfp4` = the rollback (`FN_EXPERTS_FMT=mxfp4 tools/serve_flashnext.sh`).
-    #[arg(long, default_value = super::xtp2::DEFAULT_FN_EXPERTS_FMT, value_parser = ["auto", "mxfp4", "nvfp4", "macaq"])]
+    #[arg(long, default_value = super::xtp2::DEFAULT_FN_EXPERTS_FMT, value_parser = ["auto", "mxfp4", "nvfp4", "macaq", "tqd4", "tqdmix"])]
     pub fn_experts_fmt: String,
     /// Flash-Next (MACFN5 / MACFN6): the TARGET's shared expert under `--fn-experts-fmt macaq` --
     /// `auto` (THE DEFAULT since MACFN6: `int4` when the MACaQ expert path is selected, `mxfp4`
@@ -1536,9 +1702,17 @@ pub struct FnFlags {
     /// Flash-Next (MACFN9): the MACaQ path's PREFILL expert cells (the > 512-row band, tm 4) --
     /// `legacy` (THE DEFAULT: `moe_macfn3`'s tm 4 cells, W loads nontemporal) or `wc` (`moe_macfn9`'s
     /// cached-W twins: the same int32 sums and epilogue = the same bytes; a route tile re-reads its
-    /// expert's W, so the cached loads hit L2). Inert off the MACaQ shared-expert route.
-    #[arg(long, default_value = DEFAULT_FN_MACAQ_PREFILL, value_parser = ["legacy", "wc"])]
+    /// expert's W, so the cached loads hit L2) or `go` (FN-MQFLAT, an ARM: `moe_mqflat`'s twins -- GLOBAL W
+    /// loads, the A stage first + branchless, LDS-only slab barriers; byte-equal). Inert off the MACaQ
+    /// shared-expert route.
+    #[arg(long, default_value = DEFAULT_FN_MACAQ_PREFILL, value_parser = ["legacy", "wc", "go"])]
     pub fn_macaq_prefill: String,
+    /// Flash-Next / Qwen4 (TQD-G): the tqd4 (pack v2) seven-launch route's silu / epi glue (prefill
+    /// chunks, the legacy train) -- `tqdg` (THE DEFAULT: one wave a route row, byte-equal) or `legacy`
+    /// (TQD-B's one block a tile, the control). Inert off a tqd4 pack.
+    /// Inert off a tqd4 pack.
+    #[arg(long, default_value = DEFAULT_FN_TQD4_PREFILL, value_parser = ["tqdi", "tqdh", "tqdg", "legacy"])]
+    pub fn_tqd4_prefill: String,
     /// Flash-Next (FN114c): where the TARGET's shared expert runs on the fused decode / verify
     /// train -- `rank0` (THE DEFAULT, today: the whole shared expert on rank 0 only) or `split`
     /// (the NUMERICS arm: each EP rank computes ITS half of the shared expert's intermediate
@@ -1561,9 +1735,28 @@ pub struct FnFlags {
     /// records resident), kept as the prefill control. FN108: `w8-hc8` (arm A) = `w8` + the HC
     /// MIXING MATRICES at fp8 (the reference's hc8m: e4m3 + f32 row-group scales, weight-only, from the
     /// pack's `shared/hc8.*`, `saber flashnext-pack --hc8`; the bf16 mixers are not uploaded, the
-    /// MTP layer's stay bf16) and `w8-hc8-head` (arm B) = `w8-head` + the same.
-    #[arg(long, default_value = "bf16", value_parser = ["bf16", "w8", "w8-head", "w8-decode", "w8-hc8", "w8-hc8-head"])]
+    /// MTP layer's stay bf16) and `w8-hc8-head` (arm B) = `w8-head` + the same. I8-TRUNK-B2:
+    /// `w8i-hc8-head` (an opt-in ARM) = `w8-hc8-head` with the target trunk's GDN in / out and QSA
+    /// q|k|v / o at the ROTATED INT8 form (FITQ plain8 = I8-TRUNK A's `r8`: had_2048 + signs on
+    /// the input, int8 1 x 128 activations, int8 per-row weights from `--fn-i8r-overlay`); the
+    /// head, the bf16 suffix rows and the MTP layer as `w8-hc8-head`.
+    #[arg(long, default_value = "bf16", value_parser = ["bf16", "w8", "w8-head", "w8-decode", "w8-hc8", "w8-hc8-head", "w8i-hc8-head"])]
     pub fn_trunk: String,
+    /// I8-TRUNK-B2: the rotated int8 trunk overlay `--fn-trunk w8i-hc8-head` reads
+    /// (`tools/pack/i8r_pack.py build`: `rank<r>/trunk8i.{json,pack}`). Unread by every other form.
+    #[arg(long, default_value = "/mnt/nvme/saber-packs/qwen4-35b-i8r-overlay")]
+    pub fn_i8r_overlay: PathBuf,
+    /// I8-TRUNK-B6: the rotation of `--fn-trunk w8i-hc8-head` -- `had2048` (B2..B5's plain8 rot_in, the
+    /// arm's default) or `had128` (a had_128 block rotation local to each 1 x 128 activation group:
+    /// no cross-wave / cross-workgroup exchange, no last arriver). Must equal the overlay's `rot`
+    /// (`tools/pack/i8r_pack.py build --rot`); e.g. /mnt/nvme/saber-packs/qwen4-35b-i8r-h128-overlay.
+    #[arg(long, default_value = "had2048", value_parser = ["had2048", "had128"])]
+    pub fn_i8r_rot: String,
+    /// I8-TRUNK-B7: the had128 arm's merged in-projection -- `stage` (the arm's default: rotation +
+    /// int8 quant in the A staging tile group by tile group, BN 128, `flashnext_trunk8i_s128`) or `b6`
+    /// (B6's whole-row prologue cell, the control); byte-identical. Inert off `--fn-i8r-rot had128`.
+    #[arg(long, default_value = "stage", value_parser = ["stage", "b6"])]
+    pub fn_i8r_inproj: String,
     /// Flash-Next (FN49b, the CONTROL of the DPP route switch): the pre-FN49b route symbols -- FN4's
     /// `moe_route_topk10_sort_e512` in the seven-launch train, the `ds_bpermute` LDS route / front
     /// half (`moe_route_topk10_sort_e512_lds`, `moe_front_e512_nw8_s*`) in the fused one. The
@@ -1673,6 +1866,13 @@ pub struct FnFlags {
     /// probes or the row sha still reads its row). Absent = [`DEFAULT_FN_PICK`].
     #[arg(long, value_parser = ["host", "device"])]
     pub fn_pick: Option<String>,
+    /// Flash-Next (FN-STACK2): the device pick's body -- `on` = `fn_pick_top64_bf16_r`
+    /// (`flashnext_pick2`: 1,024 threads a row, the row read once into VGPRs, LDS-only barriers,
+    /// DPP reductions; byte-equal to the parent by the total-order law), `off` = FN57's
+    /// `fn_pick_top64_bf16` (the control). Absent = [`DEFAULT_FN_PICK_REG`]; an explicit `on`
+    /// without the device pick is refused. Boot line `fnpick57 ... body`.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub fn_pick_reg: Option<String>,
     /// Flash-Next (FN55b): serve IMAGES -- the pack's `vision/` member (FN55: Flash-Next's own
     /// tower, merger out 2,560) resident on each rank (ledger class `fn.vision`, billed before
     /// the expert slots), the tower's rows spliced into the prompt's embedding rows before the
@@ -1946,6 +2146,18 @@ pub const DEFAULT_FN_ROUTE163: &str = "none";
 
 pub const DEFAULT_FN_HC_DOWN: &str = "split";
 
+/// FN179: `--fn-prefill-hc-down none` IS THE DEFAULT until a served hold flips it; `lean` = the
+/// lean dq down (`flashnext_hc179`).
+pub const DEFAULT_FN_PREFILL_HC_DOWN: &str = "none";
+
+/// FN179: the prefill dq down of `--fn-prefill-hc-down` (`saber_kernels::flashnext::down179`).
+///
+/// # Errors
+/// An unknown form.
+pub fn down179(f: &FnFlags) -> anyhow::Result<u32> {
+    saber_kernels::flashnext::down179::parse(&f.fn_prefill_hc_down).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// FN122b: `--fn-prefill-tiles` -- `hc` IS THE DEFAULT since FN122b's holds h3 + h4 (2026-10-14,
 /// pooled N A N A on the served line: prefill 4k / 8k / 16k / 34k +6.4 / +7.3 / +6.8 / +5.5 %,
 /// API c1 25/25 + seeded 20/20 identical, single / update p99 tied, conc-8 -0.8 % inside the floor);
@@ -2079,9 +2291,8 @@ impl GlueCensus {
 /// dense`: the same forms, all dense).
 #[must_use]
 pub fn glue_forms(f: &FnFlags, max_ctx: u32, pool_w: u32) -> Vec<(u32, u32, bool, u32)> {
-    let mut bands: Vec<u32> = super::kvwire::CTX_BANDS
-        .iter()
-        .copied()
+    let mut bands: Vec<u32> = super::kvwire::ctx_bands(max_ctx)
+        .into_iter()
         .filter(|&b| b < max_ctx)
         .collect();
     bands.push(max_ctx);
@@ -2091,10 +2302,21 @@ pub fn glue_forms(f: &FnFlags, max_ctx: u32, pool_w: u32) -> Vec<(u32, u32, bool
         bands = vec![max_ctx];
     }
     let long = max_ctx > saber_kernels::fn19::DENSE_MAX_POS + 1;
+    // FN183: under the live-row tail a bucket > 1 keeps its forms at the rows the pools hold (its
+    // table width when wider): only bucket 1 runs the stride's widest width
+    let tail = f.pools_tail().unwrap_or(false) && pool_w > 1;
+    let law = f.mtp_law().ok().flatten();
+    let wmax = |b: u32| {
+        if tail && b > 1 {
+            (pool_w - 1).max(law.as_ref().map_or(0, |l| l.table_width(b)))
+        } else {
+            pool_w.max(1)
+        }
+    };
     let mut v = Vec::new();
     for (i, &band) in bands.iter().enumerate() {
         for &b in &super::worker::BUCKETS {
-            for w in 1..=pool_w.max(1) {
+            for w in 1..=wmax(b) {
                 if i == 0 {
                     v.push((b, w, true, band));
                 }
@@ -2675,6 +2897,11 @@ pub const DEFAULT_FN_HOST_WAIT: saber_exec::HostWait = saber_exec::HostWait::Blo
 /// control.
 pub const DEFAULT_FN_PICK: &str = "device";
 
+/// FN-STACK2: the device pick's body when `--fn-pick-reg` is absent: `off` (FN57's
+/// `fn_pick_top64_bf16`, the control) until a served hold flips it; `on` = the register-resident
+/// twin `fn_pick_top64_bf16_r` (an ARM, LEDGER FN-STACK2).
+pub const DEFAULT_FN_PICK_REG: &str = "off";
+
 /// FN55c: the vision form when `--fn-vision` is absent: `lazy` since 2026-10-08 (the user's word)
 /// -- the tower's region is lent to the expert tier until the first image request loads it
 /// (~240 ms), released after `--fn-vision-idle-s`; text bytes and text speed are `off`'s (LEDGER
@@ -2702,6 +2929,44 @@ pub const DEFAULT_FN_VISION_IDLE_S: u64 = 300;
 /// the tree / the cache, the tower deferred. `off` = FN55b's bypass, the control (a cold image
 /// prompt may answer differently from it through the tree's cut law -- FN113's move).
 pub const DEFAULT_FN_IMAGE_CACHE: &str = "on";
+
+/// FN181 (2026-11-29, the user's decision on FN178's basis: bytes identical at every gate, BetterBench
+/// --quick prefill 16k +2.1 % / 34k +3.3 %, unique 25k wall -3.8 %, single / conc-8 / TTFT tied): the
+/// prefill chunk pipeline is THE DEFAULT; `off` = the control.
+pub const DEFAULT_FN_PF_PIPE: &str = "on";
+
+/// FN178: the prefill chunk pipeline is on (`--fn-pf-pipe on`, THE DEFAULT since FN181; `off` = the
+/// control).
+#[must_use]
+pub fn pf_pipe_on(f: &FnFlags) -> bool {
+    f.fn_pf_pipe == "on"
+}
+
+/// FN188 (2026-11-29, the orchestrator's flip under the user's standing "proceed with your
+/// recommendations", on FN187 h1 + FN188 h2 pooled, four boots an arm: bytes identical at every gate,
+/// BetterBench --quick prefill 34k +1.6 %, unique 25k wall -1.5 %, 16k +0.6 %, single / conc-4 / conc-8
+/// inside -1 %, update p99 median +0.0 ms): the drafter's prefill rows without a host sync a piece
+/// are THE DEFAULT; `off` = the control and the rollback.
+pub const DEFAULT_FN_PF_MTP_ASYNC: &str = "on";
+
+/// FN187: the drafter's prefill rows without a host sync a piece (`--fn-pf-mtp-async`; absent =
+/// [`DEFAULT_FN_PF_MTP_ASYNC`] = `on` since FN188, `off` = the control). The default needs the MTP
+/// drafter and stands down without it (a SPEC 0 / harness boot runs the synced form).
+/// # Errors
+/// An explicit `on` without the MTP drafter (`--fn-mtp`).
+pub fn pf_mtp_async(f: &FnFlags) -> anyhow::Result<bool> {
+    match f.fn_pf_mtp_async.as_deref() {
+        Some("on") => {
+            ensure!(
+                f.fn_mtp.on(),
+                "--fn-pf-mtp-async on runs the MTP drafter's prefill rows: it needs --fn-mtp"
+            );
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+        None => Ok(DEFAULT_FN_PF_MTP_ASYNC == "on" && f.fn_mtp.on()),
+    }
+}
 
 /// FN125: whether image prompts meet the prefix tree / prompt cache (`--fn-image-cache on`).
 #[must_use]
@@ -2900,6 +3165,17 @@ impl FnFlags {
     #[must_use]
     pub fn device_pick(&self) -> bool {
         self.fn_pick.as_deref().unwrap_or(DEFAULT_FN_PICK) == "device"
+    }
+
+    /// FN-STACK2: whether the device pick runs the register-resident twin (`--fn-pick-reg on`);
+    /// refused by name without the device pick.
+    pub fn pick_reg(&self) -> anyhow::Result<bool> {
+        let on = self.fn_pick_reg.as_deref().unwrap_or(DEFAULT_FN_PICK_REG) == "on";
+        anyhow::ensure!(
+            !on || self.device_pick(),
+            "--fn-pick-reg on is the device pick's body: it needs --fn-pick device"
+        );
+        Ok(on)
     }
 
     /// FN57: whether the rank's threads are pinned this boot.
@@ -3180,7 +3456,14 @@ impl FnFlags {
     #[must_use]
     pub fn resolved(&self) -> FnFlags {
         let mut f = self.clone();
-        f.fn_mtp = self.fn_mtp_arg.unwrap_or_else(|| self.default_mtp());
+        f.fn_mtp = self.fn_mtp_arg.unwrap_or_else(|| {
+            // QW4-DFP: the DFlash2 drafter replaces the MTP layer (mutually exclusive)
+            if self.fn_spec == super::df2spec::SPEC_DFLASH2 {
+                FnMtp::Off
+            } else {
+                self.default_mtp()
+            }
+        });
         f
     }
 
@@ -3190,16 +3473,22 @@ impl FnFlags {
     /// `mxfp4` otherwise (an MXFP4 pack, `--fn-experts ep`); an explicit format is taken as given.
     /// `run::main` resolves it once, before anything reads the format (rank 1 resolves the same argv
     /// on the same pack); an unresolved `auto` reads as MXFP4 ([`FnFlags::experts_fmt`]).
+    ///
+    /// TQD-B: `tqd4` when the boot is the tp2 form and the pack carries the tag-4 tqd t4 tier on both
+    /// ranks (`rank<r>/experts.tqd4.xtier`; pack v2 `qwen4-35b-tqd4-tp2-trunk8`, which carries no
+    /// MACaQ routed tier). TQD-D: a tqd4 boot runs the fused train at the defaults (the tqd4 fused
+    /// back half `tqd4_back`, the token rows inside); `--fn-moe-train legacy` = TQD-B's
+    /// seven-launch tqd4 route, the control and the rollback. A MACaQ pack resolves exactly as
+    /// before.
     #[must_use]
     pub fn with_experts_fmt_of(&self, pack: &Path) -> FnFlags {
         let mut f = self.clone();
         if f.fn_experts_fmt == "auto" {
-            let has = (0..2u32).all(|r| {
-                pack.join(format!("rank{r}/{}", super::xtp2::XGeom::MACAQ_FILE))
-                    .exists()
-            });
-            f.fn_experts_fmt = if f.experts_tp2() && has {
+            let has = |file: &str| (0..2u32).all(|r| pack.join(format!("rank{r}/{file}")).exists());
+            f.fn_experts_fmt = if f.experts_tp2() && has(super::xtp2::XGeom::MACAQ_FILE) {
                 "macaq"
+            } else if f.experts_tp2() && has(super::xtp2::XGeom::TQD4_FILE) {
+                "tqd4"
             } else {
                 "mxfp4"
             }
@@ -3273,14 +3562,20 @@ impl FnFlags {
     pub fn trunk8_prefill(&self) -> bool {
         matches!(
             self.fn_trunk.as_str(),
-            "w8" | "w8-head" | "w8-hc8" | "w8-hc8-head"
+            "w8" | "w8-head" | "w8-hc8" | "w8-hc8-head" | "w8i-hc8-head"
         )
+    }
+
+    /// I8-TRUNK-B2: the target trunk at the rotated int8 form (`--fn-trunk w8i-hc8-head`).
+    #[must_use]
+    pub fn i8r(&self) -> bool {
+        self.fn_trunk == "w8i-hc8-head"
     }
 
     /// FN61d: the head too runs W8A8 (`--fn-trunk w8-head`, FN61c's form; `w8` keeps it bf16).
     #[must_use]
     pub fn trunk8_head(&self) -> bool {
-        self.fn_trunk == "w8-head" || self.fn_trunk == "w8-hc8-head"
+        self.fn_trunk == "w8-head" || self.fn_trunk == "w8-hc8-head" || self.i8r()
     }
 
     /// FN108: the target's HC mixing matrices run at fp8 (`--fn-trunk w8-hc8` / `w8-hc8-head`):
@@ -3288,13 +3583,49 @@ impl FnFlags {
     /// records and the bf16 mixers are not uploaded (the MTP layer's three stay bf16).
     #[must_use]
     pub fn hc8(&self) -> bool {
-        self.fn_trunk == "w8-hc8" || self.fn_trunk == "w8-hc8-head"
+        self.fn_trunk == "w8-hc8" || self.fn_trunk == "w8-hc8-head" || self.i8r()
     }
 
     /// The MTP width law of these flags (`None` at SPEC 0).
     ///
     /// # Errors
     /// A `--fn-mtp-table` the parser refuses, or one past the verify cap.
+    /// FN182: the confidence stop's flags, resolved.
+    /// # Errors
+    /// As [`super::cstop::ConfStop::from_flags`].
+    pub fn conf_stop(&self) -> anyhow::Result<super::cstop::ConfStop> {
+        super::cstop::ConfStop::from_flags(self.fn_conf_stop.as_deref(), self.fn_conf_stop_theta)
+    }
+
+    /// FN183: the snapshot pools' live-row tail (`--fn-pools-tail`, absent = the conf stop's
+    /// `on`, else `off`).
+    /// # Errors
+    /// An unknown value; `on` without MTP verify, under `--fn-pools-layout layer`, or at width 1.
+    pub fn pools_tail(&self) -> anyhow::Result<bool> {
+        let on = match self.fn_pools_tail.as_deref() {
+            None => self.conf_stop()?.on,
+            Some("off") => false,
+            Some("on") => true,
+            Some(x) => anyhow::bail!("--fn-pools-tail {x}: expected off | on"),
+        };
+        if on {
+            ensure!(
+                super::worker::mtp_verify(self),
+                "--fn-pools-tail on needs the MTP verify step (--fn-mtp, not the shadow / ref)"
+            );
+            ensure!(
+                self.pools_layout() == super::seqpool::PoolsLayout::Seq,
+                "--fn-pools-tail on needs --fn-pools-layout seq (the live row sits right below \
+                 snapshot 0 only in a sequence region)"
+            );
+            ensure!(
+                self.mtp_k() >= 1,
+                "--fn-pools-tail on needs a verify width >= 2"
+            );
+        }
+        Ok(on)
+    }
+
     pub fn mtp_law(&self) -> anyhow::Result<Option<super::worker::verify::MtpLaw>> {
         super::worker::verify::MtpLaw::from_flags(self)
     }
@@ -3326,6 +3657,11 @@ impl FnFlags {
             saber_mem::xtier::XtierFormat::Nvfp4E4m3G16
         } else if self.fn_experts_fmt == "macaq" {
             saber_mem::xtier::XtierFormat::MacaqI4RowTsh
+        } else if self.fn_experts_fmt == "tqd4" {
+            saber_mem::xtier::XtierFormat::TqdT4
+        } else if self.fn_experts_fmt == "tqdmix" {
+            // FITQ-I2: a FITQ file's routed experts (tag 5, `tools/pack/fitq_import.py`), OPT-IN only
+            saber_mem::xtier::XtierFormat::TqdMix
         } else {
             saber_mem::xtier::XtierFormat::Mxfp4E8m0
         }
@@ -3333,11 +3669,22 @@ impl FnFlags {
 
     /// MACFN5: the shared expert on its MACaQ int4 records (`--fn-macaq-shared int4`, or `auto` --
     /// the default since MACFN6 -- under `--fn-experts-fmt macaq`).
+    /// FITQ-I2: the tqd route family -- pack v2's tag-4 t4 tier or a FITQ import's tag-5 mixed-code tier (the
+    /// same route; the tag-5 boot loads the generic-by-code `tqdmix` objects in place of `tqd4`).
+    #[must_use]
+    pub fn tqd_family(&self) -> bool {
+        matches!(
+            self.experts_fmt(),
+            saber_mem::xtier::XtierFormat::TqdT4 | saber_mem::xtier::XtierFormat::TqdMix
+        )
+    }
+
     #[must_use]
     pub fn macaq_shared(&self) -> bool {
         match self.fn_macaq_shared.as_str() {
             "int4" => true,
-            "auto" => self.fn_experts_fmt == "macaq",
+            // TQD-B: a tqd4 pack's shared expert IS MACFN5's int4 half (pack v1's `experts.shq.xtier`)
+            "auto" => matches!(self.fn_experts_fmt.as_str(), "macaq" | "tqd4" | "tqdmix"),
             _ => false,
         }
     }
@@ -3358,6 +3705,11 @@ impl FnFlags {
     #[must_use]
     pub fn macaq_prefill_wc(&self) -> bool {
         self.fn_macaq_prefill == "wc"
+    }
+    /// FN-MQFLAT: the MACaQ prefill cells' GLOBAL-addressed twins (`--fn-macaq-prefill go`).
+    #[must_use]
+    pub fn macaq_prefill_go(&self) -> bool {
+        self.fn_macaq_prefill == "go"
     }
 
     /// FN114c: the shared expert split across the EP ranks (`--fn-shared-expert split`).
@@ -3398,7 +3750,12 @@ impl FnFlags {
             && !self.macaq_shared()
             && self.fn_macaq_back == DEFAULT_FN_MACAQ_BACK
             && self.fn_macaq_prefill == DEFAULT_FN_MACAQ_PREFILL
+            && self.fn_tqd4_prefill == DEFAULT_FN_TQD4_PREFILL
             && self.fn_mtp_split == "ep"
+            && self.fn_spec == super::df2spec::DEFAULT_FN_SPEC
+            && self.fn_spec_df2_k == super::df2spec::DEFAULT_AUTO_K
+            && self.fn_draft_pack.is_none()
+            && self.fn_malloc == DEFAULT_FN_MALLOC
             && self.fn_shared_expert == super::shx114::DEFAULT_FN_SHARED_EXPERT
             && self.fn_prompts.is_empty()
             && self.fn_long.is_empty()
@@ -3440,6 +3797,9 @@ impl FnFlags {
             && self.fn_poison.is_none()
             && self.fn_control.is_none()
             && self.fn_ple_drive_keepalive_ms.is_none()
+            && self.fn_ple_fmt.is_none()
+            && !self.fn_ple_resident
+            && self.fn_decode_gap_ms == 0
             && self.fn_ple_prefetch.is_none()
             && self.fn_ple_keep_ms == super::ple121::DEFAULT_FN_PLE_KEEP_MS
             && self.fn_ple_trace.is_none()
@@ -3459,6 +3819,9 @@ impl FnFlags {
             && !self.no_fn_mtp_device_chain
             && !self.fn_mtp_chain_check
             && self.fn_mtp_conf_log.is_none()
+            && self.fn_conf_stop.is_none()
+            && self.fn_conf_stop_theta.is_none()
+            && self.fn_pools_tail.is_none()
             && !self.fn_mtp_chain_selftest
             && !self.fn_mtp_chain_graph
             && !self.fn_mtp_shadow
@@ -3481,6 +3844,7 @@ impl FnFlags {
             && self.fn_tiles == DEFAULT_FN_TILES
             && self.fn_sel128 == DEFAULT_FN_SEL128
             && self.fn_hc_down == DEFAULT_FN_HC_DOWN
+            && self.fn_prefill_hc_down == DEFAULT_FN_PREFILL_HC_DOWN
             && self.fn_k141 == DEFAULT_FN_K141
             && self.fn_route163 == DEFAULT_FN_ROUTE163
             && self.fn_prefill_tiles == DEFAULT_FN_PREFILL_TILES
@@ -3502,6 +3866,7 @@ impl FnFlags {
             && self.fn_hand.is_none()
             && self.fn_hand_skew_us == 0
             && self.fn_pick.is_none()
+            && self.fn_pick_reg.is_none()
             && self.fn_pin.is_none()
             && self.fn_ple_overlap.is_none()
             && self.fn_mem_valve == "off"
@@ -3535,6 +3900,8 @@ impl FnFlags {
             && self.fn_kv_pcache_align == DEFAULT_FN_KV_PCACHE_ALIGN
             && self.fn_prefix_tree.is_none()
             && self.fn_image_cache.is_none()
+            && self.fn_pf_pipe == DEFAULT_FN_PF_PIPE
+            && self.fn_pf_mtp_async.as_deref() != Some("on")
             && self.fn_prefix_tree_ram_gib == DEFAULT_FN_PREFIX_TREE_RAM_GIB
             && self.fn_prefix_tree_end == DEFAULT_FN_PREFIX_TREE_END
             && self.fn_prefix_tree_demote == "on"
@@ -3719,6 +4086,39 @@ pub fn rope_table(max_pos: u32) -> Vec<u8> {
     out
 }
 
+/// QW4-WP1c: one PLE row's bytes at the boot geometry (bf16 `row_dim`; Flash-Next 160 -> 320).
+#[must_use]
+pub fn geo_ple_row_bytes() -> u64 {
+    u64::from(super::boot_geom().ple_row_dim) * 2
+}
+
+/// FITQ-I4: `--fn-ple-fmt` -> the PLE source kind (`bf16` default, `int8row` opt-in).
+pub fn ple_source_kind(f: &FnFlags) -> anyhow::Result<PleSourceKind> {
+    match f.fn_ple_fmt.as_deref() {
+        None | Some("bf16") => Ok(PleSourceKind::CkptBf16),
+        Some("int8row") => Ok(PleSourceKind::FitqInt8Row),
+        Some(x) => anyhow::bail!("--fn-ple-fmt bf16 | int8row, not {x:?}"),
+    }
+}
+
+/// FITQ-I4: the row cache's rows for `--ple-cache-mib` at the index's CACHED row (the int8row
+/// source caches its 128 B read rows, so the same MiB holds twice the bf16 rows).
+#[must_use]
+pub fn ple_cache_rows(f: &FnFlags, idx: &PleIndex) -> u32 {
+    let rb = match idx.kind {
+        PleSourceKind::FitqInt8Row => idx.row_bytes,
+        _ => geo_ple_row_bytes(),
+    };
+    ((f.xtier.ple_cache_mib << 20) / rb) as u32
+}
+
+/// QW4-WP1c: one token's PLE rows' bytes (`heads x row_dim` bf16; Flash-Next 16 x 160 -> 5,120).
+#[must_use]
+pub fn geo_ple_token_bytes() -> u64 {
+    let g = super::boot_geom();
+    u64::from(g.ple_heads) * u64::from(g.ple_row_dim) * 2
+}
+
 /// The entry from `saber engine` on a Flash-Next pack.
 pub fn main(
     pack: &Path,
@@ -3746,17 +4146,29 @@ pub fn main(
         super::paths::model_file(pack, &ckpt, "config.json"),
     )?)
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // QW4-WP1: the pack's geometry (its manifest `dims`, Flash-Next's without one) must be the
+    // checkpoint's, and every site still pinned to Flash-Next's dims refuses another by name.
+    let geom = super::pack_geom(pack)?;
+    geom.check_against_config(&cfg)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", pack.display()))?;
+    // QW4-WP1c: the process's boot geometry, before anything is sized (rank 1 re-enters here)
+    super::set_boot_geom(&geom)?;
+    super::geom_gate(&geom)?;
+    // QW4-DFP: `--fn-spec dflash2` checks its flags, the drafter pack and the geometry, then
+    // refuses by name until the drafter loop is wired (docs/QW4-DFLASH2.md §4)
+    super::df2spec::boot_check(f, &geom)?;
     ensure!(
-        cfg.num_layers() == LAYERS,
+        cfg.num_layers() == geo_layers(),
         "config: {} layers",
         cfg.num_layers()
     );
     println!(
-        "fnmodel: {} manifest model qwen4_exp -> the Flash-Next path (config: {} layers, hidden {}, {} experts top-{}, \
+        "fnmodel: {} manifest model {} -> the Flash-Next path (config: {} layers, hidden {}, {} experts top-{}, \
          PLE layer {:?}, checkpoint {}); the 27B path is not entered",
         pack.display(),
+        geom.family.model_type(),
         cfg.num_layers(),
-        H,
+        geom.hidden,
         cfg.moe.num_experts,
         cfg.moe.top_k,
         cfg.ple.layer_indices(),
@@ -3764,7 +4176,8 @@ pub fn main(
     );
     // FN17: the pad-law gate's long prompt runs in chunks of MAX_ROWS (the serve plane's cut)
     // FN19: every prompt up to the rope table (past 2,048: 2,048-row chunks)
-    let max_len = ROPE_POS_MAX;
+    // QW4-WP1: the geometry's own maximum (Flash-Next's = ROPE_POS_MAX)
+    let max_len = rope_pos_max(&geom);
     // `--prompt-ids` absent: only a served boot may go without (the harness runs the prompts; a
     // server sizes its pools from `--fn-max-ctx`). The built-in set keeps the longest FN3 prompt's
     // length (295 tokens), the one number the served boot's geometry reads from the prompts.
@@ -3964,7 +4377,7 @@ fn preflight(
     }
     println!("preflight: PLE ids == FN3 ple_ids {ple_ok}/{n}; embed rows (pack identity records) == FN3 embed {emb_ok}/{n}");
     let decls = Decls::load(prebuilt)?;
-    let rules = FlashNextRules::prod()?;
+    let rules = super::geom_rules()?;
     for (tp, m) in [(1u32, 295u32), (2, 295), (2, 2048)] {
         let dr = plan::dry_run(&decls, &rules, tp, m)?;
         println!(
@@ -4010,12 +4423,12 @@ impl Seq {
             Ok(a)
         };
         let mut st = Vec::new();
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             let mut s = LayerState::default();
             if plan::kind(l) == saber_model::qwen4_exp::LayerKind::Qsa {
                 s.kv = take(nb * dims.nkv * 16 * 512 * 2, &mut bufs)?;
-                s.ring = take(RING * 128 * 2, &mut bufs)?;
-                s.ringp = take(RING * 3 * 8, &mut bufs)?;
+                s.ring = take(crate::flashnext::exec::ring() * 128 * 2, &mut bufs)?;
+                s.ringp = take(crate::flashnext::exec::ring() * 3 * 8, &mut bufs)?;
                 s.comp = take(nb * 4 * 128 * 2, &mut bufs)?;
             } else {
                 s.cst = take(dims.conv * 3 * 2, &mut bufs)?;
@@ -4026,8 +4439,8 @@ impl Seq {
             }
             if l == PLE_LAYER {
                 s.ple_st = [
-                    take(PLE_HIST * W * 2, &mut bufs)?,
-                    take(PLE_HIST * W * 2, &mut bufs)?,
+                    take(crate::flashnext::exec::ple_hist() * geo_w() * 2, &mut bufs)?,
+                    take(crate::flashnext::exec::ple_hist() * geo_w() * 2, &mut bufs)?,
                 ];
             }
             st.push(s);
@@ -4152,18 +4565,29 @@ pub fn long_rows(t: usize) -> Vec<usize> {
     r.into_iter().collect()
 }
 
+/// QW4-WP6b: a capture's route-id row bytes (`top_k` i32: Flash-Next 40, Qwen4 32). The device's
+/// ids are `[m, top_k]`; the old 40-byte slot read top-8 ids plus the route weights after them,
+/// which made every layer past 0 look like chance in WP6a's router-overlap tap.
+pub(super) fn cap_ids_w() -> usize {
+    4 * super::boot_geom().top_k as usize
+}
+/// QW4-WP6b: a capture's router-logit row bytes (`experts` bf16: Flash-Next 1,024, Qwen4 512).
+pub(super) fn cap_rlog_w() -> usize {
+    2 * super::boot_geom().experts as usize
+}
+
 impl Cap {
     pub(super) fn new(t: usize) -> Cap {
-        let l = LAYERS as usize;
+        let l = geo_layers() as usize;
         Cap {
             t,
-            resid: vec![0; l * t * W as usize * 2],
-            att: vec![0; l * t * H as usize * 2],
-            mlp: vec![0; l * t * H as usize * 2],
-            ids: vec![0; l * t * 40],
-            rlog: vec![0; l * t * 1024],
-            ple: vec![0; t * W as usize * 2],
-            fin: vec![0; t * H as usize * 2],
+            resid: vec![0; l * t * geo_w() as usize * 2],
+            att: vec![0; l * t * geo_h() as usize * 2],
+            mlp: vec![0; l * t * geo_h() as usize * 2],
+            ids: vec![0; l * t * cap_ids_w()],
+            rlog: vec![0; l * t * cap_rlog_w()],
+            ple: vec![0; t * geo_w() as usize * 2],
+            fin: vec![0; t * geo_h() as usize * 2],
             logits: Vec::new(),
             keep: None,
             sel: Vec::new(),
@@ -4175,23 +4599,43 @@ impl Cap {
 
     /// FN19: a prompt's capture -- every position up to 2,048 tokens ([`Cap::new`]); past it the
     /// reference's row subset (no mlp_out / router logits) + the sparse rows' selections.
+    /// QW4-WP6b (`--fn-dump-fin`): the final hidden of every position and nothing else.
+    pub(super) fn fin_only(n: usize) -> Cap {
+        Cap {
+            t: n,
+            resid: Vec::new(),
+            att: Vec::new(),
+            mlp: Vec::new(),
+            ids: Vec::new(),
+            rlog: Vec::new(),
+            ple: Vec::new(),
+            fin: vec![0; n * geo_h() as usize * 2],
+            logits: Vec::new(),
+            keep: None,
+            sel: Vec::new(),
+            sel_rows: 0,
+            iq: Vec::new(),
+            comp: Vec::new(),
+        }
+    }
+
     pub(super) fn for_prompt(n: usize) -> Cap {
         if n <= 2048 {
             return Cap::new(n);
         }
         let keep = long_rows(n);
         let t = keep.len();
-        let l = LAYERS as usize;
+        let l = geo_layers() as usize;
         let sel_rows = n.saturating_sub(2051);
         Cap {
             t,
-            resid: vec![0; l * t * W as usize * 2],
-            att: vec![0; l * t * H as usize * 2],
+            resid: vec![0; l * t * geo_w() as usize * 2],
+            att: vec![0; l * t * geo_h() as usize * 2],
             mlp: Vec::new(),
-            ids: vec![0; l * t * 40],
+            ids: vec![0; l * t * cap_ids_w()],
             rlog: Vec::new(),
-            ple: vec![0; t * W as usize * 2],
-            fin: vec![0; t * H as usize * 2],
+            ple: vec![0; t * geo_w() as usize * 2],
+            fin: vec![0; t * geo_h() as usize * 2],
             logits: Vec::new(),
             keep: Some(keep),
             sel: vec![0; 12 * sel_rows * 512 * 4],
@@ -4203,8 +4647,9 @@ impl Cap {
 
     /// FN19: QSA layer `l`'s compressed keys of the whole prompt (`[groups, 128]` bf16).
     pub(super) fn put_comp(&mut self, l: usize, bytes: &[u8]) {
-        if l % 4 == 3 && l / 4 < self.comp.len() {
-            self.comp[l / 4] = bytes.to_vec();
+        let iv = super::boot_geom().full_attention_interval as usize;
+        if l % iv == iv - 1 && l / iv < self.comp.len() {
+            self.comp[l / iv] = bytes.to_vec();
         }
     }
 
@@ -4265,19 +4710,19 @@ impl Cap {
             if b.is_empty() {
                 return Vec::new();
             }
-            (0..LAYERS as usize)
+            (0..geo_layers() as usize)
                 .map(|l| sha256_hex(&b[l * t * w..(l + 1) * t * w]))
                 .collect()
         };
         let lg: Vec<u8> = self.logits.iter().flat_map(|x| x.to_le_bytes()).collect();
-        json!({"resid": per(&self.resid, W as usize * 2), "attn_out": per(&self.att, H as usize * 2),
-               "mlp_out": per(&self.mlp, H as usize * 2), "router_ids": per(&self.ids, 40),
+        json!({"resid": per(&self.resid, geo_w() as usize * 2), "attn_out": per(&self.att, geo_h() as usize * 2),
+               "mlp_out": per(&self.mlp, geo_h() as usize * 2), "router_ids": per(&self.ids, 4 * super::boot_geom().top_k as usize),
                "ple_out": sha256_hex(&self.ple), "final_hidden": sha256_hex(&self.fin), "logits": sha256_hex(&lg)})
     }
     pub(super) fn write(&self, dir: &Path, p: &Prompt, producer: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
         let t = self.t;
-        let l = LAYERS as usize;
+        let l = geo_layers() as usize;
         let mut kinds = serde_json::Map::new();
         let mut bin = |name: &str,
                        data: &[u8],
@@ -4288,23 +4733,36 @@ impl Cap {
             kinds.insert(name.into(), json!({"file": format!("{name}.bin"), "dtype": "bf16", "shape": shape, "axes": axes}));
             Ok(())
         };
+        if self.resid.is_empty() {
+            // QW4-WP6b: a final-hidden-only capture (`--fn-dump-fin`)
+            bin(
+                "final_hidden",
+                &self.fin,
+                vec![t, geo_h() as usize],
+                vec!["pos", "hidden"],
+            )?;
+            let m = json!({"format": "flashnext-capture/1", "prompt_id": p.id, "token_ids": p.ids,
+                           "generated_ids": [], "kinds": kinds, "producer": producer});
+            std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&m)?)?;
+            return Ok(());
+        }
         bin(
             "resid",
             &self.resid,
-            vec![l, t, W as usize],
+            vec![l, t, geo_w() as usize],
             vec!["layer", "pos", "hc_hidden"],
         )?;
         bin(
             "attn_out",
             &self.att,
-            vec![l, t, H as usize],
+            vec![l, t, geo_h() as usize],
             vec!["layer", "pos", "hidden"],
         )?;
         if !self.mlp.is_empty() {
             bin(
                 "mlp_out",
                 &self.mlp,
-                vec![l, t, H as usize],
+                vec![l, t, geo_h() as usize],
                 vec!["layer", "pos", "hidden"],
             )?;
         }
@@ -4312,24 +4770,26 @@ impl Cap {
             bin(
                 "router_logits",
                 &self.rlog,
-                vec![l, t, 512],
+                vec![l, t, super::boot_geom().experts as usize],
                 vec!["layer", "pos", "expert"],
             )?;
         }
         bin(
             "ple_out",
             &self.ple,
-            vec![t, W as usize],
+            vec![t, geo_w() as usize],
             vec!["pos", "hc_hidden"],
         )?;
         bin(
             "final_hidden",
             &self.fin,
-            vec![t, H as usize],
+            vec![t, geo_h() as usize],
             vec!["pos", "hidden"],
         )?;
-        npy(&dir.join("router_ids.npy"), "<i4", &[l, t, 10], &self.ids)?;
-        kinds.insert("router_ids".into(), json!({"file": "router_ids.npy", "dtype": "i32", "shape": [l, t, 10], "axes": ["layer", "pos", "k"]}));
+        // QW4-WP6: the geometry's top-k (Flash-Next 10)
+        let tk = super::boot_geom().top_k as usize;
+        npy(&dir.join("router_ids.npy"), "<i4", &[l, t, tk], &self.ids)?;
+        kinds.insert("router_ids".into(), json!({"file": "router_ids.npy", "dtype": "i32", "shape": [l, t, tk], "axes": ["layer", "pos", "k"]}));
         let lg: Vec<u8> = self.logits.iter().flat_map(|x| x.to_le_bytes()).collect();
         npy(&dir.join("logits_last.npy"), "<f4", &[VOCAB as usize], &lg)?;
         kinds.insert(
@@ -4340,13 +4800,13 @@ impl Cap {
             npy(
                 &dir.join("idx_sel.npy"),
                 "<i4",
-                &[12, self.sel_rows, 512],
+                &[super::boot_geom().qsa_layers() as usize, self.sel_rows, 512],
                 &self.sel,
             )?;
             kinds.insert(
                 "idx_sel".into(),
                 json!({"file": "idx_sel.npy", "dtype": "i32",
-                "shape": [12, self.sel_rows, 512], "axes": ["qsa_layer", "sparse_row", "k"]}),
+                "shape": [super::boot_geom().qsa_layers(), self.sel_rows, 512], "axes": ["qsa_layer", "sparse_row", "k"]}),
             );
             let rows: Vec<u8> = (2051..2051 + self.sel_rows as i32)
                 .flat_map(i32::to_le_bytes)
@@ -4406,10 +4866,15 @@ fn gate_a(
 ) -> anyhow::Result<()> {
     hip.set_device(0)?;
     let decls = Decls::load(prebuilt)?;
-    let rules = FlashNextRules::prod()?;
+    let rules = super::geom_rules()?;
     let lc = LoadCounters::new();
-    let ps = PluginSet::load_named(hip, prebuilt, &PLUGINS, &lc)?;
-    let table = ps.functions(hip)?;
+    let ps = PluginSet::load_named(
+        hip,
+        prebuilt,
+        &super::kern::plugins_fmt(f.experts_fmt())?,
+        &lc,
+    )?;
+    let table = ps.functions_as(hip, super::kern::plugin_aliases(f.experts_fmt()))?;
     let ck = Ckpt::open(ckpt)?;
     let recs = PackRecs::open(pack, ckpt)?;
     let m_max = prompts
@@ -4435,6 +4900,10 @@ fn gate_a(
     em.moe_train = f.fn_moe_train;
     em.macaq_back = f.macaq_back();
     em.macaq_prefill_wc = f.macaq_prefill_wc();
+    em.macaq_prefill_go = f.macaq_prefill_go();
+    em.tqd4_pf_w8 = f.fn_tqd4_prefill != "legacy";
+    em.tqd4_pf_h = f.fn_tqd4_prefill == "tqdh" || f.fn_tqd4_prefill == "tqdi";
+    em.tqd4_pf_i = f.fn_tqd4_prefill == "tqdi";
     em.route_form = route_form(f);
     em.glue_v1 = f.fn_glue_control;
     em.kv8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Fp8;
@@ -4503,7 +4972,7 @@ fn gate_a(
         let embed = hip.malloc(e.len() as u64)?;
         hip.memcpy_h2d_blocking(&embed, &e, &dev.stream)?;
         let ids = ph.ids(PleContext::start(cfg.eos_token_id), &p.ids);
-        let mut staged = vec![0u8; ids.len() * 320];
+        let mut staged = vec![0u8; ids.len() * geo_ple_row_bytes() as usize];
         ple.gather(&ids, &mut staged)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let rows = hip.malloc(staged.len() as u64)?;
@@ -4530,7 +4999,7 @@ fn gate_a(
     hip.sync_stream(&dev.stream)?;
     let mut launch_bad = Vec::new();
     let t_all = Instant::now();
-    for l in 0..f.fn_depth.min(LAYERS) {
+    for l in 0..f.fn_depth.min(geo_layers()) {
         let t0 = Instant::now();
         let mut owned = Owned::new();
         let mut lw = model::dense_layer(
@@ -4575,7 +5044,7 @@ fn gate_a(
                     q.m, o.launches
                 ));
             }
-            let rs = em.arena.take(m * W * 2, super::kern::Seed::None)?;
+            let rs = em.arena.take(m * geo_w() * 2, super::kern::Seed::None)?;
             em.materialize(&o.pend, m, rs)?;
             dev.exec(&table, &mut em)?;
             let g = |a: u64, n: u64, base: &DevicePtr| -> anyhow::Result<String> {
@@ -4584,10 +5053,10 @@ fn gate_a(
             let arena = &dev.arena;
             q.hashes.push(json!({
                 "layer": l,
-                "resid": g(rs, m * W * 2, arena)?,
-                "att": g(o.att, m * H * 2, arena)?,
-                "mo": g(o.pend.mo, m * H * 2, &q.carry_mem)?,
-                "ids": g(o.ids, m * 40, arena)?,
+                "resid": g(rs, m * geo_w() * 2, arena)?,
+                "att": g(o.att, m * geo_h() * 2, arena)?,
+                "mo": g(o.pend.mo, m * geo_h() * 2, &q.carry_mem)?,
+                "ids": g(o.ids, m * super::exec::rid_w(), arena)?,
                 "launches": o.launches,
             }));
             q.carry = em.arena.carry;
@@ -4602,7 +5071,7 @@ fn gate_a(
         drop(owned);
     }
     let mut res = serde_json::Map::new();
-    if f.fn_depth >= LAYERS {
+    if f.fn_depth >= geo_layers() {
         let mut owned = Owned::new();
         let fm = model::final_mixer(&Src::Ckpt(&ck), &mut owned, hip, &dev.stream, false)?;
         let head = model::head(&Src::Ckpt(&ck), &mut owned, hip, &dev.stream)?;
@@ -4614,7 +5083,7 @@ fn gate_a(
             };
             let (fh, lg) = emit_post(&mut em, &fm, head, &pend, m, false)?;
             dev.exec(&table, &mut em)?;
-            let fb = d2h_in(&dev, &dev.arena, fh, (m * H * 2) as usize)?;
+            let fb = d2h_in(&dev, &dev.arena, fh, (m * geo_h() * 2) as usize)?;
             let lb = d2h_in(&dev, &dev.arena, lg, (VOCAB * 2) as usize)?;
             let (top, v1, v2) = argmax(&bf16_to_f32(&lb));
             res.insert(
@@ -4841,7 +5310,7 @@ impl XptrHook for Demand<'_, '_, '_> {
         }
         for r in 0..ems.len() {
             let dev = &self.devs[r];
-            let b = d2h_in(dev, &dev.arena, ids[r], (m * 40) as usize)?;
+            let b = d2h_in(dev, &dev.arena, ids[r], (m * super::exec::rid_w()) as usize)?;
             let routed: Vec<u32> = b
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -5387,7 +5856,8 @@ pub fn exact_runtime(
         &dm,
         max_ctx,
         f.fn_gdn_state_f32,
-        pool_w,
+        super::worker::pools_rows(f, pool_w)?,
+        super::worker::pools_rows(f, pool_w)? < pool_w,
         u64::from(3 + pool_w - 1),
         kv.is_some(),
         kv.map_or(0, |g| g.ix_pages()),
@@ -5395,7 +5865,11 @@ pub fn exact_runtime(
         f.kv_mtp_dtype(),
         f.pools_layout(),
     );
-    let (h, w, rows) = (super::exec::H, super::exec::W, u64::from(f.max_chunk()));
+    let (h, w, rows) = (
+        super::exec::geo_h(),
+        super::exec::geo_w(),
+        u64::from(f.max_chunk()),
+    );
     let mtp = if f.fn_mtp.on() || f.fn_mtp_ref.is_some() {
         rows * w * 2 + u64::from(super::worker::MAX_SEQS + 1) * w * 2 + w * 2
     } else {
@@ -5406,7 +5880,7 @@ pub fn exact_runtime(
     let buffers = (8 << 20)
         + rope_bytes(rope_pos(max_ctx))
         + 2 * rows * h * 2
-        + u64::from(LAYERS) * rows * 40
+        + u64::from(geo_layers()) * rows * 40
         + 256
         + mtp
         + ar;
@@ -5455,7 +5929,7 @@ pub fn buffers_census(
     let mtp_on = f.fn_mtp.on() || f.fn_mtp_ref.is_some();
     let mb = super::dev::ar_mb(rows);
     let ar = super::dev::ar_ledger_bytes(mb);
-    let w = super::exec::W;
+    let w = super::exec::geo_w();
     let small = if mtp_on {
         u64::from(super::worker::MAX_SEQS + 1) * w * 2 + w * 2
     } else {
@@ -5465,9 +5939,9 @@ pub fn buffers_census(
         rows,
         f.xtier.xtier_lend_arena_top_rows,
         mtp_on,
-        super::exec::H,
+        super::exec::geo_h(),
         w,
-        u64::from(LAYERS),
+        u64::from(geo_layers()),
         rope_bytes(rope_pos(max_ctx)),
         ar,
         small,
@@ -5555,7 +6029,7 @@ pub fn moe_sync_class(f: &FnFlags, r: u32) -> u64 {
 #[must_use]
 pub fn draft_int2_class(f: &FnFlags) -> u64 {
     if draft_int2_on(f) {
-        saber_kernels::fn33::pack_bytes(super::exec::VOCAB / 2)
+        saber_kernels::fn33::pack_bytes_at(super::exec::VOCAB / 2, super::exec::geo_h() as usize)
     } else {
         256
     }
@@ -5611,7 +6085,7 @@ pub fn harness_tokens(f: &FnFlags, prompts: &[Prompt]) -> u32 {
         0
     };
     let width = if f.fn_mtp_arg.unwrap_or(f.fn_mtp).on() {
-        super::exec::WMAX
+        crate::flashnext::exec::wmax()
     } else {
         1
     };
@@ -5664,7 +6138,7 @@ pub fn arena_top_need(
     let (t8, head8, t8p) = (f.trunk8(), f.trunk8_head(), f.trunk8_prefill());
     let mut dec = 0u64;
     for b in [1u32, 2, 4, 8] {
-        for w in 1..=super::exec::WMAX {
+        for w in 1..=crate::flashnext::exec::wmax() {
             let d = plan::dry_run_verify_t8(decls, rules, b, w, pctx, t8, head8)?;
             dec = dec.max(d.sizes.scratch);
             for x in mtp_forms(f) {
@@ -5703,18 +6177,31 @@ pub fn arena_top_need(
 /// # Errors
 /// An unknown arm.
 pub fn boot_rules(f: &FnFlags) -> anyhow::Result<FlashNextRules> {
-    let mut rules = FlashNextRules::prod()?;
+    // QW4-WP6: the boot geometry's table (`for_geom`; Flash-Next's = `prod()` exactly)
+    let mut rules = super::geom_rules()?;
     // FN37: the producer-rr law rides the rules every emitter of this boot reads (both forms)
     rules.hc.rr_producer = f.hc_rr_producer();
     // FN85: the prologue-reduce arm rides the rules too (every emitter of the boot, dry runs)
     rules.hc.ar_prologue = ar_prologue(f);
     // FN86b: the launch-fusion families ride the rules too (every emitter of the boot, dry runs)
     rules.hc.fuse86 = fuse86(f)?;
+    // I8-TRUNK-B2/B3: the rotated int8 trunk. B3: families 1 / 5 / 7 stay (the out / o GEMM
+    // reads their bf16 row and rotates it in its prologue; their e4m3 codes go unread); 2 / 4 stand
+    // down (the merged projection's own one-launch rotated cell replaces them)
+    rules.hc.i8r = f.i8r();
+    rules.hc.i8r_b128 = f.i8r() && f.fn_i8r_rot == "had128";
+    rules.hc.i8r_s128 = rules.hc.i8r_b128 && f.fn_i8r_inproj == "stage";
+    if rules.hc.i8r {
+        use saber_kernels::flashnext::fuse86 as f86;
+        rules.hc.fuse86 &= !(f86::F2 | f86::F4);
+    }
     // FN111: the re-tiles ride the rules too
     rules.hc.tiles111 = tiles111(f)?;
     rules.hc.sel128 = sel128(f)?;
     // FN131: the phase-split decode downs ride the rules too
     rules.hc.down131 = down131(f)?;
+    // FN179: the lean prefill dq down rides the rules too
+    rules.hc.down179 = down179(f)?;
     // FN141: the drained-ring twins ride the rules too
     rules.hc.k141 = k141(f)?;
     // FN163: the route twins ride the rules too
@@ -5778,8 +6265,22 @@ pub fn mq3_rows(f: &FnFlags) -> u64 {
 #[must_use]
 pub fn mq3_region_bytes(f: &FnFlags) -> u64 {
     let rows = mq3_rows(f);
-    super::exec::Mq3Region::TSH_BYTES
-        + super::exec::Mq3Region::scratch_bytes(rows, super::exec::Mq3Region::tiles_for(rows))
+    if f.tqd_family() {
+        mq3_tqd4_offset(f) + super::exec::Tqd4Region::bytes(rows)
+    } else {
+        super::exec::Mq3Region::tsh_bytes()
+            + super::exec::Mq3Region::scratch_bytes(rows, super::exec::Mq3Region::tiles_for(rows))
+    }
+}
+
+/// TQD-B: the tqd4 route's part's offset inside the MACaQ region (after the tsh + MACFN3b's scratch).
+#[must_use]
+pub fn mq3_tqd4_offset(f: &FnFlags) -> u64 {
+    let rows = mq3_rows(f);
+    (super::exec::Mq3Region::tsh_bytes()
+        + super::exec::Mq3Region::scratch_bytes(rows, super::exec::Mq3Region::tiles_for(rows)))
+    .div_ceil(256)
+        * 256
 }
 
 pub fn plan_boot(
@@ -5805,9 +6306,15 @@ pub fn plan_boot(
         "--fn-experts-fmt macaq: this boot needs pieces with no MACaQ body: {}",
         no.join("; ")
     );
-    // MACFN5: the MACaQ shared expert rides the MACaQ route only
+    // MACFN5: the MACaQ shared expert rides the MACaQ route only (TQD-B: + the tqd4 route, its own)
     ensure!(
-        !f.macaq_shared() || f.experts_fmt() == saber_mem::xtier::XtierFormat::MacaqI4RowTsh,
+        !f.macaq_shared()
+            || matches!(
+                f.experts_fmt(),
+                saber_mem::xtier::XtierFormat::MacaqI4RowTsh
+                    | saber_mem::xtier::XtierFormat::TqdT4
+                    | saber_mem::xtier::XtierFormat::TqdMix
+            ),
         "--fn-macaq-shared int4 needs --fn-experts-fmt macaq (the token int8 row and the MACaQ \
          cells are that route's)"
     );
@@ -5835,10 +6342,7 @@ pub fn plan_boot_at(
     let decls = Decls::load(prebuilt)?;
     let rules = boot_rules(f)?;
     let pctx = pools_ctx(f, prompts);
-    ensure!(
-        pctx <= ROPE_POS_MAX,
-        "the pools' context {pctx} past the checkpoint's {ROPE_POS_MAX} positions"
-    );
+    check_pools_ctx(pctx)?;
     // FN42b: the arena at a chunk cap -- the boot's widest (FN38), and under the borrow also the
     // narrow rung's (every pass of <= MAX_ROWS rows: decode, the drafter, a narrow chunk)
     let size = |cap: u32| -> anyhow::Result<plan::DryRun> {
@@ -5951,11 +6455,13 @@ pub fn plan_boot_at(
     let pj = std::fs::read_to_string(pack.join("plan.json"))?;
     // FN19: the ledger's KV class is the pools' (8 slots x the pools' context) whenever that is
     // more than the budget's default 131,072 tokens: a longer context is paid in expert slots
+    // QW4-WP1: the runtime classes at the pack's geometry (Flash-Next's = the old consts)
     let rt = RuntimeParams {
         prefill_arena: dr.sizes.total(),
         kv_tokens: RuntimeParams::default()
             .kv_tokens
             .max(u64::from(super::worker::MAX_SEQS) * u64::from(pctx)),
+        geom: ledger_geom(&super::pack_geom(pack)?)?,
         ..RuntimeParams::default()
     };
     let exact = f.ledger_exact();
@@ -6252,7 +6758,12 @@ pub fn plan_boot_at(
             });
         }
         // MACFN3b: the MACaQ route's boot region (the tsh side record + the token producer's rows)
-        if xg.fmt == saber_mem::xtier::XtierFormat::MacaqI4RowTsh {
+        if matches!(
+            xg.fmt,
+            saber_mem::xtier::XtierFormat::MacaqI4RowTsh
+                | saber_mem::xtier::XtierFormat::TqdT4
+                | saber_mem::xtier::XtierFormat::TqdMix
+        ) {
             let b = mq3_region_bytes(f);
             println!(
                 "fnbudget rank{r}: fn.macaq.mq3 {:.3} MiB billed (MACFN3b: the layer-shared t of 48 \
@@ -6277,7 +6788,7 @@ pub fn plan_boot_at(
                 .iter_mut()
                 .find(|c| c.name == "fn.w.shared.shared_expert")
                 .context("fn.w.shared.shared_expert: not in the plan's ledger")?;
-            let half = u64::from(LAYERS) * super::xsplit::half_layout().1;
+            let half = u64::from(geo_layers()) * super::xsplit::half_layout().1;
             println!(
                 "fnbudget rank{r}: shared_expert (FN80b-2, the split's half on both ranks) {:.3} GiB (whole {:.3}); xtier.xptr {} B",
                 half as f64 / (1u64 << 30) as f64,
@@ -6358,7 +6869,20 @@ pub fn plan_boot_at(
         // FN43: the staging ring comes out of the ledger's slots (line `xtier.stage_ring`) and
         // is LENT back to the tier while no staged pass runs: the L2 covers every record outside
         // the STATIC slots (a lent slot is inclusive: its record keeps its RAM shadow)
-        let ring = f.xtier.stage_ring_slots(f.ring_default_ok(), f.max_chunk());
+        // QW4-WP6b: a COMPLETE tier (every record in a static VRAM slot before the ring) has no
+        // RAM record to stage: the default ring stands down (it would take its slots out of the
+        // records and leave the L2 empty -- `RAM L2 exhausted (0 slots)`); `--xtier-stage` still
+        // asks for it by name
+        let complete = b.complement() == 0;
+        let dok = f.ring_default_ok() && !complete;
+        if complete && f.ring_default_ok() && f.xtier.stage_on(true) && !f.xtier.xtier_stage {
+            println!(
+                "fnring: STANDS DOWN (QW4-WP6b: a complete tier, {} of {} records in static VRAM \
+                 slots: nothing to stage)",
+                b.slots, b.records
+            );
+        }
+        let ring = f.xtier.stage_ring_slots(dok, f.max_chunk());
         if ring > 0 {
             *b = b
                 .clone()
@@ -6371,7 +6895,7 @@ pub fn plan_boot_at(
                 .resolve(
                     (b.slots + b.stage_slots) as u32,
                     l2 as u32,
-                    f.ring_default_ok(),
+                    dok,
                     f.max_chunk(),
                 )
                 .map_err(anyhow::Error::msg)?,
@@ -6626,7 +7150,16 @@ fn engine_tp2(
     hips[0].enable_peer_access(1)?;
     hips[1].enable_peer_access(0)?;
     let prof_path = f.profile_path(pack);
+    // QW4-WP6b: a COMPLETE tier (every record in a static VRAM slot) has nothing to warm: the
+    // IMPLICIT pack profile stands down when the pack has none (a named flag still refuses)
+    let prof_implicit = f.xtier.xtier_profile.is_none() && f.fn_profile.is_none();
     let prof = if f.xtier.no_xtier_profile {
+        None
+    } else if prof_implicit && !prof_path.is_file() && budgets.iter().all(|b| b.complement() == 0) {
+        println!(
+            "fnprofile ranks: STANDS DOWN (QW4-WP6b: no {} in the pack and a complete tier: no warm start)",
+            prof_path.display()
+        );
         None
     } else {
         Some(
@@ -6641,10 +7174,29 @@ fn engine_tp2(
     };
     // ---- weights (pack records, sha256-checked), per rank
     let recs = PackRecs::open(pack, ckpt)?;
+    // FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ int8row embedding with the int8row PLE table
+    if ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
+        let n = recs.embed_int8row_to_ram(&pack.join("ple/ple_index.json"))?;
+        println!("fitqi4: int8row embedding in host RAM -- {n} B");
+    }
     let lc = LoadCounters::new();
-    let ps0 = PluginSet::load_named(hips[0], prebuilt, &PLUGINS, &lc)?;
-    let ps1 = PluginSet::load_named(hips[1], prebuilt, &PLUGINS, &lc)?;
-    let tables = [ps0.functions(hips[0])?, ps1.functions(hips[1])?];
+    let ps0 = PluginSet::load_named(
+        hips[0],
+        prebuilt,
+        &super::kern::plugins_fmt(f.experts_fmt())?,
+        &lc,
+    )?;
+    let ps1 = PluginSet::load_named(
+        hips[1],
+        prebuilt,
+        &super::kern::plugins_fmt(f.experts_fmt())?,
+        &lc,
+    )?;
+    let al = super::kern::plugin_aliases(f.experts_fmt());
+    let tables = [
+        ps0.functions_as(hips[0], al)?,
+        ps1.functions_as(hips[1], al)?,
+    ];
     // FN51: the table covers the pools' context (the worker form's law)
     let cs = rope_table(rope_pos(pools_ctx(f, prompts)));
     let mut devs: Vec<RankDev<'_>> = (0..2)
@@ -6681,7 +7233,7 @@ fn engine_tp2(
     let mut shared: Vec<[u64; 6]> = Vec::new();
     for r in 0..2 {
         let src = Src::Pack(&recs, r as u32);
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             lws[r].push(model::dense_layer(
                 &src,
                 &mut owned[r],
@@ -6695,7 +7247,7 @@ fn engine_tp2(
         fms[r] = model::final_mixer(&src, &mut owned[r], hips[r], &devs[r].stream, false)?;
         heads[r] = model::head(&src, &mut owned[r], hips[r], &devs[r].stream)?;
         if r == 0 {
-            for l in 0..LAYERS {
+            for l in 0..geo_layers() {
                 shared.push(model::shared_expert(
                     &recs,
                     &mut owned[0],
@@ -6766,8 +7318,8 @@ fn engine_tp2(
         let mut tier = ExpertTier::new(&h, tp.clone(), prof.as_ref(), vb, rb)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         tier.set_fast_plan(f.xtier.plan_fast());
-        let xptr = hips[r].malloc(u64::from(LAYERS) * 2 * XBYTES)?;
-        let xhost = hips[r].host_malloc(u64::from(LAYERS) * 2 * XBYTES)?;
+        let xptr = hips[r].malloc(u64::from(geo_layers()) * 2 * XBYTES)?;
+        let xhost = hips[r].host_malloc(u64::from(geo_layers()) * 2 * XBYTES)?;
         let alias = fn30b_alias(
             f.fn_diag_alias_ram,
             &q,
@@ -6840,18 +7392,25 @@ fn engine_tp2(
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let idx = PleIndex::from_json(
         &std::fs::read_to_string(pack.join("ple/ple_index.json"))?,
-        PleSourceKind::CkptBf16,
+        ple_source_kind(f)?,
         PleGate::Default,
         super::paths::ple_root(pack, ckpt).as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut ple = PleTier::new(
-        idx,
-        OpenMode::Direct,
-        f.xtier.ple_qd_prefill,
-        ((f.xtier.ple_cache_mib << 20) / 320) as u32,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cache_rows = if f.fn_ple_resident {
+        0
+    } else {
+        ple_cache_rows(f, &idx)
+    };
+    let mut ple = PleTier::new(idx, OpenMode::Direct, f.xtier.ple_qd_prefill, cache_rows)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if f.fn_ple_resident {
+        let (b, t) = ple.make_resident().map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "fnpleres: PLE table resident {:.2} GB in {t:.1} s",
+            b as f64 / 1e9
+        );
+    }
     println!("{}", ple.boot_line());
     // ---- per-rank buffers: sequence state, embed rows, PLE rows (double-buffered), route-id log
     let max_ctx = prompts
@@ -6870,16 +7429,16 @@ fn engine_tp2(
         })
         .collect::<anyhow::Result<_>>()?;
     let emb: Vec<DevicePtr> = (0..2)
-        .map(|r| hips[r].malloc(u64::from(max_ctx) * H * 2))
+        .map(|r| hips[r].malloc(u64::from(max_ctx) * geo_h() * 2))
         .collect::<Result<_, _>>()?;
     let rowsd: Vec<DevicePtr> = (0..2)
-        .map(|r| hips[r].malloc(u64::from(max_ctx) * H * 2))
+        .map(|r| hips[r].malloc(u64::from(max_ctx) * geo_h() * 2))
         .collect::<Result<_, _>>()?;
     let mut staged = [
-        hips[0].host_malloc(u64::from(max_ctx) * 5120)?,
-        hips[0].host_malloc(u64::from(max_ctx) * 5120)?,
+        hips[0].host_malloc(u64::from(max_ctx) * geo_ple_token_bytes())?,
+        hips[0].host_malloc(u64::from(max_ctx) * geo_ple_token_bytes())?,
     ];
-    let idlog = hips[0].malloc(u64::from(LAYERS * f.max_chunk()) * 40)?;
+    let idlog = hips[0].malloc(u64::from(geo_layers() * f.max_chunk()) * 40)?;
     let ev: Vec<(Event, Event)> = (0..2)
         .map(|r| {
             Ok((
@@ -6989,7 +7548,11 @@ fn engine_tp2(
                         let ids = ph.ids(PleContext::start(cfg.eos_token_id), &p.ids);
                         let g0 = Instant::now();
                         let c = ple
-                            .gather(&ids, &mut staged[slot].as_mut_slice()[..ids.len() * 320])
+                            .gather(
+                                &ids,
+                                &mut staged[slot].as_mut_slice()
+                                    [..ids.len() * geo_ple_row_bytes() as usize],
+                            )
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                         (
                             (c.distinct, c.cache_hits, c.nvme_reads, c.read_s),
@@ -7003,7 +7566,8 @@ fn engine_tp2(
                     hips[r].memcpy_h2d_blocking(&emb[r], &e, &devs[r].stream)?;
                     hips[r].memcpy_h2d_blocking(
                         &rowsd[r],
-                        &staged[slot].as_slice()[..(m_all as usize) * 5120],
+                        &staged[slot].as_slice()
+                            [..(m_all as usize) * geo_ple_token_bytes() as usize],
                         &devs[r].stream,
                     )?;
                     seqs[r].zero(hips[r], &devs[r].stream)?;
@@ -7046,24 +7610,26 @@ fn engine_tp2(
                     let complete = tiers.iter().all(|t| t.tier.complete());
                     if complete {
                         for (r, t) in tiers.iter_mut().enumerate() {
-                            for l in 0..LAYERS {
+                            for l in 0..geo_layers() {
                                 let (gu, dn, fetch) = t.tables(l, r as u32);
                                 ensure!(fetch == 0, "a complete tier has a Fetch placement");
                                 t.put(l, &gu, &dn);
                             }
-                            t.upload(hips[r], &devs[r].stream, 0, LAYERS)?;
+                            t.upload(hips[r], &devs[r].stream, 0, geo_layers())?;
                         }
                     }
                     for r in 0..2 {
                         hips[r].record_event(&ev[r].0, &devs[r].stream)?;
                     }
                     let mut ins: Vec<LayerIn> = (0..2)
-                        .map(|r| LayerIn::Embed(emb[r].addr().as_u64() + u64::from(a) * H * 2))
+                        .map(|r| {
+                            LayerIn::Embed(emb[r].addr().as_u64() + u64::from(a) * geo_h() * 2)
+                        })
                         .collect();
                     let rows: Vec<u64> = (0..2)
-                        .map(|r| rowsd[r].addr().as_u64() + u64::from(a) * H * 2)
+                        .map(|r| rowsd[r].addr().as_u64() + u64::from(a) * geo_h() * 2)
                         .collect();
-                    for l in 0..LAYERS {
+                    for l in 0..geo_layers() {
                         for r in 0..2 {
                             tiers[r]
                                 .mover
@@ -7125,7 +7691,7 @@ fn engine_tp2(
                             for r in 0..2 {
                                 rsd[r] = ems[r]
                                     .arena
-                                    .take(u64::from(m) * W * 2, super::kern::Seed::None)?;
+                                    .take(u64::from(m) * geo_w() * 2, super::kern::Seed::None)?;
                                 ems[r].materialize(&outs[r].pend, u64::from(m), rsd[r])?;
                             }
                         }
@@ -7139,10 +7705,12 @@ fn engine_tp2(
                             let base = devs[0].base();
                             hips[0].run_batch(&[Job::MemcpyD2d {
                                 dst: &idlog,
-                                dst_offset: u64::from(l) * u64::from(f.max_chunk()) * 40,
+                                dst_offset: u64::from(l)
+                                    * u64::from(f.max_chunk())
+                                    * super::exec::rid_w(),
                                 src: &devs[0].arena,
                                 src_offset: outs[0].ids - base,
-                                bytes: u64::from(m) * 40,
+                                bytes: u64::from(m) * super::exec::rid_w(),
                                 stream: &devs[0].stream,
                             }])?;
                         }
@@ -7154,37 +7722,38 @@ fn engine_tp2(
                                 d2h_in(&devs[r], &devs[r].arena, x, n as usize)
                             };
                             let r0 = (
-                                g(0, rsd[0], mm * W * 2)?,
-                                g(0, outs[0].att, mm * H * 2)?,
-                                g(0, outs[0].pend.mo, mm * H * 2)?,
-                                g(0, outs[0].ids, mm * 40)?,
+                                g(0, rsd[0], mm * geo_w() * 2)?,
+                                g(0, outs[0].att, mm * geo_h() * 2)?,
+                                g(0, outs[0].pend.mo, mm * geo_h() * 2)?,
+                                g(0, outs[0].ids, mm * cap_ids_w() as u64)?,
                             );
                             let r1 = (
-                                g(1, rsd[1], mm * W * 2)?,
-                                g(1, outs[1].att, mm * H * 2)?,
-                                g(1, outs[1].pend.mo, mm * H * 2)?,
-                                g(1, outs[1].ids, mm * 40)?,
+                                g(1, rsd[1], mm * geo_w() * 2)?,
+                                g(1, outs[1].att, mm * geo_h() * 2)?,
+                                g(1, outs[1].pend.mo, mm * geo_h() * 2)?,
+                                g(1, outs[1].ids, mm * cap_ids_w() as u64)?,
                             );
                             ensure!(
                                 r0 == r1,
                                 "L{l} {}: the ranks' resid/attn/mlp/ids bytes differ",
                                 p.id
                             );
-                            Cap::put(&mut c.resid, c.t, li, a0, W as usize * 2, &r0.0);
-                            Cap::put(&mut c.att, c.t, li, a0, H as usize * 2, &r0.1);
-                            Cap::put(&mut c.mlp, c.t, li, a0, H as usize * 2, &r0.2);
-                            Cap::put(&mut c.ids, c.t, li, a0, 40, &r0.3);
+                            Cap::put(&mut c.resid, c.t, li, a0, geo_w() as usize * 2, &r0.0);
+                            Cap::put(&mut c.att, c.t, li, a0, geo_h() as usize * 2, &r0.1);
+                            Cap::put(&mut c.mlp, c.t, li, a0, geo_h() as usize * 2, &r0.2);
+                            Cap::put(&mut c.ids, c.t, li, a0, cap_ids_w(), &r0.3);
                             Cap::put(
                                 &mut c.rlog,
                                 c.t,
                                 li,
                                 a0,
-                                1024,
-                                &g(0, outs[0].logits, mm * 1024)?,
+                                cap_rlog_w(),
+                                &g(0, outs[0].logits, mm * cap_rlog_w() as u64)?,
                             );
                             if let Some(po) = outs[0].ple {
-                                let b = g(0, po, mm * W * 2)?;
-                                c.ple[a0 * W as usize * 2..a0 * W as usize * 2 + b.len()]
+                                let b = g(0, po, mm * geo_w() * 2)?;
+                                c.ple[a0 * geo_w() as usize * 2
+                                    ..a0 * geo_w() as usize * 2 + b.len()]
                                     .copy_from_slice(&b);
                             }
                         }
@@ -7225,7 +7794,8 @@ fn engine_tp2(
                         let c = ple
                             .gather(
                                 &ids,
-                                &mut staged[(k + 1) % 2].as_mut_slice()[..ids.len() * 320],
+                                &mut staged[(k + 1) % 2].as_mut_slice()
+                                    [..ids.len() * geo_ple_row_bytes() as usize],
                             )
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                         let ms = g0.elapsed().as_secs_f64() * 1e3;
@@ -7258,9 +7828,9 @@ fn engine_tp2(
                                 &devs[0],
                                 &devs[0].arena,
                                 v[0].0,
-                                (u64::from(m) * H * 2) as usize,
+                                (u64::from(m) * geo_h() * 2) as usize,
                             )?;
-                            let o = a as usize * H as usize * 2;
+                            let o = a as usize * geo_h() as usize * 2;
                             c.fin[o..o + fb.len()].copy_from_slice(&fb);
                         }
                     }
@@ -7276,11 +7846,12 @@ fn engine_tp2(
                             &devs[0],
                             &idlog,
                             idlog.addr().as_u64(),
-                            (LAYERS * f.max_chunk() * 40) as usize,
+                            (u64::from(geo_layers() * f.max_chunk()) * super::exec::rid_w())
+                                as usize,
                         )?;
-                        for l in 0..LAYERS as usize {
-                            let at = l * f.max_chunk() as usize * 40;
-                            let b = &log[at..at + m as usize * 40];
+                        for l in 0..geo_layers() as usize {
+                            let at = l * f.max_chunk() as usize * super::exec::rid_w() as usize;
+                            let b = &log[at..at + m as usize * super::exec::rid_w() as usize];
                             let routed: Vec<u32> = b
                                 .chunks_exact(4)
                                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -7448,6 +8019,34 @@ fn engine_tp2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// QW4-WP6c: the pools' context law reads the BOOT geometry's `max_position_embeddings`: in a
+    /// Flash-Next process (the boot geometry unset = Flash-Next's) 262,144 boots and 262,145 is
+    /// refused by name exactly as before; Qwen4-35B-A3B's bound is 1,048,576 (control: the old
+    /// constant is under it, so a 1M Qwen4 boot was refused before the fix).
+    #[test]
+    fn qw4wp6c_the_pools_context_bound_is_the_geometrys() {
+        assert!(super::super::boot_geom().is_flashnext());
+        assert!(check_pools_ctx(ROPE_POS_MAX).is_ok());
+        let e = check_pools_ctx(ROPE_POS_MAX + 1).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "the pools' context 262145 past the checkpoint's 262144 positions"
+        );
+        assert_eq!(
+            rope_pos_max(&saber_model::qwen4_exp::QwGeom::flashnext()),
+            ROPE_POS_MAX
+        );
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let q4 = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        assert_eq!(rope_pos_max(&q4), 1_048_576);
+        assert!(ROPE_POS_MAX < rope_pos_max(&q4), "control");
+        // the rope table at 1M: 128 B a position (64 rotary dims, cos + sin, bf16)
+        assert_eq!(rope_pos(1_048_576), 1_048_576);
+    }
 
     /// FN80d: the forced-miss count is over the rank's OWN expert range -- EP's half, all 512
     /// under `--fn-experts tp2` (the dims the emitters carry); the pre-FN80d range (`256 * rank`)
@@ -8119,7 +8718,7 @@ mod tests {
             FAR_DIAG0 + 3 <= r.max_blocks,
             "inside the 512-word allocations"
         );
-        assert_eq!(FAR_SLICES * 128, super::super::exec::H);
+        assert_eq!(FAR_SLICES * 128, super::super::exec::geo_h());
         for mb in [16u64 << 20, 32 << 20, 64 << 20] {
             assert!(far_scratch_off(mb) >= ll_scratch_off(mb) + LL_TAIL_OFF + (8 << 10));
             assert!(far_scratch_off(mb) + FAR_PAYLOAD <= mb, "inside the slot");
@@ -8236,13 +8835,13 @@ mod tests {
             MIX_CTR0 + MIX_WGS,
             &[(MIX_DIAG0, MIX_DIAG0 + 4)]
         ));
-        assert_eq!(MIX_WGS * 64, super::super::exec::H);
+        assert_eq!(MIX_WGS * 64, super::super::exec::geo_h());
         for mb in [16u64 << 20, 32 << 20, 64 << 20] {
             let w = mix_scratch_off(mb);
             let win = [
                 (
                     hcrr_scratch_off(mb),
-                    hcrr_scratch_off(mb) + HCRR_MAX_ROWS * super::super::exec::H * 2,
+                    hcrr_scratch_off(mb) + HCRR_MAX_ROWS * super::super::exec::geo_h() * 2,
                 ),
                 (rp_scratch_off(mb), rp_scratch_off(mb) + (320 << 10)),
                 (ll_scratch_off(mb), ll_scratch_off(mb) + (420 << 10)),
@@ -8316,6 +8915,20 @@ mod tests {
         );
         assert_eq!(down131(&fnx(&["--fn-hc-down", "all"])).unwrap(), d131::ALL);
         assert!(down131(&fnx(&["--fn-hc-down", "t1"])).is_err());
+    }
+
+    /// FN179: `--fn-prefill-hc-down none` (the shipped dq down) is the default until a served
+    /// hold flips it; `lean` = the lean down.
+    #[test]
+    fn fn179_prefill_hc_down_none_is_the_default_and_lean_the_arm() {
+        use saber_kernels::flashnext::down179 as d179;
+        assert_eq!(down179(&fnx(&[])).unwrap(), 0);
+        assert_eq!(
+            down179(&fnx(&["--fn-prefill-hc-down", "lean"])).unwrap(),
+            d179::LEAN
+        );
+        assert_eq!(down179(&fnx(&["--fn-prefill-hc-down", "none"])).unwrap(), 0);
+        assert!(down179(&fnx(&["--fn-prefill-hc-down", "split"])).is_err());
     }
 
     /// FN141: `--fn-k141 all` is the default (flipped by the served hold h1); `none` = the shipped
@@ -8718,6 +9331,84 @@ mod tests {
     /// per-layer seeded part (which the fitting run never touches): `off`'s law for the rest of
     /// the run.
     #[test]
+    fn i8tb3_the_rotated_int8_arm_is_opt_in_and_keeps_the_producer_families() {
+        use saber_kernels::flashnext::fuse86 as f86;
+        let d = fnx(&["--fn-serve", "8099", "--fn-trunk", "w8-hc8-head"]).resolved();
+        let rd = boot_rules(&d).unwrap();
+        assert!(!d.i8r() && !rd.hc.i8r);
+        let f = fnx(&["--fn-serve", "8099", "--fn-trunk", "w8i-hc8-head"]).resolved();
+        let r = boot_rules(&f).unwrap();
+        assert!(
+            f.i8r() && r.hc.i8r && f.trunk8() && f.trunk8_prefill() && f.trunk8_head() && f.hc8()
+        );
+        assert_eq!(r.hc.fuse86 & (f86::F2 | f86::F4), 0);
+        assert_eq!(
+            r.hc.fuse86 & (f86::F1 | f86::F5 | f86::F7),
+            rd.hc.fuse86 & (f86::F1 | f86::F5 | f86::F7),
+            "B3: the producer families as the default"
+        );
+        assert_eq!(
+            r.hc.fuse86 | (f86::F2 | f86::F4),
+            rd.hc.fuse86 | (f86::F2 | f86::F4),
+            "the other families as the default"
+        );
+    }
+
+    /// I8-TRUNK-B6: `--fn-i8r-rot had128` selects the block twins only under the i8r arm; the
+    /// arm's default rotation stays had_2048 and the fuse families do not move.
+    #[test]
+    fn i8tb6_the_block_rotation_is_a_sub_arm_of_the_i8r_arm() {
+        let a = fnx(&["--fn-serve", "8099", "--fn-trunk", "w8i-hc8-head"]).resolved();
+        let ra = boot_rules(&a).unwrap();
+        assert!(ra.hc.i8r && !ra.hc.i8r_b128 && a.fn_i8r_rot == "had2048");
+        let b = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-trunk",
+            "w8i-hc8-head",
+            "--fn-i8r-rot",
+            "had128",
+        ])
+        .resolved();
+        let rb = boot_rules(&b).unwrap();
+        assert!(rb.hc.i8r && rb.hc.i8r_b128);
+        assert!(
+            rb.hc.i8r_s128,
+            "I8-TRUNK-B7: the in-staging in-projection is the had128 arm's default"
+        );
+        assert!(!ra.hc.i8r_s128, "I8-TRUNK-B7: inert under had2048");
+        assert_eq!(rb.hc.fuse86, ra.hc.fuse86);
+        let d = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-trunk",
+            "w8-hc8-head",
+            "--fn-i8r-rot",
+            "had128",
+        ])
+        .resolved();
+        let rd = boot_rules(&d).unwrap();
+        assert!(!rd.hc.i8r && !rd.hc.i8r_b128, "had128 alone is inert");
+        assert!(!rd.hc.i8r_s128);
+        let e = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-trunk",
+            "w8i-hc8-head",
+            "--fn-i8r-rot",
+            "had128",
+            "--fn-i8r-inproj",
+            "b6",
+        ])
+        .resolved();
+        let re = boot_rules(&e).unwrap();
+        assert!(
+            re.hc.i8r_b128 && !re.hc.i8r_s128,
+            "I8-TRUNK-B7: `b6` = the control"
+        );
+    }
+
+    #[test]
     fn fn120e_the_crash_form_spills_through_the_emitter_with_the_same_launches() {
         let prebuilt = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../prebuilt/gfx1201");
         let decls = Decls::load(&prebuilt).unwrap();
@@ -8791,6 +9482,10 @@ mod tests {
         assert!(!fnx(&[]).macaq_prefill_wc());
         assert!(!fnx(&["--fn-macaq-prefill", "legacy"]).macaq_prefill_wc());
         assert!(fnx(&["--fn-macaq-prefill", "wc"]).macaq_prefill_wc());
+        // FN-MQFLAT: `go` = the GLOBAL twins, an arm (not the default, not wc)
+        assert!(!fnx(&[]).macaq_prefill_go());
+        assert!(fnx(&["--fn-macaq-prefill", "go"]).macaq_prefill_go());
+        assert!(!fnx(&["--fn-macaq-prefill", "go"]).macaq_prefill_wc());
     }
 
     #[test]
@@ -8852,6 +9547,81 @@ mod tests {
     /// int4 shared expert and the fused back half by their own defaults) on a tp2 boot of a pack that
     /// carries the MACaQ tier on both ranks, `mxfp4` on an MXFP4 pack or under `--fn-experts ep`; an
     /// explicit format is never re-read; the 27B default is unchanged.
+    /// TQD-B: `--fn-experts-fmt auto` on a pack carrying the tag-4 tier on both ranks (and no MACaQ
+    /// routed tier: pack v2) resolves `tqd4` under tp2 -- the MACaQ shared expert, (TQD-D) the
+    /// fused train with the tqd4 fused back half (token rows inside), no refusal; `--fn-moe-train
+    /// legacy` = the seven-launch control; a MACaQ pack resolves exactly as before (MACaQ wins where
+    /// both tiers exist); EP never resolves tqd4; the token-producer-outside form (`--fn-macaq-back
+    /// fused`) is refused by name.
+    #[test]
+    fn tqdb_the_experts_format_resolves_tqd4_by_the_pack() {
+        use super::super::exec::MoeTrain;
+        use super::super::xtp2::macaq_refusals;
+        use saber_mem::xtier::XtierFormat;
+        let tq = saber_test_scratch::ScratchDir::new("tqdb-tq");
+        let both = saber_test_scratch::ScratchDir::new("tqdb-both");
+        for r in 0..2 {
+            for (d, files) in [
+                (&tq, &["experts.tqd4.xtier"][..]),
+                (&both, &["experts.tqd4.xtier", "experts.macaq.xtier"][..]),
+            ] {
+                std::fs::create_dir_all(d.path().join(format!("rank{r}"))).unwrap();
+                for f in files {
+                    std::fs::write(d.path().join(format!("rank{r}/{f}")), b"").unwrap();
+                }
+            }
+        }
+        let tp2 = fnx(&["--fn-experts", "tp2"]);
+        assert_eq!(tp2.fn_moe_train, MoeTrain::Fused, "the default train");
+        let a = tp2.with_experts_fmt_of(tq.path());
+        assert_eq!(a.fn_experts_fmt, "tqd4");
+        assert_eq!(a.experts_fmt(), XtierFormat::TqdT4);
+        assert!(a.macaq_shared());
+        assert_eq!(a.macaq_back(), Some(true));
+        assert_eq!(a.fn_moe_train, MoeTrain::Fused);
+        assert!(
+            macaq_refusals(&a, 2).is_empty(),
+            "{:?}",
+            macaq_refusals(&a, 2)
+        );
+        assert!(!macaq_refusals(&a, 1).is_empty());
+        // MACaQ resolves exactly as before, also beside a tqd4 tier
+        let b = tp2.with_experts_fmt_of(both.path());
+        assert_eq!(b.fn_experts_fmt, "macaq");
+        assert_eq!(
+            (b.fn_moe_train, b.macaq_back()),
+            (MoeTrain::Fused, Some(true))
+        );
+        assert!(macaq_refusals(&b, 2).is_empty());
+        // EP never resolves tqd4
+        assert_eq!(
+            fnx(&[]).with_experts_fmt_of(tq.path()).fn_experts_fmt,
+            "mxfp4"
+        );
+        // the control: the seven-launch tqd4 route, no refusal
+        let c = fnx(&["--fn-experts", "tp2", "--fn-moe-train", "legacy"])
+            .with_experts_fmt_of(tq.path());
+        assert_eq!((c.fn_moe_train, c.macaq_back()), (MoeTrain::Legacy, None));
+        assert!(
+            macaq_refusals(&c, 2).is_empty(),
+            "{:?}",
+            macaq_refusals(&c, 2)
+        );
+        // the token producer outside the back half has no tqd4 form: refused by name
+        let f = fnx(&["--fn-experts", "tp2", "--fn-macaq-back", "fused"])
+            .with_experts_fmt_of(tq.path());
+        assert!(macaq_refusals(&f, 2)
+            .iter()
+            .any(|v| v.contains("token rows inside")));
+        let x = fnx(&["--fn-experts", "tp2", "--fn-experts-fmt", "tqd4"])
+            .with_experts_fmt_of(both.path());
+        assert_eq!(
+            (x.experts_fmt(), x.fn_moe_train, x.macaq_back()),
+            (XtierFormat::TqdT4, MoeTrain::Fused, Some(true))
+        );
+        assert!(fnx(&["--fn-experts-fmt", "tqd4"]).refuse_on_27b().is_err());
+    }
+
     #[test]
     fn macfn8_the_experts_format_default_follows_the_pack() {
         use saber_mem::xtier::XtierFormat;
@@ -9760,7 +10530,7 @@ mod tests {
         ])
         .resolved();
         let first = harness_tokens(&auto, &prompts);
-        let w = super::super::exec::WMAX;
+        let w = crate::flashnext::exec::wmax();
         assert_eq!(first, 35 + 128 * w + ADMIT_EXTRA);
         let ctx = pools_ctx(&auto, &prompts);
         assert_eq!(ctx, 262_144);
@@ -10329,7 +11099,7 @@ mod tests {
         );
         assert_eq!(
             emb,
-            124_160 * H * 2,
+            124_160 * geo_h() * 2,
             "the embedding half is 124,160 x 2,560 bf16"
         );
         let l2 =
@@ -10832,12 +11602,236 @@ mod tests {
         let h = fnx(&["--fn-out", "/tmp/x"]).resolved();
         assert_eq!(h.fn_mtp, FnMtp::Off);
         assert_eq!(fnx(&["--fn-mtp", "auto"]).resolved().fn_mtp, FnMtp::Auto);
+        // QW4-DFP: `--fn-spec` defaults to mtp (inert); dflash2 resolves --fn-mtp to 0, refuses an
+        // explicit depth, needs its pack, and is refused on a 27B pack like every non-default flag
+        let df2 = super::super::df2spec::SPEC_DFLASH2;
+        assert_eq!(fnx(&[]).fn_spec, super::super::df2spec::DEFAULT_FN_SPEC);
+        assert!(super::super::df2spec::check_flags(&fnx(&[])).is_ok());
+        let d = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-spec",
+            df2,
+            "--fn-draft-pack",
+            "/p",
+        ]);
+        assert_eq!(d.resolved().fn_mtp, FnMtp::Off);
+        assert!(super::super::df2spec::check_flags(&d).is_ok());
+        for bad in [
+            &["--fn-spec", df2][..],
+            &[
+                "--fn-spec",
+                df2,
+                "--fn-draft-pack",
+                "/p",
+                "--fn-mtp",
+                "auto",
+            ][..],
+            &["--fn-spec", df2, "--fn-draft-pack", "/p", "--fn-mtp", "3"][..],
+            &["--fn-draft-pack", "/p"][..],
+            &["--fn-spec", "eagle"][..],
+        ] {
+            assert!(
+                super::super::df2spec::check_flags(&fnx(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(fnx(&["--fn-spec", df2, "--fn-draft-pack", "/p"])
+            .refuse_on_27b()
+            .is_err());
+        assert!(fnx(&["--fn-spec", "mtp"]).refuse_on_27b().is_ok());
         // ... and a 27B boot is unchanged: no `--fn-*` flag (or the old default `0`) passes, any
         // MTP arm is refused
         assert!(fnx(&[]).refuse_on_27b().is_ok());
         assert!(fnx(&["--fn-mtp", "0"]).refuse_on_27b().is_ok());
         assert!(fnx(&["--fn-mtp", "auto"]).refuse_on_27b().is_err());
         assert!(fnx(&["--fn-mtp", "3"]).refuse_on_27b().is_err());
+    }
+
+    #[test]
+    fn fn183_the_live_row_tail_rides_the_conf_stop_and_keeps_auto_s_snapshot_bytes() {
+        use super::super::exec::Dims;
+        use super::super::worker::{pools_geometry, pools_rows, Pools};
+        // absent: off at the default boot (nothing moves), on under the conf stop
+        let d = fnx(&["--fn-serve", "8099"]).resolved();
+        assert!(!d.pools_tail().unwrap());
+        let a = fnx(&["--fn-serve", "8099", "--fn-conf-stop", "on"]).resolved();
+        assert!(a.pools_tail().unwrap());
+        let u = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-conf-stop",
+            "on",
+            "--fn-pools-tail",
+            "off",
+        ])
+        .resolved();
+        assert!(!u.pools_tail().unwrap());
+        // the stride stays the law's (5), the rows are AUTO_TABLE's (4)
+        let (cd, wd) = pools_geometry(&d, &[]).unwrap();
+        let (ca, wa) = pools_geometry(&a, &[]).unwrap();
+        assert_eq!((wd, wa), (4, 5));
+        assert_eq!(
+            (pools_rows(&d, wd).unwrap(), pools_rows(&a, wa).unwrap()),
+            (4, 4)
+        );
+        assert_eq!(pools_rows(&u, wa).unwrap(), 5);
+        // the ledger: the tail's pools = AUTO's snapshot rows at the stride's conv window; the
+        // uniform control holds one snapshot row a GDN layer a sequence slot more
+        let plan = |f: &FnFlags, ctx: u32, rows: u32, conv: u32| {
+            let kv = f.kv_geom(ctx);
+            Pools::plan_bytes(
+                &Dims::new(2, 0),
+                ctx,
+                f.fn_gdn_state_f32,
+                rows,
+                rows < conv,
+                u64::from(3 + conv - 1),
+                kv.is_some(),
+                kv.map_or(0, |g| g.ix_pages()),
+                f.kv_dtype(),
+                f.kv_mtp_dtype(),
+                f.pools_layout(),
+            )
+        };
+        let (pd, pa, pu) = (plan(&d, cd, 4, 4), plan(&a, ca, 4, 5), plan(&u, ca, 5, 5));
+        // exact: the regions' bytes (9 sequence slots) under each geometry
+        let dm = Dims::new(2, 0);
+        let hb = dm.hv * 128 * 128 * if d.fn_gdn_state_f32 { 4 } else { 2 };
+        let g = |conv: u64, rows: u32| {
+            super::super::seqpool::SeqGeom::new(dm.conv * conv * 2, hb, rows)
+        };
+        let n = u64::from(super::super::worker::MAX_SEQS) + 1;
+        let cs = super::super::seqpool::conv_slot(dm.conv, 7, hb, 4, true);
+        assert!(
+            cs > 7,
+            "the tail pads the conv slot off conv_l 7's rounding: {cs}"
+        );
+        assert!(
+            g(cs, 4).bytes(n) < g(7, 4).bytes(n),
+            "the padded slot is the smaller region"
+        );
+        assert_eq!(
+            pu - pa,
+            g(7, 5).bytes(n) - g(cs, 4).bytes(n),
+            "the control's extra row"
+        );
+        assert_eq!(
+            pa - pd,
+            g(cs, 4).bytes(n) - g(6, 4).bytes(n),
+            "the tail vs AUTO: conv only"
+        );
+        assert!(
+            pu - pa > 8 * (pa - pd) || pa == pd,
+            "the snapshot row dominates: {} vs {}",
+            pu - pa,
+            pa - pd
+        );
+        // the glue forms: b1 1..=5, every other bucket AUTO's 1..=4
+        let fa = glue_forms(&a, 4096, wa);
+        for b in [1u32, 2, 4, 8] {
+            let wm = fa.iter().filter(|x| x.0 == b).map(|x| x.1).max().unwrap();
+            assert_eq!(wm, if b == 1 { 5 } else { 4 }, "b{b}");
+        }
+        // refused: without the MTP verify step, under the layer layout, on a 27B pack
+        assert!(fnx(&["--fn-mtp", "0", "--fn-pools-tail", "on"])
+            .resolved()
+            .pools_tail()
+            .is_err());
+        assert!(fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-pools-tail",
+            "on",
+            "--fn-pools-layout",
+            "layer"
+        ])
+        .resolved()
+        .pools_tail()
+        .is_err());
+        assert!(fnx(&["--fn-pools-tail", "x"]).pools_tail().is_err());
+        assert!(fnx(&["--fn-pools-tail", "on"]).refuse_on_27b().is_err());
+    }
+
+    #[test]
+    fn fn182_the_conf_stop_is_an_arm_at_b1_only_and_off_by_default() {
+        // absent = off: AUTO_TABLE, no extra b1 forms
+        let d = fnx(&["--fn-serve", "8099"]).resolved();
+        assert!(!d.conf_stop().unwrap().on);
+        let law = d.mtp_law().unwrap().unwrap();
+        assert!(!law.conf_stop);
+        assert_eq!(law.widths_at(1), vec![4]);
+        // on: the b1 cap at 4 drafts, b1 widths 2..=5 pre-captured, every other bucket AUTO's
+        let a = fnx(&["--fn-serve", "8099", "--fn-conf-stop", "on"]).resolved();
+        let la = a.mtp_law().unwrap().unwrap();
+        assert!(la.conf_stop && !la.adaptive);
+        assert_eq!(la.widths_at(1), vec![2, 3, 4, 5]);
+        assert_eq!(
+            [2, 4, 8].map(|b| la.widths_at(b)),
+            [vec![3], vec![3], vec![3]]
+        );
+        assert_eq!(la.kmax(), 4);
+        assert!(la.to_string().contains("confidence stop at b1"));
+        let t = fnx(&[
+            "--fn-serve",
+            "1",
+            "--fn-conf-stop",
+            "on",
+            "--fn-conf-stop-theta",
+            "0.3",
+        ])
+        .resolved();
+        assert!((t.conf_stop().unwrap().theta - 0.3).abs() < 1e-12);
+        // an explicit table is the user's (its b1 width is the cap)
+        let x = fnx(&[
+            "--fn-serve",
+            "1",
+            "--fn-conf-stop",
+            "on",
+            "--fn-mtp-table",
+            "1:4,8:3",
+        ])
+        .resolved();
+        assert_eq!(x.mtp_law().unwrap().unwrap().widths_at(1), vec![2, 3, 4]);
+        // refused: beside the adaptive depth / the EMA cap / the conf log, at a b1 cap < 2, a
+        // fixed k, theta without the arm
+        for bad in [
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-depth",
+                "adaptive",
+            ][..],
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-dynamic",
+            ][..],
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-conf-log",
+                "/tmp/x",
+            ][..],
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-table",
+                "1:2,8:3",
+            ][..],
+            &["--fn-mtp", "3", "--fn-conf-stop", "on"][..],
+            &["--fn-serve", "1", "--fn-conf-stop-theta", "0.3"][..],
+        ] {
+            assert!(fnx(bad).resolved().mtp_law().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -10904,6 +11898,95 @@ mod tests {
         ] {
             assert!(fnx(&[a]).refuse_on_27b().is_err(), "{a} on a 27B pack");
         }
+    }
+
+    #[test]
+    fn fn181_the_prefill_chunk_pipeline_is_the_default_and_off_the_control() {
+        // FN181: no flag = the pipeline (FN178's arm, flipped); `--fn-pf-pipe off` = the control;
+        // the control is a Flash-Next flag away from its default, so a 27B pack refuses it
+        assert_eq!(DEFAULT_FN_PF_PIPE, "on");
+        assert!(pf_pipe_on(&fnx(&["--fn-serve", "8099"])));
+        assert!(pf_pipe_on(&fnx(&["--fn-pf-pipe", "on"])));
+        assert!(!pf_pipe_on(&fnx(&["--fn-pf-pipe", "off"])));
+        assert!(fnx(&[]).refuse_on_27b().is_ok());
+        assert!(fnx(&["--fn-pf-pipe", "off"]).refuse_on_27b().is_err());
+    }
+
+    /// FN-STACK2: `--fn-pick-reg off` (FN57's body) is the default and the control; `on` needs the
+    /// device pick; a 27B pack refuses the flag at any value.
+    #[test]
+    fn fnstack2_pick_reg_off_is_the_default_and_on_needs_the_device_pick() {
+        assert_eq!(DEFAULT_FN_PICK_REG, "off");
+        assert!(!fnx(&[]).pick_reg().unwrap());
+        assert!(!fnx(&["--fn-pick-reg", "off"]).pick_reg().unwrap());
+        assert!(fnx(&["--fn-pick-reg", "on"]).pick_reg().unwrap());
+        assert!(fnx(&["--fn-pick", "host", "--fn-pick-reg", "on"])
+            .pick_reg()
+            .is_err());
+        assert!(!fnx(&["--fn-pick", "host", "--fn-pick-reg", "off"])
+            .pick_reg()
+            .unwrap());
+        assert!(fnx(&["--fn-pick-reg", "on"]).refuse_on_27b().is_err());
+        assert!(fnx(&["--fn-pick-reg", "off"]).refuse_on_27b().is_err());
+        assert!(fnx(&[]).refuse_on_27b().is_ok());
+        #[derive(clap::Parser)]
+        struct C {
+            #[command(flatten)]
+            f: FnFlags,
+        }
+        assert!(<C as clap::Parser>::try_parse_from(["saber", "--fn-pick-reg", "x"]).is_err());
+    }
+
+    #[test]
+    fn fn188_the_async_drafter_rows_are_the_default_off_the_control_and_refused_where_they_do_not_apply(
+    ) {
+        // FN188: absent = the async rows (the served default, MTP auto); `off` = the control
+        assert_eq!(DEFAULT_FN_PF_MTP_ASYNC, "on");
+        let d = fnx(&["--fn-serve", "8099"]).resolved();
+        assert!(d.fn_pf_mtp_async.is_none());
+        assert!(pf_mtp_async(&d).unwrap());
+        // the default stands down without the drafter (SPEC 0 serve, the harness's SPEC 0 default)
+        assert!(!pf_mtp_async(&fnx(&["--fn-serve", "8099", "--fn-mtp", "0"]).resolved()).unwrap());
+        assert!(!pf_mtp_async(&fnx(&[]).resolved()).unwrap());
+        assert!(!pf_mtp_async(
+            &fnx(&["--fn-serve", "8099", "--fn-pf-mtp-async", "off"]).resolved()
+        )
+        .unwrap());
+        assert!(
+            pf_mtp_async(&fnx(&["--fn-serve", "8099", "--fn-pf-mtp-async", "on"]).resolved())
+                .unwrap()
+        );
+        // refused without the drafter (SPEC 0) and on a 27B pack (given at all)
+        assert!(pf_mtp_async(
+            &fnx(&[
+                "--fn-serve",
+                "8099",
+                "--fn-mtp",
+                "0",
+                "--fn-pf-mtp-async",
+                "on"
+            ])
+            .resolved()
+        )
+        .is_err());
+        // a 27B pack: a bare boot boots, an explicit `on` is refused (FN188's form; `off` is the
+        // 27B's own behaviour and passes)
+        assert!(fnx(&[]).refuse_on_27b().is_ok());
+        assert!(fnx(&["--fn-pf-mtp-async", "on"]).refuse_on_27b().is_err());
+        assert!(fnx(&["--fn-pf-mtp-async", "off"]).refuse_on_27b().is_ok());
+        // a value outside on | off is a parse error
+        #[derive(clap::Parser)]
+        struct C {
+            #[command(flatten)]
+            f: FnFlags,
+        }
+        assert!(<C as clap::Parser>::try_parse_from(["saber", "--fn-pf-mtp-async", "x"]).is_err());
+        // the ring law: piece j uses slot j % 4 and waits for piece j - 4 (none before)
+        use super::super::worker::pf187_slot;
+        assert_eq!(pf187_slot(0), (0, None));
+        assert_eq!(pf187_slot(3), (3, None));
+        assert_eq!(pf187_slot(4), (0, Some(0)));
+        assert_eq!(pf187_slot(17), (1, Some(13)));
     }
 
     #[test]

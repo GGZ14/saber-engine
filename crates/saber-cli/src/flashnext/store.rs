@@ -139,6 +139,23 @@ pub struct PackRecs {
     /// ranks' identity records' bytes, rank 0's then rank 1's = row `t` at `t x 5,120`), read once
     /// at boot; [`embed_rows`] copies from it instead of a page-cache read of the checkpoint file.
     emb_ram: EmbRam,
+    /// FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ container's int8row embedding in host RAM
+    /// (`u` [V][H] + fp16 scale [V]); [`embed_rows`] dequantizes a row on the gather.
+    emb_i8: EmbI8,
+}
+
+/// FITQ-I4: the int8row embedding table (its `Debug` prints the size, never the bytes).
+#[derive(Default)]
+pub struct EmbI8(std::sync::OnceLock<(Vec<u8>, Vec<u16>)>);
+
+impl std::fmt::Debug for EmbI8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "EmbI8({:?} B)",
+            self.0.get().map(|(u, s)| u.len() + 2 * s.len())
+        )
+    }
 }
 
 /// FN121: the host-RAM embedding table (its `Debug` prints the size, never the bytes).
@@ -153,8 +170,12 @@ impl std::fmt::Debug for EmbRam {
 
 /// The embedding table's rows a rank's identity record holds (the vocab half).
 pub const EMBED_HALF: u32 = 124_160;
-/// One embedding row's bytes (2,560 bf16).
-pub const EMBED_ROW_BYTES: u64 = 5120;
+/// QW4-WP6: one embedding row's bytes at the boot hidden (was the const `EMBED_ROW_BYTES` 5,120 =
+/// Flash-Next's 2,560 bf16; 4,096 at Qwen4's 2,048).
+#[must_use]
+pub fn embed_row_bytes() -> u64 {
+    super::exec::geo_h() * 2
+}
 
 impl PackRecs {
     pub fn open(dir: &Path, ckpt_dir: &Path) -> anyhow::Result<PackRecs> {
@@ -216,6 +237,7 @@ impl PackRecs {
             ranks,
             shared,
             emb_ram: EmbRam::default(),
+            emb_i8: EmbI8::default(),
         })
     }
 
@@ -225,7 +247,7 @@ impl PackRecs {
         if let Some(t) = self.emb_ram.0.get() {
             return Ok(t.len() as u64);
         }
-        let half = u64::from(EMBED_HALF) * EMBED_ROW_BYTES;
+        let half = u64::from(EMBED_HALF) * embed_row_bytes();
         let mut t = vec![0u8; (2 * half) as usize];
         for r in 0..2u32 {
             let (f, off, len) = self.extent(r, "model.language_model.embed_tokens.weight")?;
@@ -243,7 +265,7 @@ impl PackRecs {
             .chain([0, EMBED_HALF - 1, EMBED_HALF, vocab - 1])
             .collect();
         let want = embed_rows(self, &ids)?;
-        let rb = EMBED_ROW_BYTES as usize;
+        let rb = embed_row_bytes() as usize;
         for (i, &id) in ids.iter().enumerate() {
             ensure!(
                 t[id as usize * rb..(id as usize + 1) * rb] == want[i * rb..(i + 1) * rb],
@@ -255,6 +277,47 @@ impl PackRecs {
             .0
             .set(t)
             .map_err(|_| anyhow::anyhow!("FN121: the RAM embedding table was set twice"))?;
+        Ok(n)
+    }
+
+    /// FITQ-I4 (`--fn-ple-fmt int8row`): read the FITQ container's int8row embedding (named by
+    /// `ple/ple_index.json`'s `sources.fitq_int8row.embedding`: file, u8_offset, scale_offset, rows,
+    /// dim) into host RAM. Returns the bytes held. The container's hashes were checked at import.
+    pub fn embed_int8row_to_ram(&self, ple_index: &Path) -> anyhow::Result<u64> {
+        if let Some((u, sc)) = self.emb_i8.0.get() {
+            return Ok((u.len() + 2 * sc.len()) as u64);
+        }
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(ple_index)?)?;
+        let e = &v["sources"]["fitq_int8row"]["embedding"];
+        let file = PathBuf::from(e["file"].as_str().context("fitq_int8row.embedding.file")?);
+        let num = |k: &str| {
+            e[k].as_u64()
+                .with_context(|| format!("fitq_int8row.embedding.{k}"))
+        };
+        let (rows, dim) = (num("rows")?, num("dim")?);
+        ensure!(
+            rows == u64::from(2 * EMBED_HALF) && dim * 2 == embed_row_bytes(),
+            "FITQ-I4: int8row embedding [{rows}, {dim}] is not the boot's [{}, {}]",
+            2 * EMBED_HALF,
+            embed_row_bytes() / 2
+        );
+        let fh = File::open(&file).with_context(|| file.display().to_string())?;
+        let mut u = vec![0u8; (rows * dim) as usize];
+        let off = num("u8_offset")?;
+        for (k, c) in u.chunks_mut(64 << 20).enumerate() {
+            fh.read_exact_at(c, off + (k as u64) * (64 << 20))?;
+        }
+        let mut sb = vec![0u8; (rows * 2) as usize];
+        fh.read_exact_at(&mut sb, num("scale_offset")?)?;
+        let sc: Vec<u16> = sb
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let n = (u.len() + 2 * sc.len()) as u64;
+        self.emb_i8
+            .0
+            .set((u, sc))
+            .map_err(|_| anyhow::anyhow!("FITQ-I4: the int8row embedding was set twice"))?;
         Ok(n)
     }
 
@@ -325,17 +388,45 @@ impl PackRecs {
 /// (`rank0` rows 0..124,160, `rank1` the rest), bf16 `[T, 2560]`. The embedding is a HOST gather
 /// at prefill (a copy, not a launch).
 pub fn embed_rows(p: &PackRecs, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
+    let mut out = vec![0u8; ids.len() * embed_row_bytes() as usize];
+    embed_rows_into(p, ids, &mut out)?;
+    Ok(out)
+}
+
+/// [`embed_rows`] into `out` (`ids.len()` rows of [`embed_row_bytes`]; FN187: a pinned ring slot).
+pub fn embed_rows_into(p: &PackRecs, ids: &[u32], out: &mut [u8]) -> anyhow::Result<()> {
     const HALF: u32 = EMBED_HALF;
-    const RB: u64 = EMBED_ROW_BYTES;
+    #[allow(non_snake_case)]
+    let RB: u64 = embed_row_bytes();
+    ensure!(
+        out.len() == ids.len() * RB as usize,
+        "embedding rows: {} B for {} rows",
+        out.len(),
+        ids.len()
+    );
+    // FITQ-I4 (`--fn-ple-fmt int8row`): one fp16 multiply a row into bf16
+    if let Some((u, sc)) = p.emb_i8.0.get() {
+        let rb = RB as usize;
+        let d = rb / 2;
+        for (i, &id) in ids.iter().enumerate() {
+            ensure!(id < 2 * HALF, "token {id} outside the vocab");
+            let id = id as usize;
+            saber_mem::ple_tier::dequant_int8row(
+                &u[id * d..(id + 1) * d],
+                sc[id],
+                &mut out[i * rb..(i + 1) * rb],
+            );
+        }
+        return Ok(());
+    }
     // FN121 (`--fn-ple-prefetch embed`): the same bytes from the host-RAM table
     if let Some(t) = p.emb_ram.0.get() {
         let rb = RB as usize;
-        let mut out = vec![0u8; ids.len() * rb];
         for (i, &id) in ids.iter().enumerate() {
             ensure!(id < 2 * HALF, "token {id} outside the vocab");
             out[i * rb..(i + 1) * rb].copy_from_slice(&t[id as usize * rb..(id as usize + 1) * rb]);
         }
-        return Ok(out);
+        return Ok(());
     }
     let mut ext = Vec::new();
     for r in 0..2 {
@@ -343,7 +434,6 @@ pub fn embed_rows(p: &PackRecs, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
         ensure!(len == u64::from(HALF) * RB, "embed record rank{r}: {len} B");
         ext.push((File::open(&f)?, off));
     }
-    let mut out = vec![0u8; ids.len() * RB as usize];
     for (i, &t) in ids.iter().enumerate() {
         let (r, row) = if t < HALF { (0, t) } else { (1, t - HALF) };
         ensure!(row < HALF, "token {t} outside the vocab");
@@ -352,5 +442,5 @@ pub fn embed_rows(p: &PackRecs, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
             ext[r].1 + u64::from(row) * RB,
         )?;
     }
-    Ok(out)
+    Ok(())
 }

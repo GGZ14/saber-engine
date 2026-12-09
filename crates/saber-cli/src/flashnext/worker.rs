@@ -34,18 +34,18 @@ use serde_json::{json, Value};
 
 use super::dev::{ArPair, ArRules, ArState, RankDev};
 use super::exec::{
-    emit_layer, emit_post3, emit_post3_opt, ChunkConsts, Ctl, Dims, Emitter, HcW, LayerIn,
-    LayerState, LayerW, MtpW, PadLaw, Reduce, Resident, H, PLE_HIST, RING, VOCAB, W,
+    emit_layer, emit_post3, emit_post3_opt, geo_h, geo_w, ChunkConsts, Ctl, Dims, Emitter, HcW,
+    LayerIn, LayerState, LayerW, MtpW, PadLaw, Reduce, Resident, VOCAB,
 };
-use super::kern::{Arena, ArenaSizes, Arg, Seed, PLUGINS};
+use super::kern::{Arena, ArenaSizes, Arg, Seed};
 use super::model::{self, Owned, Src, P};
-use super::plan::{self, LAYERS};
+use super::plan::{self, geo_layers};
 use super::run::{
     bf16_to_f32, consts, d2h_in, rope_table, warm, Boot, Cap, Demand, FnFlags, Prompt, TierRank,
-    MAX_ROWS, ROPE_POS_MAX,
+    MAX_ROWS,
 };
 use super::serve::{self, Cmd, Job as SrvJob};
-use super::store::{embed_rows, Ckpt, PackRecs};
+use super::store::{embed_rows, embed_rows_into, Ckpt, PackRecs};
 
 #[path = "pcache.rs"]
 mod pcache;
@@ -90,7 +90,14 @@ pub(super) struct Pools {
     nbs: u32,
     /// FN15b: GDN state snapshots per sequence in pool 0 (1 at SPEC 0; `k + 1` under `--fn-mtp k`:
     /// one per verify row, the 27B's law) -- sequence `s`'s snapshot `t` is slot `1 + s * pool_w + t`.
+    /// FN183: the step tables' STRIDE (the law's widest width); the rows a region holds are `rows`.
     pool_w: u32,
+    /// FN183: snapshot rows a sequence holds (`pool_w`, or `pool_w - 1` under the live-row tail:
+    /// the widest row's snapshot is the sequence's live row, `tail`).
+    rows: u32,
+    /// FN183 `--fn-pools-tail on`: table entry `rows` of a sequence = its live row (the batch base
+    /// one row lower, every GDN index + 1).
+    tail: bool,
     /// FN45b2: the tiered KV (None = the flat pools: `kv[l]` per layer).
     pub(super) kvt: super::kvwire::KvCell,
     /// FN51: the index store is PAGED (`kvwire::IxPool`: `comp[l]` = one pool of pages, the step
@@ -110,6 +117,7 @@ impl Pools {
         max_ctx: u32,
         state_f32: bool,
         pool_w: u32,
+        rows: u32,
         conv_l: u64,
         kv_tier: bool,
         ix_pages: u32,
@@ -117,6 +125,19 @@ impl Pools {
         kv_mtp_dt: saber_mem::kv_tier::KvDtype,
         layout: super::seqpool::PoolsLayout,
     ) -> anyhow::Result<Pools> {
+        // FN183: the tail holds one row fewer than the stride (the live row is the last)
+        ensure!(
+            rows == pool_w || (rows + 1 == pool_w && layout == super::seqpool::PoolsLayout::Seq),
+            "the pools' snapshot rows {rows} vs the stride {pool_w} (the tail: pool_w - 1, seq)"
+        );
+        let tail = rows < pool_w;
+        let conv_l = super::seqpool::conv_slot(
+            dm.conv,
+            conv_l,
+            dm.hv * 128 * 128 * if state_f32 { 4 } else { 2 },
+            rows,
+            tail,
+        );
         // MAX_SEQS sequences + the spare slot (the serve plane's swap)
         let n = u64::from(MAX_SEQS) + 1;
         let nbs = max_ctx.div_ceil(16) + 1;
@@ -127,7 +148,7 @@ impl Pools {
         let kvb = u64::from(nbs) * dm.nkv * 16 * 512 * kv_dt.elem_bytes();
         // FN68d: the MTP layer's pool at its own dtype
         let kvb_mtp = u64::from(nbs) * dm.nkv * 16 * 512 * kv_mtp_dt.elem_bytes();
-        let pb = PLE_HIST * W * 2;
+        let pb = crate::flashnext::exec::ple_hist() * dm.w * 2;
         let mut bufs = Vec::new();
         let mut take = |b: u64| -> anyhow::Result<u64> {
             let d = hip.malloc(b.max(256))?;
@@ -138,7 +159,7 @@ impl Pools {
         // FN96: the sequence-major regions (one allocation: lead + n regions)
         let sg = match layout {
             super::seqpool::PoolsLayout::Seq => {
-                let g = super::seqpool::SeqGeom::new(cb, hb, pool_w);
+                let g = super::seqpool::SeqGeom::new(cb, hb, rows);
                 let a = take(g.bytes(n))?;
                 let r0 = a + g.lead;
                 Some((g, r0))
@@ -154,14 +175,20 @@ impl Pools {
             vec![0; 49],
         );
         // index 48: the MTP layer's own KV pages + indexer ring / store (FN15; a QSA layer)
-        for l in 0..=LAYERS as usize {
-            if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+        for l in 0..=geo_layers() as usize {
+            if l == geo_layers() as usize || plan::kind(l as u32) == LayerKind::Qsa {
                 // FN45b2: under the tier the pages live in its slabs (`attach_kv` sets the base)
                 if !kv_tier {
-                    kv[l] = take(n * if l == LAYERS as usize { kvb_mtp } else { kvb })?;
+                    kv[l] = take(
+                        n * if l == geo_layers() as usize {
+                            kvb_mtp
+                        } else {
+                            kvb
+                        },
+                    )?;
                 }
-                ring[l] = take(n * RING * 256)?;
-                ringp[l] = take(n * RING * 24)?;
+                ring[l] = take(n * crate::flashnext::exec::ring() * 256)?;
+                ringp[l] = take(n * crate::flashnext::exec::ring() * 24)?;
                 // FN51: the paged store = `ix_pages` + the pad page (the identity: 9 x the context)
                 comp[l] = take(if ix_pages > 0 {
                     u64::from(ix_pages + 1) * 4 * 256
@@ -175,7 +202,7 @@ impl Pools {
                 g[l] = [r0 + o[2] - hb, r0 + o[1] - hb];
             } else {
                 conv[l] = take((n + 1) * cb)?;
-                g[l] = [take((1 + n * u64::from(pool_w)) * hb)?, take((n + 1) * hb)?];
+                g[l] = [take((1 + n * u64::from(rows)) * hb)?, take((n + 1) * hb)?];
             }
         }
         let ple = [take(n * pb)?, take(n * pb)?];
@@ -196,6 +223,8 @@ impl Pools {
             pb,
             nbs,
             pool_w,
+            rows,
+            tail,
             kvt: None,
             ix_paged: ix_pages > 0,
             kv_dt,
@@ -229,10 +258,10 @@ impl Pools {
             }
             None => k.base(),
         };
-        for l in 0..=LAYERS as usize {
-            if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+        for l in 0..=geo_layers() as usize {
+            if l == geo_layers() as usize || plan::kind(l as u32) == LayerKind::Qsa {
                 ensure!(self.kv[l] == 0, "a flat KV pool beside the tier");
-                self.kv[l] = if l == LAYERS as usize {
+                self.kv[l] = if l == geo_layers() as usize {
                     mtp_base
                 } else {
                     k.base()
@@ -267,13 +296,13 @@ impl Pools {
             ));
             return Ok(out);
         }
-        for l in 0..LAYERS as usize {
+        for l in 0..geo_layers() as usize {
             if plan::kind(l as u32) == LayerKind::Qsa {
                 continue;
             }
             // slot 0 = the null slot; sequence s from slot s + 1 (pool 0: 1 + s x pool_w)
             for (base, sb, first) in [
-                (self.g[l][0], u64::from(self.pool_w) * self.hb, self.hb),
+                (self.g[l][0], u64::from(self.rows) * self.hb, self.hb),
                 (self.g[l][1], self.hb, self.hb),
                 (self.conv[l], self.cb, self.cb),
             ] {
@@ -300,7 +329,7 @@ impl Pools {
     /// FN68d: layer `l`'s flat KV pool bytes a slot (the MTP layer, 48, at its own dtype; 0
     /// under the tier).
     pub(super) fn kvb_of(&self, l: usize) -> u64 {
-        if l == LAYERS as usize {
+        if l == geo_layers() as usize {
             self.kvb_mtp
         } else {
             self.kvb
@@ -313,7 +342,8 @@ impl Pools {
         dm: &Dims,
         max_ctx: u32,
         state_f32: bool,
-        pool_w: u32,
+        rows: u32,
+        tail: bool,
         conv_l: u64,
         kv_tier: bool,
         ix_pages: u32,
@@ -324,18 +354,20 @@ impl Pools {
         let n = u64::from(MAX_SEQS) + 1;
         let nbs = u64::from(max_ctx.div_ceil(16) + 1);
         let sb = if state_f32 { 4 } else { 2 };
+        // FN183: the conv rows' slot (padded under the tail; `Pools::new`'s law)
+        let conv_l = super::seqpool::conv_slot(dm.conv, conv_l, dm.hv * 128 * 128 * sb, rows, tail);
         let cb = dm.conv * conv_l * 2;
         let hb = dm.hv * 128 * 128 * sb;
         let kvb = nbs * dm.nkv * 16 * 512 * kv_dt.elem_bytes();
         let kvb_mtp = nbs * dm.nkv * 16 * 512 * kv_mtp_dt.elem_bytes();
-        let pb = PLE_HIST * W * 2;
+        let pb = crate::flashnext::exec::ple_hist() * dm.w * 2;
         let t = |b: u64| b.max(256);
         let mut sum = 0;
-        for l in 0..=LAYERS as usize {
-            if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+        for l in 0..=geo_layers() as usize {
+            if l == geo_layers() as usize || plan::kind(l as u32) == LayerKind::Qsa {
                 let kvp = if kv_tier {
                     0
-                } else if l == LAYERS as usize {
+                } else if l == geo_layers() as usize {
                     t(n * kvb_mtp)
                 } else {
                     t(n * kvb)
@@ -345,13 +377,16 @@ impl Pools {
                 } else {
                     n * nbs * 4 * 256
                 };
-                sum += kvp + t(n * RING * 256) + t(n * RING * 24) + t(ix);
+                sum += kvp
+                    + t(n * crate::flashnext::exec::ring() * 256)
+                    + t(n * crate::flashnext::exec::ring() * 24)
+                    + t(ix);
             } else if layout == super::seqpool::PoolsLayout::Layer {
-                sum += t((n + 1) * cb) + t((1 + n * u64::from(pool_w)) * hb) + t((n + 1) * hb);
+                sum += t((n + 1) * cb) + t((1 + n * u64::from(rows)) * hb) + t((n + 1) * hb);
             }
         }
         if layout == super::seqpool::PoolsLayout::Seq {
-            sum += t(super::seqpool::SeqGeom::new(cb, hb, pool_w).bytes(n));
+            sum += t(super::seqpool::SeqGeom::new(cb, hb, rows).bytes(n));
         }
         sum + 2 * t(n * pb)
     }
@@ -362,18 +397,18 @@ impl Pools {
         let gdn = |x: usize| -> Option<u64> {
             self.sg
                 .as_ref()
-                .filter(|_| l < LAYERS as usize && plan::kind(l as u32) != LayerKind::Qsa)
+                .filter(|_| l < geo_layers() as usize && plan::kind(l as u32) != LayerKind::Qsa)
                 .map(|(g, r0)| r0 + s * g.s + g.off[l][x])
         };
         LayerState {
             cst: gdn(0).unwrap_or(self.conv[l] + (s + 1) * self.cb),
             h: [
-                gdn(2).unwrap_or(self.g[l][0] + (1 + s * u64::from(self.pool_w)) * self.hb),
+                gdn(2).unwrap_or(self.g[l][0] + (1 + s * u64::from(self.rows)) * self.hb),
                 gdn(1).unwrap_or(self.g[l][1] + (s + 1) * self.hb),
             ],
             kv: self.kv[l] + s * self.kvb_of(l),
-            ring: self.ring[l] + s * RING * 256,
-            ringp: self.ringp[l] + s * RING * 24,
+            ring: self.ring[l] + s * crate::flashnext::exec::ring() * 256,
+            ringp: self.ringp[l] + s * crate::flashnext::exec::ring() * 24,
             // FN51: a paged store's sequence view is the pool (its `bt` row addresses the pages)
             comp: if self.ix_paged {
                 self.comp[l]
@@ -384,10 +419,15 @@ impl Pools {
         }
     }
     /// The decode view: every pool at its base (the step's tables index slot `s`); PLE parity `p`.
+    /// FN183: under the tail the snapshot base is one row lower (index 1 + s x G = sequence s's
+    /// live row, 2 + s x G + t its snapshot t; [`super::exec::PadLaw::tail`]).
     fn batch(&self, l: usize, p: usize) -> LayerState {
         LayerState {
             cst: self.conv[l],
-            h: [self.g[l][0], self.g[l][1]],
+            h: [
+                self.g[l][0] - if self.tail { self.hb } else { 0 },
+                self.g[l][1],
+            ],
             kv: self.kv[l],
             ring: self.ring[l],
             ringp: self.ringp[l],
@@ -402,14 +442,14 @@ impl Pools {
             // step (no page is read before a step wrote it: the attention reads < ctx)
             k.borrow_mut().start(s, 0)?;
         }
-        for l in 0..=LAYERS as usize {
+        for l in 0..=geo_layers() as usize {
             let v = self.seq(s, l);
             let spans: Vec<(u64, u64)> =
-                if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+                if l == geo_layers() as usize || plan::kind(l as u32) == LayerKind::Qsa {
                     vec![
                         (v.kv, self.kvb_of(l)),
-                        (v.ring, RING * 256),
-                        (v.ringp, RING * 24),
+                        (v.ring, crate::flashnext::exec::ring() * 256),
+                        (v.ringp, crate::flashnext::exec::ring() * 24),
                         (
                             v.comp,
                             if self.ix_paged {
@@ -422,7 +462,7 @@ impl Pools {
                 } else {
                     vec![
                         (v.cst, self.cb),
-                        (v.h[0], u64::from(self.pool_w) * self.hb),
+                        (v.h[0], u64::from(self.rows) * self.hb),
                         (v.h[1], self.hb),
                     ]
                 };
@@ -480,7 +520,7 @@ impl Pools {
         want: usize,
     ) -> anyhow::Result<()> {
         if gdn_at == 1 {
-            for l in 0..LAYERS as usize {
+            for l in 0..geo_layers() as usize {
                 if plan::kind(l as u32) != LayerKind::Qsa {
                     let v = self.seq(s, l);
                     self.copy(hip, dev, v.h[0], v.h[1], self.hb)?;
@@ -505,7 +545,7 @@ impl Pools {
         want: usize,
     ) -> anyhow::Result<()> {
         if gdn_at != want {
-            for l in 0..LAYERS as usize {
+            for l in 0..geo_layers() as usize {
                 if plan::kind(l as u32) != LayerKind::Qsa {
                     let v = self.seq(s, l);
                     self.copy(hip, dev, v.h[want], v.h[gdn_at], self.hb)?;
@@ -747,6 +787,8 @@ pub(super) struct Rank<'h, 'x> {
     last_lg: u64,
     /// FN15: the MTP drafter (`--fn-mtp K`), its buffers and per-slot first drafts.
     mtp: Option<MtpRank>,
+    /// QW4-DFP-A3: the DFlash2 drafter (`--fn-spec dflash2`, rank 0 only).
+    df2: Option<super::df2::Df2Rank<'h>>,
     /// FN15b: `--fn-tap-mtp` (the ref arm dumps the MTP pass's per-op taps).
     tap_mtp: bool,
     /// FN17: `--fn-pad-control` -- the pre-FN17 pad law (pad row `i` at pool slot `i`).
@@ -807,6 +849,8 @@ pub(super) struct Rank<'h, 'x> {
     hand: Option<super::hand::HandRt>,
     /// FN119 (`--fn-device-step ahead`): the issue-ahead's buffers, counters and step in flight.
     ahead: Option<super::dstep::AheadRt>,
+    /// FN182 (`--fn-conf-stop on`): the b1 confidence stop's read-back slots, round and counters.
+    cstop: Option<CStopRt>,
     /// FN119 (`ahead`): the next `mtp_gather` (the round's pass 1) runs on the card from the walk's
     /// result block (out address, verify width, sequences).
     ahead_gather: Option<(u64, u32, u32)>,
@@ -825,6 +869,9 @@ pub(super) struct Rank<'h, 'x> {
     /// front's pieces (the which-path counters).
     f116_kv: u64,
     f116_front: u64,
+    /// FN178 (`--fn-pf-pipe on`): the command's lookahead, the prefetched next-chunk rows, the
+    /// which-path counters.
+    pf178: Pf178,
     /// FN119e (`--fn-first-step chunk`): the caller asks `prefill` to stage the K-side front under
     /// the last chunk and issue it after the pick (`front_want`); it ran (`front_done`, taken by
     /// `Cmd::First`); the chunk's last logits row's backup read (the dense fallback reads it).
@@ -877,13 +924,16 @@ pub(super) struct DevPick {
     rows: u64,
     checked: u64,
     differ: u64,
+    /// FN-STACK2 (`--fn-pick-reg on`): the body is the register-resident twin
+    /// (`flashnext_pick2::fn_pick_top64_bf16_r`, 1,024 threads a row) instead of FN57's.
+    reg: bool,
 }
 
 /// FN57: the bytes of the `fn.pick` class: the device pick's rows, or a 256 B stub (host pick).
 #[must_use]
 pub fn pick_class_bytes(device: bool) -> u64 {
     if device {
-        u64::from(MAX_SEQS) * u64::from(super::exec::WMAX) * 512
+        u64::from(MAX_SEQS) * u64::from(crate::flashnext::exec::wmax()) * 512
     } else {
         256
     }
@@ -945,7 +995,7 @@ fn ple_late(
     if late.is_empty() {
         return Ok((0, 0));
     }
-    let rb = (H * 2) as usize;
+    let rb = (geo_h() * 2) as usize;
     let ids: Vec<u64> = late.iter().flat_map(|(_, p)| p.iter().copied()).collect();
     ensure!(
         late.iter().all(|(_, p)| p.len() == late[0].1.len()),
@@ -1038,7 +1088,7 @@ pub(super) fn ple_pregather<'a>(
     lives: impl Iterator<Item = &'a mut Live>,
 ) -> anyhow::Result<(f64, u64, u64, u64)> {
     let t = Instant::now();
-    let rb = (H * 2) as usize;
+    let rb = (geo_h() * 2) as usize;
     let mut who: Vec<&'a mut Live> = Vec::new();
     let mut ids: Vec<u64> = Vec::new();
     for lv in lives {
@@ -1074,6 +1124,8 @@ impl Rank<'_, '_> {
             pad: (!self.pad_ctl).then_some(SPARE),
             // FN96: the sequence-major pools' index law
             idx: self.pools.idx_law(),
+            // FN183: the live-row tail
+            tail: self.pools.tail.then_some(self.pools.rows),
         }
     }
 }
@@ -1119,6 +1171,96 @@ pub(super) struct MtpRank {
     /// carry regions into the tail the next narrow step lends to the expert tier (the 262k
     /// fault). `--fn-control mtp-wide-capture` = the pre-FN51d law (the negative control).
     lend: bool,
+    /// FN187 (`--fn-pf-mtp-async on`): the drafter's prefill rows without a host sync a piece.
+    pf187: Option<Pf187>,
+}
+
+/// FN187: ring slots (a slot is refilled only after the piece that used it `PF187_SLOTS` pieces
+/// back ended) and each slot's two areas: a piece's embedding rows, then its tables.
+const PF187_SLOTS: usize = 4;
+fn pf187_emb() -> usize {
+    MTP_PIECE as usize * geo_h() as usize * 2
+}
+const PF187_TABLES: usize = 1 << 20;
+pub(super) fn pf187_slot_bytes() -> usize {
+    pf187_emb() + PF187_TABLES
+}
+
+/// FN187 (`--fn-pf-mtp-async on`): the pinned ring the drafter's prefill pieces stage through, the
+/// deferred pass events (read once, at the end of the rows) and the which-path counters.
+pub(super) struct Pf187 {
+    ring: saber_hip::PinnedBuf,
+    /// The pieces of the running `mtp_rows` call (pass_done pushes here while `active`).
+    defer: Vec<(saber_hip::Event, saber_hip::Event)>,
+    active: bool,
+    calls: u64,
+    pieces: u64,
+    ring_waits: u64,
+    ring_wait_ms: f64,
+    end_wait_ms: f64,
+    img_calls: u64,
+}
+
+impl Pf187 {
+    fn line(&self, rank: u32, guard: u64) -> String {
+        format!(
+            "fnpfmtp187 rank{rank}: ASYNC drafter rows -- calls {} pieces {} (ring {} x {} B pinned) ring waits {} ({:.1} ms) end waits {:.1} ms; image calls {} (rows staged up front); mirror guard syncs {guard}",
+            self.calls,
+            self.pieces,
+            PF187_SLOTS,
+            pf187_slot_bytes(),
+            self.ring_waits,
+            self.ring_wait_ms,
+            self.end_wait_ms,
+            self.img_calls
+        )
+    }
+}
+
+/// FN187: the ring slot of the call's piece `j` and the piece whose end it must wait first.
+#[must_use]
+pub(super) fn pf187_slot(j: usize) -> (usize, Option<usize>) {
+    (j % PF187_SLOTS, j.checked_sub(PF187_SLOTS))
+}
+
+/// FN187: the end line (None without the arm).
+fn pf187_line(rk: &Rank<'_, '_>) -> Option<String> {
+    let pf = rk.mtp.as_ref()?.pf187.as_ref()?;
+    let g = rk
+        .pools
+        .kvt
+        .as_ref()
+        .map_or(0, |k| k.borrow().guard_syncs_all());
+    Some(pf.line(rk.rank, g))
+}
+
+/// FN187: copy `b` into the ring at `*at` (< `end`) and send it async to `dst` + `off` on `stream`.
+#[allow(clippy::too_many_arguments)]
+fn pf187_put(
+    hip: &HipThread,
+    stream: &saber_hip::Stream,
+    pf: &mut Pf187,
+    at: &mut usize,
+    end: usize,
+    dst: &DevicePtr,
+    off: u64,
+    b: &[u8],
+) -> anyhow::Result<()> {
+    ensure!(
+        *at + b.len() <= end,
+        "FN187: a piece's staging ({} B at {}) past its ring slot's end {end}",
+        b.len(),
+        *at
+    );
+    pf.ring.as_mut_slice()[*at..*at + b.len()].copy_from_slice(b);
+    hip.memcpy_h2d_at(
+        dst,
+        off,
+        pf.ring.slice(*at, b.len()).context("FN187: the ring")?,
+        stream,
+    )?;
+    *at += b.len().div_ceil(4096) * 4096;
+    Ok(())
 }
 
 /// FN22: the drafter's device-side chain on one rank (`flashnext_draft.hip`, `saber_kernels::fn22`).
@@ -1176,6 +1318,20 @@ pub(super) struct ConfLog {
     /// round's top-1 ids (dropped).
     skipped: u64,
     mismatched: u64,
+    /// FN174 (conf-log v2): the last round's candidates, both ranks merged: `[pass][row]` =
+    /// (global id, exact rescored score) -- the drafted token is looked up here at the step.
+    cand: Vec<Vec<Vec<(u32, f32)>>>,
+    /// FN174: the coupled rows the NEXT round's inputs carry (`[base lo, base hi, pass 1's output
+    /// position, 1 / T bits, top_k]` a chain row, [`conf_couple`]); taken by the round's pass 1.
+    pend: Option<Vec<[u32; 5]>>,
+    /// FN174: the current round's coupled rows (empty = every row greedy).
+    cpl: Vec<[u32; 5]>,
+    /// FN174: coupled rows written, coupled rows dropped (a fed draft not among the round's
+    /// candidates), coupled positions whose host race winner is not the fed draft (the card's
+    /// fast log vs the host's: recorded, not dropped).
+    coupled: u64,
+    cmiss: u64,
+    twin: u64,
 }
 
 impl ConfLog {
@@ -1192,6 +1348,12 @@ impl ConfLog {
             round: Vec::new(),
             skipped: 0,
             mismatched: 0,
+            cand: Vec::new(),
+            pend: None,
+            cpl: Vec::new(),
+            coupled: 0,
+            cmiss: 0,
+            twin: 0,
         })
     }
 }
@@ -1213,6 +1375,8 @@ fn conf_pass(rk: &mut Rank<'_, '_>, n: usize, first: bool) -> anyhow::Result<()>
     let cb = d2h_in(&rk.dev, &rk.dev.arena, l.cand, r * k * 4)?;
     let sb = d2h_in(&rk.dev, &rk.dev.arena, l.sc, r * ldc * 2)?;
     let mut mine = Vec::with_capacity(n * 20);
+    // FN174: the rank's candidates (global id, score) a row, exchanged after the summaries
+    let mut mc = Vec::with_capacity(n * k * 8);
     for i in 0..n {
         let (mut m1, mut m2, mut id1) = (f32::NEG_INFINITY, f32::NEG_INFINITY, 0u32);
         let sc: Vec<f32> = (0..k)
@@ -1224,6 +1388,8 @@ fn conf_pass(rk: &mut Rank<'_, '_>, n: usize, first: bool) -> anyhow::Result<()>
         for (j, &v) in sc.iter().enumerate() {
             let o = (i * k + j) * 4;
             let c = u32::from_le_bytes([cb[o], cb[o + 1], cb[o + 2], cb[o + 3]]);
+            mc.extend_from_slice(&(c + rk.rank * half).to_le_bytes());
+            mc.extend_from_slice(&v.to_le_bytes());
             if v > m1 {
                 m2 = m1;
                 m1 = v;
@@ -1277,6 +1443,30 @@ fn conf_pass(rk: &mut Rank<'_, '_>, n: usize, first: bool) -> anyhow::Result<()>
         let p = (f64::from(hi.1) - lse).exp() as f32;
         rows.push((hi.0, p, hi.1 - t2, (lse - mean) as f32));
     }
+    let tc = rk.peer.exchange().xchg_bytes("fn174.cand", &mc)?;
+    ensure!(
+        tc.len() == mc.len(),
+        "FN174: the peer's candidate frame differs in size"
+    );
+    let (c0, c1) = if rk.rank == 0 { (&mc, &tc) } else { (&tc, &mc) };
+    let pick = |b: &[u8], i: usize| -> Vec<(u32, f32)> {
+        (0..k)
+            .map(|j| {
+                let o = (i * k + j) * 8;
+                (
+                    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]),
+                    f32::from_le_bytes([b[o + 4], b[o + 5], b[o + 6], b[o + 7]]),
+                )
+            })
+            .collect()
+    };
+    let cands: Vec<Vec<(u32, f32)>> = (0..n)
+        .map(|i| {
+            let mut v = pick(c0, i);
+            v.extend(pick(c1, i));
+            v
+        })
+        .collect();
     let cl = rk
         .mtp
         .as_mut()
@@ -1285,9 +1475,140 @@ fn conf_pass(rk: &mut Rank<'_, '_>, n: usize, first: bool) -> anyhow::Result<()>
         .context("FN154: the conf arm")?;
     if first {
         cl.round.clear();
+        cl.cand.clear();
+        cl.cpl = cl.pend.take().unwrap_or_default();
     }
     cl.round.push(rows);
+    cl.cand.push(cands);
     Ok(())
+}
+
+/// FN174: a round's coupled rows for the conf log, as [`super::couple::couple_region`] lays them
+/// (row i drafts output position `cur_pos + acc[i] + 1 + pass`, the top_k beside); the round's
+/// pass 1 takes them. Nothing when the arm or coupling is off.
+fn conf_couple(rk: &mut Rank<'_, '_>, n: usize, acc: &[u32]) {
+    let Some(dc) = rk.mtp.as_mut().and_then(|m| m.chain.as_mut()) else {
+        return;
+    };
+    let (Some(c), Some(cl)) = (dc.couple.as_ref(), dc.conf.as_mut()) else {
+        return;
+    };
+    let ok = c.cur.len() >= n && acc.len() >= n;
+    cl.pend = Some(
+        (0..n)
+            .map(|i| {
+                if !ok {
+                    return [0; 5];
+                }
+                let [lo, hi, pos, invt, tk] = c.cur[i];
+                [lo, hi, pos.wrapping_add(acc[i]).wrapping_add(1), invt, tk]
+            })
+            .collect(),
+    );
+}
+
+/// FN174: one fed draft's confidences at pass `pass` over the round's merged candidates `c`
+/// (global id, exact score; rank 0's K then rank 1's): `[p, pT, margin, zmargin]` and whether the
+/// host's coupled race names the draft. `p` = the draft's candidate-softmax prob at T 1, `margin`
+/// = its score minus the best other candidate's (negative when it is not the top-1). A coupled row
+/// (`row[3]` = 1 / T bits != 0): `pT` = its prob under the drafter's own law (softmax of s / T over
+/// each rank's top-`top_k`), `zmargin` = its race key `s / T - ln E` minus the best other allowed
+/// candidate's (the host twin with `f32::ln`; the card uses a fast log). A greedy row: `pT` = `p`,
+/// `zmargin` = `margin`, and the race is FN22's argmax. `None` = the draft is not a candidate.
+fn conf_x(
+    c: &[(u32, f32)],
+    d: u32,
+    pass: usize,
+    row: [u32; 5],
+    half: u32,
+) -> Option<([f32; 4], bool)> {
+    use super::couple::{draft_key, key16, key32, noise};
+    let xd = c.iter().position(|&(g, _)| g == d)?;
+    let sd = c[xd].1;
+    let m1 = c
+        .iter()
+        .map(|x| f64::from(x.1))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let lse = m1
+        + c.iter()
+            .map(|x| (f64::from(x.1) - m1).exp())
+            .sum::<f64>()
+            .ln();
+    let p = (f64::from(sd) - lse).exp() as f32;
+    let other = c
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != xd)
+        .map(|(_, x)| x.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let margin = sd - other;
+    if row[3] == 0 {
+        // FN22's argmax: the larger bf16 key, the lower global id on a tie
+        let top = c
+            .iter()
+            .max_by(|a, b| {
+                key16((a.1.to_bits() >> 16) as u16)
+                    .cmp(&key16((b.1.to_bits() >> 16) as u16))
+                    .then(b.0.cmp(&a.0))
+            })
+            .map(|x| x.0);
+        return Some(([p, p, margin, margin], top == Some(d)));
+    }
+    let it = f32::from_bits(row[3]);
+    let tk = row[4];
+    let key = draft_key(
+        u64::from(row[0]) | (u64::from(row[1]) << 32),
+        u64::from(row[2]) + pass as u64,
+    );
+    // each rank's top_k by (bf16 key desc, local index asc) -- `couple::rank_pick`'s cut
+    let allowed: Vec<bool> = c
+        .iter()
+        .map(|&(g, s)| {
+            if tk == 0 {
+                return true;
+            }
+            let (r, ks) = (g / half, key16((s.to_bits() >> 16) as u16));
+            let rnk = c
+                .iter()
+                .filter(|&&(h, t)| {
+                    let kt = key16((t.to_bits() >> 16) as u16);
+                    h / half == r && (kt > ks || (kt == ks && h < g))
+                })
+                .count() as u32;
+            rnk < tk
+        })
+        .collect();
+    let z: Vec<f32> = c
+        .iter()
+        .map(|&(g, s)| s * it - noise(key, g).ln())
+        .collect();
+    let mt = c
+        .iter()
+        .zip(&allowed)
+        .filter(|x| *x.1)
+        .map(|x| f64::from(x.0 .1 * it))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let lt = mt
+        + c.iter()
+            .zip(&allowed)
+            .filter(|x| *x.1)
+            .map(|x| (f64::from(x.0 .1 * it) - mt).exp())
+            .sum::<f64>()
+            .ln();
+    if !allowed[xd] {
+        return Some(([p, 0.0, margin, f32::NAN], false));
+    }
+    let pt = (f64::from(sd * it) - lt).exp() as f32;
+    let zo = (0..c.len())
+        .filter(|&i| i != xd && allowed[i] && !z[i].is_nan())
+        .map(|i| z[i])
+        .fold(f32::NEG_INFINITY, f32::max);
+    // the race's winner: the larger 32-bit key; a tie to rank 0, then the lower local index
+    let win = (0..c.len())
+        .filter(|&i| allowed[i] && !z[i].is_nan())
+        .max_by_key(|&i| (key32(z[i]), c[i].0 < half, std::cmp::Reverse(c[i].0)))
+        .map(|i| c[i].0);
+    Some(([p, pt, margin, z[xd] - zo], win == Some(d)))
 }
 
 /// FN154: one verify step's sequence for the census line (seq id, slot, the drafts it fed, the
@@ -1319,32 +1640,63 @@ fn conf_line(
         cl.skipped += 1;
         return Ok(());
     }
+    let half = u32::try_from(VOCAB / 2)?;
     let mut rows = Vec::with_capacity(seqs.len());
     for &(seq, slot, d, acc) in seqs {
         if d.is_empty() {
             continue;
         }
-        let ok = d.len() <= cl.round.len()
-            && d.iter()
-                .enumerate()
-                .all(|(j, &t)| cl.round[j].get(slot).is_some_and(|r| r.0 == t));
+        // FN174: a coupled row's drafts are its race winners, not the top-1 ids: kept (v2)
+        let row = cl.cpl.get(slot).copied().unwrap_or([0; 5]);
+        let coupled = row[3] != 0;
+        let fits = d.len() <= cl.round.len()
+            && d.len() <= cl.cand.len()
+            && (0..d.len()).all(|j| cl.round[j].len() > slot && cl.cand[j].len() > slot);
+        let ok = fits && (coupled || d.iter().enumerate().all(|(j, &t)| cl.round[j][slot].0 == t));
         if !ok {
-            cl.mismatched += 1;
+            if coupled {
+                cl.cmiss += 1;
+            } else {
+                cl.mismatched += 1;
+            }
             continue;
         }
+        let mut x = Vec::with_capacity(d.len());
+        let mut twin = 0u32;
+        for (j, &t) in d.iter().enumerate() {
+            match conf_x(&cl.cand[j][slot], t, j, row, half) {
+                Some((v, w)) => {
+                    x.push(v);
+                    twin += u32::from(!w);
+                }
+                None => break,
+            }
+        }
+        if x.len() != d.len() {
+            cl.cmiss += u64::from(coupled);
+            cl.mismatched += u64::from(!coupled);
+            continue;
+        }
+        cl.twin += u64::from(twin);
+        cl.coupled += u64::from(coupled);
         let c: Vec<[f32; 3]> = (0..d.len())
             .map(|j| {
                 let r = cl.round[j][slot];
                 [r.1, r.2, r.3]
             })
             .collect();
-        rows.push(json!({"seq": seq, "slot": slot, "acc": acc, "c": c}));
+        let a: Vec<u32> = (0..d.len() as u32).map(|j| u32::from(j < acc)).collect();
+        rows.push(
+            json!({"seq": seq, "slot": slot, "acc": acc, "c": c, "x": x, "a": a,
+            "cpl": coupled, "it": f32::from_bits(row[3]), "tk": row[4], "tw": twin}),
+        );
     }
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |x| x.as_secs_f64() * 1e3);
-    let line = json!({"t": t, "n": n, "b": bucket, "w": w, "rows": n as u32 * w, "ms": ms,
-        "skip": cl.skipped, "mism": cl.mismatched, "s": rows});
+    let line = json!({"v": 2, "t": t, "n": n, "b": bucket, "w": w, "rows": n as u32 * w, "ms": ms,
+        "skip": cl.skipped, "mism": cl.mismatched, "cmiss": cl.cmiss, "cpl": cl.coupled,
+        "twin": cl.twin, "s": rows});
     if let Some(out) = cl.out.as_mut() {
         writeln!(out, "{line}")?;
         out.flush()?;
@@ -1437,6 +1789,9 @@ struct MtpGraph {
     strm: u64,
     /// FN18: the pass's route-id log in the arena (the route trace reads it after the sync).
     ids: u64,
+    /// FN182: the int2 tail's candidate buffers the capture recorded (a replay re-publishes them:
+    /// the confidence stop reads the pass's scores at these addresses).
+    i2: Option<I2Last>,
 }
 
 /// Rank 0 (or rank 1 when `--fn-rank 1`): the worker-process engine.
@@ -1466,6 +1821,23 @@ pub fn engine_worker(
     };
     let rank = f.fn_rank;
     ensure!(rank < 2, "--fn-rank 0|1");
+    // QW4-KV8b: the allocator's thresholds before the boot's allocations (both ranks: rank 1 is
+    // this argv re-executed)
+    if f.fn_malloc == "fixed" {
+        use saber_hip::process::{malloc_fixed, MALLOC_MMAP_THRESHOLD, MALLOC_TRIM_THRESHOLD};
+        ensure!(
+            malloc_fixed(MALLOC_MMAP_THRESHOLD, MALLOC_TRIM_THRESHOLD),
+            "--fn-malloc fixed: mallopt refused the thresholds"
+        );
+        println!(
+            "fnmalloc rank{rank}: fixed (QW4-KV8b) -- mmap threshold {} MiB, trim threshold {} MiB \
+             (glibc's adaptive thresholds off; --fn-malloc dynamic = the control)",
+            MALLOC_MMAP_THRESHOLD >> 20,
+            MALLOC_TRIM_THRESHOLD >> 20
+        );
+    } else {
+        println!("fnmalloc rank{rank}: dynamic (glibc's adaptive thresholds; the control)");
+    }
     let t_boot = Instant::now();
     // ---- the pair: rank 0 spawns rank 1 (same argv + the rank and the port) and accepts it
     let mut child = Child(None);
@@ -1590,7 +1962,17 @@ fn run_rank(
     // the file, rank 1 maps it by the name rank 0 sends, both meet, rank 0 removes the name)
     let hand = hand_boot(f, rank, &peer)?;
     let prof_path = f.profile_path(pack);
+    // QW4-WP6b: a COMPLETE tier (every record in a static VRAM slot) has nothing to warm: the
+    // IMPLICIT pack profile stands down when the pack has none (a named flag still refuses)
+    let prof_implicit = f.xtier.xtier_profile.is_none() && f.fn_profile.is_none();
     let prof = if f.xtier.no_xtier_profile {
+        None
+    } else if prof_implicit && !prof_path.is_file() && budgets[rank as usize].complement() == 0 {
+        println!(
+            "fnprofile rank{}: STANDS DOWN (QW4-WP6b: no {} in the pack and a complete tier: no warm start)",
+            rank,
+            prof_path.display()
+        );
         None
     } else {
         Some(
@@ -1613,6 +1995,15 @@ fn run_rank(
         );
     }
     let recs = PackRecs::open(pack, ckpt)?;
+    // FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ int8row embedding in host RAM
+    if super::run::ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
+        let t = Instant::now();
+        let n = recs.embed_int8row_to_ram(&pack.join("ple/ple_index.json"))?;
+        println!(
+            "fitqi4 rank{rank}: int8row embedding in host RAM -- {n} B (FITQ by Morrowmake, Apache-2.0) in {:.0} ms; every host embedding gather dequantizes from it",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
     // FN121 (`--fn-ple-prefetch embed`): the host embedding gather from a RAM copy of the table
     if f.ple_form()?.embed {
         let t = Instant::now();
@@ -1623,8 +2014,13 @@ fn run_rank(
         );
     }
     let lc = LoadCounters::new();
-    let ps = PluginSet::load_named(hip, prebuilt, &PLUGINS, &lc)?;
-    let table = ps.functions(hip)?;
+    let ps = PluginSet::load_named(
+        hip,
+        prebuilt,
+        &super::kern::plugins_fmt(f.experts_fmt())?,
+        &lc,
+    )?;
+    let table = ps.functions_as(hip, super::kern::plugin_aliases(f.experts_fmt()))?;
     // FN51: the table covers the pools' context (byte-identical rows below 65,536)
     let cs = rope_table(super::run::rope_pos(super::run::pools_ctx(f, prompts)));
     let mut dev = RankDev::new(hip, rank, dr.sizes, &cs)?;
@@ -1637,14 +2033,16 @@ fn run_rank(
     dev.host_wait = f.host_wait;
     // FN57: the device pick's region (the ledger class `fn.pick`; a stub under the host pick)
     let dpick_out = hip.malloc(pick_class_bytes(f.device_pick()))?;
+    // FN-STACK2: the device pick's body (`--fn-pick-reg`; refused by name without the device pick)
+    let pick_reg = f.pick_reg()?;
     // FN112 (`--fn-overlap on`): the queued reads' pinned staging (inside the serve plane's pinned
     // reserve) + the event behind them
     let ov112 = if f.overlap()? {
         let lay = super::overlap::Layout::of(
-            (MAX_SEQS * super::exec::WMAX) as usize,
+            (MAX_SEQS * crate::flashnext::exec::wmax()) as usize,
             SEAM_K * 8,
-            LAYERS as usize,
-            40,
+            geo_layers() as usize,
+            super::exec::rid_w() as usize,
             VOCAB as usize / 2,
         );
         let stg = hip.host_malloc(lay.total as u64)?;
@@ -1676,10 +2074,12 @@ fn run_rank(
         "fnhostwait rank{rank}: {} (device schedule {:?}); pick {}; pin {}",
         f.host_wait,
         hip.device_schedule()?,
-        if f.device_pick() {
-            "device (fn_pick_top64_bf16)"
-        } else {
+        if !f.device_pick() {
             "host"
+        } else if f.pick_reg()? {
+            "device (fn_pick_top64_bf16_r, FN-STACK2 register-resident body)"
+        } else {
+            "device (fn_pick_top64_bf16)"
         },
         if pick_cpus.is_some() { "auto" } else { "off" }
     );
@@ -1730,7 +2130,7 @@ fn run_rank(
     let mut owned = Owned::new();
     let src = Src::Pack(&recs, rank);
     let mut lws = Vec::new();
-    for l in 0..LAYERS {
+    for l in 0..geo_layers() {
         // FN61e: `--fn-trunk w8` / `w8-head` drop the bf16 trunk records (every form reads W8)
         lws.push(model::dense_layer(
             &src,
@@ -1788,6 +2188,48 @@ fn run_rank(
     // FN61c: the fp8 W8 trunk (`--fn-trunk w8`; the decode forms read it, prefill keeps bf16)
     let head8 = if f.trunk8() {
         let b0 = owned.bytes;
+        // I8-TRUNK-B2: the rotated int8 trunk reads its layers' records from the overlay
+        let ov = if f.i8r() {
+            let ov = super::trunk8i::Overlay::open(&f.fn_i8r_overlay, rank)?;
+            ensure!(
+                std::path::Path::new(&ov.source_pack) == recs.dir.canonicalize()?.as_path(),
+                "--fn-i8r-overlay {}: built from {}, not this pack {}",
+                f.fn_i8r_overlay.display(),
+                ov.source_pack,
+                recs.dir.display()
+            );
+            ensure!(
+                ov.rot == f.fn_i8r_rot,
+                "--fn-i8r-overlay {}: built with rot {}, but --fn-i8r-rot {}",
+                f.fn_i8r_overlay.display(),
+                ov.rot,
+                f.fn_i8r_rot
+            );
+            println!(
+                "fni8r rank{rank}: I8-TRUNK-B6 rotation {} ({})",
+                ov.rot,
+                if ov.rot == "had128" {
+                    "the had_128 block twins: flashnext_trunk8i_b128 / attnfuse_r8b / gdn_fc_r8b"
+                } else {
+                    "had_2048, B2..B5's bodies"
+                }
+            );
+            println!(
+                "fni8r rank{rank}: --fn-trunk {} -- the rotated int8 trunk (I8-TRUNK-B2): {} overlay \
+                 records from {} (source pack {}); GDN in / out + QSA q|k|v / o on \
+                 flashnext_trunk8i (I8-TRUNK-B3: at <= 16 rows had_2048 + signs -> int8 1x128 in \
+                 the iu8 GEMM's prologue, the merged projection + bf16 suffix in one launch, the \
+                 out / o GEMM on family 1 / 5 / 7's bf16 row with the mixer-out push; past 16 rows \
+                 B2's rotation launch); the head W8 e4m3",
+                f.fn_trunk,
+                ov.records(),
+                f.fn_i8r_overlay.display(),
+                ov.source_pack
+            );
+            Some(ov)
+        } else {
+            None
+        };
         for (l, lw) in lws.iter_mut().enumerate() {
             lw.t8 = Some(model::trunk8_layer(
                 &recs,
@@ -1797,6 +2239,7 @@ fn run_rank(
                 &dev.stream,
                 l as u32,
                 f.trunk8_prefill(),
+                ov.as_ref(),
             )?);
         }
         // FN61d: `w8` keeps the head bf16 (the user's form); `w8-head` = FN61c's W8A8 head
@@ -1840,8 +2283,9 @@ fn run_rank(
         let (v, sha) =
             super::xtp2::shared_macaq_halves(&recs.dir, &mut owned, hip, &dev.stream, rank)?;
         shared = v;
+        let nl = geo_layers();
         println!(
-            "fnshq rank{rank}: MACFN5 -- the shared expert's MACaQ int4 half {rank} of {LAYERS} \
+            "fnshq rank{rank}: MACFN5 -- the shared expert's MACaQ int4 half {rank} of {nl} \
              layers ({} B a layer, every record == its sha256, table {sha}) in {:.2} s",
             saber_mem::xtier::record_layout_macaq(super::xsplit::HIDDEN, super::xsplit::INTER_H).2,
             t.elapsed().as_secs_f64()
@@ -1850,7 +2294,7 @@ fn run_rank(
         // FN80b-2: the shared expert's HALF on both ranks (sliced from the pack's whole records
         // by FN80a's law at boot; the halves join back to the whole, checked)
         let t = Instant::now();
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             shared.push(super::xtp2::shared_expert_half(
                 &recs,
                 &mut owned,
@@ -1860,13 +2304,14 @@ fn run_rank(
                 rank,
             )?);
         }
+        let nl = geo_layers();
         println!(
-            "fnshared rank{rank}: FN80b-2 -- the shared expert's half {rank} of {LAYERS} layers sliced at boot ({} B a layer, the halves join back to the whole: checked) in {:.2} s",
+            "fnshared rank{rank}: FN80b-2 -- the shared expert's half {rank} of {nl} layers sliced at boot ({} B a layer, the halves join back to the whole: checked) in {:.2} s",
             super::xsplit::half_layout().1,
             t.elapsed().as_secs_f64()
         );
     } else if rank == 0 {
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             shared.push(model::shared_expert(
                 &recs,
                 &mut owned,
@@ -1883,9 +2328,10 @@ fn run_rank(
         let t = Instant::now();
         let b0 = owned.bytes;
         let a = super::shx114::load(&recs, &mut owned, hip, &dev.stream, half)?;
+        let nl = geo_layers();
         println!(
             "fnshared114c rank{rank}: SPLIT -- half {rank} of the shared expert on the fused decode / \
-             verify train ({LAYERS} layers, {:.3} GiB + the half tables, the halves join back to the \
+             verify train ({nl} layers, {:.3} GiB + the half tables, the halves join back to the \
              whole: checked) in {:.2} s; prefill + the drafter keep rank 0's whole",
             (owned.bytes - b0) as f64 / (1u64 << 30) as f64,
             t.elapsed().as_secs_f64()
@@ -1944,15 +2390,17 @@ fn run_rank(
         None => None,
     };
     let law = f.mtp_law()?;
+    // FN187: the arm's refusals before any allocation
+    super::run::pf_mtp_async(f)?;
     // FN100: the row-scaled buffers (FN38: they hold the boot's widest chunk) as ONE allocation,
     // each head at its buffer's base: the addresses never move (every graph bakes them)
     let blay = super::bufs::layout(
         f.max_chunk(),
         f.xtier.xtier_lend_arena_top_rows,
         rk_mtp_on(f),
-        H,
-        W,
-        u64::from(LAYERS),
+        geo_h(),
+        geo_w(),
+        u64::from(geo_layers()),
     );
     // `--fn-buffers-layout separate` = the control: one allocation a buffer (the pre-FN100 boot)
     let bsep = f.fn_buffers_layout == "separate";
@@ -2007,7 +2455,12 @@ fn run_rank(
         println!(
             "fnmtp rank{rank}: MTP drafter resident: {:.3} GiB ({} {} routed experts{} + dense + both fc halves) in {:.1} s, every record == its sha256; chain k {}",
             (owned.bytes - b0) as f64 / (1u64 << 30) as f64,
-            if w.lw.mtp_xtp2 { 512 } else { 256 },
+            // QW4-WP6e: the geometry's EP half (Flash-Next 256, Qwen4 128)
+            if w.lw.mtp_xtp2 {
+                2 * super::mtpx4::eloc()
+            } else {
+                super::mtpx4::eloc()
+            },
             if w.lw.mtp_xtp2 {
                 "slab4 HALF"
             } else {
@@ -2031,8 +2484,8 @@ fn run_rank(
             k: f.mtp_k().max(1),
             hid: bsub("hid")?,
             // FN16: + the spare slot's row (the serve plane's compaction moves a row with its slot)
-            prev: hip.malloc(u64::from(MAX_SEQS + 1) * W * 2)?,
-            stash: hip.malloc(W * 2)?,
+            prev: hip.malloc(u64::from(MAX_SEQS + 1) * geo_w() * 2)?,
+            stash: hip.malloc(geo_w() * 2)?,
             first: vec![None; MAX_SEQS as usize + 1],
             pass_ms: Vec::new(),
             launches: BTreeMap::new(),
@@ -2044,6 +2497,27 @@ fn run_rank(
             evs: Vec::new(),
             chain_graphs: BTreeMap::new(),
             lend: f.fn_control.as_deref() != Some("mtp-wide-capture"),
+            pf187: if super::run::pf_mtp_async(f)? {
+                let ring = hip.host_malloc((PF187_SLOTS * pf187_slot_bytes()) as u64)?;
+                println!(
+                    "fnpfmtp187 rank{rank}: ASYNC drafter rows ON -- ring {PF187_SLOTS} x \
+                     {} B pinned, one wait at the end of the rows",
+                    pf187_slot_bytes()
+                );
+                Some(Pf187 {
+                    ring,
+                    defer: Vec::new(),
+                    active: false,
+                    calls: 0,
+                    pieces: 0,
+                    ring_waits: 0,
+                    ring_wait_ms: 0.0,
+                    end_wait_ms: 0.0,
+                    img_calls: 0,
+                })
+            } else {
+                None
+            },
         })
     } else {
         None
@@ -2466,20 +2940,27 @@ fn run_rank(
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let idx = PleIndex::from_json(
         &std::fs::read_to_string(pack.join("ple/ple_index.json"))?,
-        PleSourceKind::CkptBf16,
+        super::run::ple_source_kind(f)?,
         PleGate::Default,
         super::paths::ple_root(pack, ckpt).as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut ple = PleTier::new(
-        idx,
-        OpenMode::Direct,
-        f.xtier.ple_qd_prefill,
-        ((f.xtier.ple_cache_mib << 20) / 320) as u32,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cache_rows = if f.fn_ple_resident {
+        0
+    } else {
+        super::run::ple_cache_rows(f, &idx)
+    };
+    let mut ple = PleTier::new(idx, OpenMode::Direct, f.xtier.ple_qd_prefill, cache_rows)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     // FN121: the per-batch read log under `--fn-ple-trace`
     ple.set_read_log(f.fn_ple_trace.is_some());
+    if f.fn_ple_resident {
+        let (b, t) = ple.make_resident().map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "fnpleres rank{rank}: PLE table resident {:.2} GB in {t:.1} s",
+            b as f64 / 1e9
+        );
+    }
     if rank == 0 {
         println!("{}", ple.boot_line());
     }
@@ -2487,20 +2968,22 @@ fn run_rank(
     // the pools' context (`run::pools_ctx`, the ledger's KV class too): every request + its decode
     // (+ a second turn), at least the 2,048 band; `--fn-max-ctx` under `--fn-serve`
     let max_ctx = super::run::pools_ctx(f, prompts);
-    ensure!(
-        max_ctx <= ROPE_POS_MAX,
-        "the pools' context {max_ctx} past the checkpoint's {ROPE_POS_MAX} positions"
-    );
+    super::run::check_pools_ctx(max_ctx)?;
     let pool_w = pools_geometry(f, prompts)?.1;
+    let rows = pools_rows(f, pool_w)?;
     // FN80b-2: the TP-split expert form routes all 512 experts as local (the MTP's stay EP)
-    let dm = if xg.tp2 {
-        Dims::new(2, rank).experts_tp2()
-    } else {
-        Dims::new(2, rank)
-    };
+    // QW4-WP1: the rank's dense dims from the pack's geometry (Flash-Next's = `Dims::new`)
+    let dm = Dims::of(&super::pack_geom(pack)?, 2, rank)?;
+    let dm = if xg.tp2 { dm.experts_tp2() } else { dm };
     // FN150: the NVFP4 records' cells (the boot refuses every piece without an NVFP4 body)
     let dm = if xg.fmt == saber_mem::xtier::XtierFormat::Nvfp4E4m3G16 {
         dm.experts_nvfp4()
+    } else if matches!(
+        xg.fmt,
+        saber_mem::xtier::XtierFormat::TqdT4 | saber_mem::xtier::XtierFormat::TqdMix
+    ) {
+        // TQD-B: the tqd t4 routed records on the MACaQ shared expert's route
+        dm.experts_macaq().experts_macaq_shared().experts_tqd4()
     } else if xg.fmt == saber_mem::xtier::XtierFormat::MacaqI4RowTsh {
         // MACFN3b: the MACaQ int4 tp2 records' route (MACFN5: + the MACaQ shared expert)
         if f.macaq_shared() {
@@ -2518,6 +3001,7 @@ fn run_rank(
         max_ctx,
         f.fn_gdn_state_f32,
         pool_w,
+        rows,
         u64::from(3 + pool_w - 1),
         kvg.is_some(),
         kvg.map_or(0, |g| g.ix_pages()),
@@ -2532,7 +3016,8 @@ fn run_rank(
                 &dm,
                 max_ctx,
                 f.fn_gdn_state_f32,
-                pool_w,
+                rows,
+                rows < pool_w,
                 u64::from(3 + pool_w - 1),
                 kvg.is_some(),
                 kvg.map_or(0, |g| g.ix_pages()),
@@ -2545,12 +3030,21 @@ fn run_rank(
     if let Some((kc, kg)) = pools.idx_law() {
         println!(
             "fnpools rank{rank}: SEQUENCE-MAJOR (FN96) -- {} regions of {:.1} MiB (rows {:.1} MiB) \
-             + {} B lead = {:.1} MiB; the tables' index: conv 1 + s x {kc}, GDN 1 + s x {kg} + t",
+             + {} B lead = {:.1} MiB; the tables' index: conv 1 + s x {kc}, GDN 1 + s x {kg} + t{}",
             MAX_SEQS + 1,
             pools.sg.as_ref().map_or(0.0, |(g, _)| g.s as f64 / 1048576.0),
             pools.sg.as_ref().map_or(0.0, |(g, _)| g.content as f64 / 1048576.0),
             pools.sg.as_ref().map_or(0, |(g, _)| g.lead),
-            pools.bytes() as f64 / 1048576.0
+            pools.bytes() as f64 / 1048576.0,
+            if pools.tail {
+                format!(
+                    "; FN183 LIVE-ROW TAIL: {rows} snapshot rows a sequence + the live row as row \
+                     {rows} (stride {pool_w}; the batch base one row lower: live 1 + s x {kg}, \
+                     snapshot t 2 + s x {kg} + t)"
+                )
+            } else {
+                String::new()
+            }
         );
     }
     if let Some(g) = kvg {
@@ -2616,11 +3110,12 @@ fn run_rank(
                     live: 1,
                     pad: Some(SPARE),
                     idx: None,
+                    tail: None,
                 },
             );
             // FN45b2: under the tier every table carries its per-layer append slots too
             let kvx = if pools.kvt.is_some() {
-                u64::from(saber_mem::kv_tier::QSA_LAYERS) * u64::from(MAX_SEQS) * 8 + 256
+                u64::from(super::kvwire::geo_kv_layers()) * u64::from(MAX_SEQS) * 8 + 256
             } else {
                 0
             };
@@ -2658,7 +3153,7 @@ fn run_rank(
                 } else {
                     "hipMalloc; the VRAM ledger's embed class"
                 },
-                H * 2
+                geo_h() * 2
             );
             mt.chain = Some(DevChain {
                 embh,
@@ -2684,10 +3179,9 @@ fn run_rank(
                 ensure!(
                     super::run::draft_int2_on(f)
                         && !f.fn_mtp_chain_check
-                        && f.fn_mtp_conf_log.is_none()
                         && f.fn_control.as_deref() != Some("chain-tie-high"),
                     "--spec-couple on needs the device chain with the int2 draft head \
-                     (`--fn-draft-head int2`), no chain check / confidence log / tie control"
+                     (`--fn-draft-head int2`), no chain check / tie control"
                 );
                 println!(
                     "fncouple rank{rank}: COUPLED DRAFTING on -- each sampled row's drafts take \
@@ -2704,8 +3198,8 @@ fn run_rank(
                     saber_kernels::fn33::KMAX
                 );
                 let n = VOCAB / 2;
-                let ng = saber_kernels::fn33::NG as u64;
-                let wq = hip.malloc(n * saber_kernels::fn33::ROW_BYTES as u64)?;
+                let ng = super::exec::i2_ng();
+                let wq = hip.malloc(n * super::exec::i2_row_bytes())?;
                 let s = hip.malloc(n * ng * 2)?;
                 let zs = hip.malloc(n * ng * 2)?;
                 ensure!(
@@ -2866,10 +3360,12 @@ fn run_rank(
         let p = pack.join(format!("rank{rank}/{}", super::xtp2::XGeom::MACAQ_TSH_FILE));
         let tsh = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
         ensure!(
-            tsh.len() as u64 == super::exec::Mq3Region::TSH_BYTES,
-            "{}: {} B, not f32 [48, 2560]",
+            tsh.len() as u64 == super::exec::Mq3Region::tsh_bytes(),
+            "{}: {} B, not f32 [{}, {}]",
             p.display(),
-            tsh.len()
+            tsh.len(),
+            super::plan::geo_layers(),
+            dm.h
         );
         ensure!(
             tsh.chunks_exact(4)
@@ -2883,6 +3379,32 @@ fn run_rank(
         let d = hip.malloc(bytes)?;
         hip.memset(&d, 0, &dev.stream)?;
         hip.memcpy_h2d_blocking(&d, &tsh, &dev.stream)?;
+        // TQD-B: the tqd4 route's part (after MACFN3b's scratch): the layers' gate_up input signs
+        let tq_off = super::run::mq3_tqd4_offset(f);
+        let tqd = if dm.xtq {
+            let p = pack.join(format!("rank{rank}/{}", super::xtp2::XGeom::TQD4_TQS_FILE));
+            let tqs = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
+            ensure!(
+                tqs.len() as u64 == super::exec::Tqd4Region::tqs_bytes(),
+                "{}: {} B, not {} layers x 256 B",
+                p.display(),
+                tqs.len(),
+                super::plan::geo_layers()
+            );
+            hip.memcpy_h2d_at_blocking(&d, tq_off, &tqs, &dev.stream)?;
+            println!(
+                "fntqd4 rank{rank}: TQD-B -- tqd t4 tp2 experts on tqd4 (the shared expert on MACFN5's \
+                 int4 cells); tqs {} sha256 {:x} resident",
+                p.display(),
+                sha2::Sha256::digest(&tqs)
+            );
+            Some(super::exec::Tqd4Region::at(
+                d.addr().as_u64() + tq_off,
+                rows,
+            ))
+        } else {
+            None
+        };
         hip.sync_stream(&dev.stream)?;
         let base = d.addr().as_u64();
         println!(
@@ -2895,9 +3417,10 @@ fn run_rank(
             d,
             super::exec::Mq3Region {
                 tsh: base,
-                base: base + super::exec::Mq3Region::TSH_BYTES.div_ceil(256) * 256,
+                base: base + super::exec::Mq3Region::tsh_bytes().div_ceil(256) * 256,
                 rows,
                 tiles,
+                tqd,
             },
         ))
     } else {
@@ -2960,6 +3483,10 @@ fn run_rank(
     em.moe_train = f.fn_moe_train;
     em.macaq_back = f.macaq_back();
     em.macaq_prefill_wc = f.macaq_prefill_wc();
+    em.macaq_prefill_go = f.macaq_prefill_go();
+    em.tqd4_pf_w8 = f.fn_tqd4_prefill != "legacy";
+    em.tqd4_pf_h = f.fn_tqd4_prefill == "tqdh" || f.fn_tqd4_prefill == "tqdi";
+    em.tqd4_pf_i = f.fn_tqd4_prefill == "tqdi";
     em.shared_split = shx114;
     em.t8_head = head8;
     em.t8_prefill = f.trunk8_prefill();
@@ -3045,6 +3572,8 @@ fn run_rank(
     em.state_f32 = f.fn_gdn_state_f32;
     em.tap_layer = f.fn_tap_layer;
     em.conv_l = u64::from(3 + pool_w - 1);
+    // FN183: the conv rows' slot stride (== conv_l but under the tail's padded slot)
+    em.conv_slot = pools.cb / (dm.conv * 2);
     em.qsa = f.fn_qsa;
     if let Some(k) = pools.kvt.as_ref() {
         let k = k.borrow();
@@ -3179,7 +3708,9 @@ fn run_rank(
                     None
                 },
                 pre_on: m.pre,
-                staged: hip.host_malloc(u64::from(MAX_SEQS * super::exec::WMAX) * H * 2)?,
+                staged: hip.host_malloc(
+                    u64::from(MAX_SEQS * crate::flashnext::exec::wmax()) * geo_h() * 2,
+                )?,
                 ev: (
                     hip.create_event(EventFlags::Default)?,
                     hip.create_event(EventFlags::Default)?,
@@ -3203,11 +3734,16 @@ fn run_rank(
             (Some(p), _, 0) => {
                 println!("fntrace: recording routes + PLE rows to {}", p.display());
                 Some(saber_mem::route_trace::RouteSink::Trace(
-                    saber_mem::route_trace::TraceWriter::create(p, LAYERS, 10, 512)?,
+                    saber_mem::route_trace::TraceWriter::create(
+                        p,
+                        geo_layers(),
+                        super::boot_geom().top_k,
+                        super::boot_geom().experts,
+                    )?,
                 ))
             }
             (None, Some(d), 0) => {
-                let cfg = f.record_cfg(d, LAYERS, 10, 512);
+                let cfg = f.record_cfg(d, geo_layers(), 10, 512);
                 println!(
                     "fnrecord: recording the served routes (target steps + PLE rows, off the rank thread) to {} | rotate every {} steps, ring {:.1} GiB, queue {} MiB",
                     d.display(),
@@ -3234,16 +3770,18 @@ fn run_rank(
         lend_fill: !f.no_fn_lend_fill,
         fill_passes: 0,
         fill_ms: 0.0,
-        dpick: f.device_pick().then(|| DevPick {
+        dpick: f.device_pick().then_some(pick_reg).map(|reg| DevPick {
             out: dpick_out,
-            rows_max: (MAX_SEQS * super::exec::WMAX) as usize,
+            rows_max: (MAX_SEQS * crate::flashnext::exec::wmax()) as usize,
             rows: 0,
             checked: 0,
             differ: 0,
+            reg,
         }),
         ov112,
         hand,
         ahead: None,
+        cstop: None,
         ahead_gather: None,
         slow119: 0,
         pick_cpus,
@@ -3252,6 +3790,7 @@ fn run_rank(
         f116_chunk_end: None,
         f116_kv: 0,
         f116_front: 0,
+        pf178: Pf178::default(),
         front_want: false,
         front_done: false,
         lg_backup: None,
@@ -3267,12 +3806,31 @@ fn run_rank(
         front_under: None,
         first_chk: None,
         f121: super::ple121::F121::new(f.ple_form()?, f.fn_ple_trace.as_deref(), rank)?,
+        df2: None,
     };
+    // QW4-DFP-A3: the DFlash2 drafter on rank 0 (its taps copied by rank 0's layers); rank 1 takes
+    // the drafts over the pair
+    if super::df2spec::drafter(f) && rank == 0 {
+        let pack_df2 = f.fn_draft_pack.as_deref().context("--fn-draft-pack")?;
+        let d = super::df2::Df2Rank::boot(
+            hip,
+            prebuilt,
+            pack_df2,
+            ckpt,
+            DF2_TAP_ROWS.max(u64::from(f.max_chunk())),
+            MAX_SEQS as usize + 1,
+        )?;
+        em.df2_tap = Some(d.tap);
+        em.df2_tap_rows = d.rows;
+        rk.df2 = Some(d);
+    }
     // FN117b (S1): the round's staging, sized by the boot's buffers (the embedding head rows, the
     // constant region, the device chain's input buffer)
     hand_s1_alloc(&mut rk)?;
     // FN119 (`--fn-device-step ahead`): the issue-ahead's buffers (the serve plane's MTP steps)
     ahead_alloc(&mut rk, f)?;
+    // FN182 (`--fn-conf-stop on`): the confidence stop's read-back slots (needs the issue-ahead)
+    cstop_alloc(&mut rk, f)?;
     // every pool slot starts zeroed, the spare included (FN17: a padded decode row reads and
     // writes the spare slot)
     for s in 0..=MAX_SEQS {
@@ -3308,7 +3866,7 @@ fn run_rank(
             );
             gr.one = Some(q);
             gr.one_open = f.graph_form_open();
-            let bytes = (LAYERS as usize * GATE98_ENT) as u64;
+            let bytes = (geo_layers() as usize * GATE98_ENT) as u64;
             let dev = rk.hip.malloc(bytes)?;
             rk.hip.memset(&dev, 0, &rk.dev.stream)?;
             gr.gate_tab = Some((dev, rk.hip.host_malloc(bytes)?));
@@ -3398,7 +3956,13 @@ fn run_rank(
                     let t0 = Instant::now();
                     rk.pools.zero(rk.hip, &rk.dev, s as u32)?;
                     let mut lv = Live::fresh(s as u32, cfg.eos_token_id);
-                    let mut cap = f.fn_dump.then(|| Cap::for_prompt(p.ids.len()));
+                    let mut cap = f.fn_dump.then(|| {
+                        if f.fn_dump_fin {
+                            Cap::fin_only(p.ids.len())
+                        } else {
+                            Cap::for_prompt(p.ids.len())
+                        }
+                    });
                     let tap = (f.fn_tap_layer >= 0).then(|| taps_dir.join(&p.id));
                     let (pick, st, po) = prefill(
                         &mut rk,
@@ -3973,7 +4537,7 @@ fn seq_lend_boot(
             .iter()
             .map(|x| x.1.seq_bytes)
             .eq(
-                super::seqpool::spans(f.pools_layout(), pools.cb, pools.hb, pools.pool_w)
+                super::seqpool::spans(f.pools_layout(), pools.cb, pools.hb, pools.rows)
                     .iter()
                     .map(|x| x.seq_bytes)
             ),
@@ -4619,9 +5183,9 @@ enum BufK {
 /// wider than the heads).
 fn buf_h2d(rk: &mut Rank<'_, '_>, k: BufK, src: &[u8]) -> anyhow::Result<()> {
     let (row_b, name) = match k {
-        BufK::Emb => (H * 2, "the embedding rows"),
-        BufK::Rows => (H * 2, "the PLE rows"),
-        BufK::Hid => (W * 2, "the seeded hidden"),
+        BufK::Emb => (geo_h() * 2, "the embedding rows"),
+        BufK::Rows => (geo_h() * 2, "the PLE rows"),
+        BufK::Hid => (geo_w() * 2, "the seeded hidden"),
     };
     let rows = (src.len() as u64).div_ceil(row_b);
     buf_need(rk, u32::try_from(rows)?, name)?;
@@ -5873,7 +6437,9 @@ fn ring_boot(
         mem,
         ids,
         lent: true,
-        arrived: (0..LAYERS).map(|_| ev(false)).collect::<Result<_, _>>()?,
+        arrived: (0..geo_layers())
+            .map(|_| ev(false))
+            .collect::<Result<_, _>>()?,
         consumed: (0..shape.buffers)
             .map(|_| ev(false))
             .collect::<Result<_, _>>()?,
@@ -5898,7 +6464,7 @@ fn ring_boot(
         span_ms: 0.0,
         idle: if idle {
             Some(
-                (0..LAYERS)
+                (0..geo_layers())
                     .map(|_| Ok((ev(true)?, ev(true)?)))
                     .collect::<anyhow::Result<_>>()?,
             )
@@ -5971,7 +6537,7 @@ fn ring_start(rk: &mut Rank<'_, '_>, plan: saber_mem::stage_ring::StagePlan) -> 
     r.plan = Some(plan);
     r.pass = Default::default();
     r.pass_alt = Default::default();
-    for l in 0..r.shape.buffers.min(LAYERS) {
+    for l in 0..r.shape.buffers.min(geo_layers()) {
         ring_issue(rk, l, None)?;
     }
     Ok(())
@@ -5995,7 +6561,7 @@ fn ring_issue(rk: &Rank<'_, '_>, l: u32, wait: Option<usize>) -> anyhow::Result<
         &r.arrived[l as usize],
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if l + 1 == LAYERS {
+    if l + 1 == geo_layers() {
         rk.hip.record_event(&r.t1, &q.stream)?;
     }
     Ok(())
@@ -6009,7 +6575,7 @@ fn ring_after_layer(rk: &mut Rank<'_, '_>, l: u32) -> anyhow::Result<()> {
     rk.hip
         .record_event(&r.consumed[b as usize], &rk.dev.stream)?;
     let next = l + r.shape.buffers;
-    if next < LAYERS {
+    if next < geo_layers() {
         ring_issue(rk, next, Some(b as usize))?;
     }
     Ok(())
@@ -6042,7 +6608,7 @@ fn pregate_score_step(rk: &mut Rank<'_, '_>, m: u32, ids: &[u8]) -> anyhow::Resu
     let tier = &rk.tier.tier;
     let t = pg.tallies.entry(m).or_default();
     for method in 0..2u64 {
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             if method == 1 && l == 0 {
                 continue; // nothing precedes layer 0's MoE input
             }
@@ -6051,8 +6617,8 @@ fn pregate_score_step(rk: &mut Rank<'_, '_>, m: u32, ids: &[u8]) -> anyhow::Resu
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            let it = l as usize * mu * 40;
-            let routed: Vec<u32> = ids[it..it + mu * 40]
+            let it = l as usize * mu * super::exec::rid_w() as usize;
+            let routed: Vec<u32> = ids[it..it + mu * super::exec::rid_w() as usize]
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
@@ -6312,12 +6878,12 @@ fn tier_begin_up(
         }
         // every layer's tables at the step's placements, Fetch entries 0 (the kernel's flag)
         let mut fetch = 0usize;
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             let (gu, dn, f) = rk.tier.tables(l, rk.rank);
             fetch += f;
             rk.tier.put(l, &gu, &dn);
         }
-        rk.tier.upload(rk.hip, &rk.dev.stream, 0, LAYERS)?;
+        rk.tier.upload(rk.hip, &rk.dev.stream, 0, geo_layers())?;
         if let Some(x) = rk.xmiss.as_mut() {
             x.steps += 1;
             x.fetch_entries = fetch as u64;
@@ -6334,11 +6900,11 @@ fn tier_begin_up(
             let (shape, key) = (r.shape, r.key);
             r.shadow = Some(saber_mem::stage_ring::StagePlan::plan_by(
                 &rk.tier.tier,
-                LAYERS,
+                geo_layers(),
                 shape,
                 key.other(),
             ));
-            saber_mem::stage_ring::StagePlan::plan_by(&rk.tier.tier, LAYERS, shape, key)
+            saber_mem::stage_ring::StagePlan::plan_by(&rk.tier.tier, geo_layers(), shape, key)
         });
         let ring_base = rk.ring.as_ref().map_or(0, |r| r.mem.addr().as_u64());
         let kept = match hand_pre {
@@ -6357,7 +6923,7 @@ fn tier_begin_up(
         } else if kept {
             // FN117b (S2): built and queued under the drafter round, the key unchanged
         } else {
-            for l in 0..LAYERS {
+            for l in 0..geo_layers() {
                 let (mut gu, mut dn, fetch) = rk.tier.tables(l, rk.rank);
                 ensure!(fetch == 0, "a complete tier has a Fetch placement");
                 if let Some(p) = plan.as_ref() {
@@ -6366,9 +6932,10 @@ fn tier_begin_up(
                 rk.tier.put(l, &gu, &dn);
             }
             if async_up && plan.is_none() {
-                rk.tier.upload_async(rk.hip, &rk.dev.stream, 0, LAYERS)?;
+                rk.tier
+                    .upload_async(rk.hip, &rk.dev.stream, 0, geo_layers())?;
             } else {
-                rk.tier.upload(rk.hip, &rk.dev.stream, 0, LAYERS)?;
+                rk.tier.upload(rk.hip, &rk.dev.stream, 0, geo_layers())?;
             }
         }
         if let Some(p) = plan {
@@ -6419,7 +6986,7 @@ fn layer(
                 pg.armed = m;
             }
             if pg.armed == m {
-                let next = if l + 1 < LAYERS {
+                let next = if l + 1 < geo_layers() {
                     rk.lws[l as usize + 1].router
                 } else {
                     0
@@ -6533,10 +7100,14 @@ fn layer(
         - em.ar_mix_saved
         // FN86b: the launches the fusion arm folded into a neighbour
         - em.fuse86_saved
+        // I8-TRUNK-B3: the launches the rotation-in-the-consumer cells removed
+        - em.i8r_saved
         // FN120c: the launches the dataflow form folded into one persistent launch
         - em.df_saved
         // FN122c: the dequant launches the dq family added
         + em.pf122_added
+        // QW4-DFP-A3: the DFlash2 tap copies
+        + em.df2_added
         // MACFN3b: the MACaQ route's token producer + the shared expert's two MXFP4 cells
         + em.mq3_added;
     ensure!(
@@ -6565,10 +7136,10 @@ fn layer(
         };
         rk.hip.run_batch(&[Job::MemcpyD2d {
             dst: &rk.idlog.own,
-            dst_offset: rk.idlog.off + u64::from(l) * u64::from(m) * 40,
+            dst_offset: rk.idlog.off + u64::from(l) * u64::from(m) * super::exec::rid_w(),
             src,
             src_offset,
-            bytes: u64::from(m) * 40,
+            bytes: u64::from(m) * super::exec::rid_w(),
             stream: &rk.dev.stream,
         }])?;
     }
@@ -6670,7 +7241,7 @@ impl super::exec::XptrHook for MissHook<'_> {
             256,
             vec![
                 Arg::P(ids[0]),
-                Arg::I((m * 10) as i32),
+                Arg::I((m * u64::from(super::boot_geom().top_k)) as i32),
                 Arg::P(w.xgu),
                 Arg::P(w.xdn),
                 Arg::I(self.lo),
@@ -6704,7 +7275,7 @@ fn xmiss_serve(rk: &mut Rank<'_, '_>) -> anyhow::Result<bool> {
     let layer = ld(XM_LAYER)?;
     let n = ld(XM_N)? as usize;
     ensure!(
-        (1..=256).contains(&n) && layer < LAYERS,
+        (1..=256).contains(&n) && layer < geo_layers(),
         "fn_xmiss: layer {layer} n {n}"
     );
     let lo = 256 * rk.rank;
@@ -6827,6 +7398,147 @@ fn fnhost59_line(who: &str, acc: &BTreeMap<u32, [f64; 7]>) -> String {
         ));
     }
     out
+}
+
+thread_local! {
+    /// FN177: when this rank's previous prefill call returned (the serve plane's send turn).
+    static PF177_LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// FN177: stamps [`PF177_LAST`] when a prefill call returns (every exit path).
+struct Pf177Guard;
+
+impl Drop for Pf177Guard {
+    fn drop(&mut self) {
+        PF177_LAST.with(|c| c.set(Some(Instant::now())));
+    }
+}
+
+/// FN178 (`--fn-pf-pipe on`): the next chunk's host rows, gathered under the current chunk.
+#[derive(Debug)]
+struct Pre178 {
+    /// The absolute position of the first row.
+    pos: u32,
+    ids: Vec<u32>,
+    pids: Vec<u64>,
+    /// The PLE rows (`ids.len() x 5,120` B) and the embedding rows (`ids.len() x H x 2` B).
+    staged: Vec<u8>,
+    emb: Vec<u8>,
+    counts: saber_mem::ple_tier::PleCounts,
+    /// The gather's own ms (hidden under the chunk) and whether a stage used it yet.
+    ms: f64,
+    used: bool,
+    /// Gathered under the current command (kept through the next one only).
+    fresh: bool,
+}
+
+/// FN178: the pipeline's state on a rank and its which-path counters (end line `fnpfpipe178`).
+#[derive(Debug, Default)]
+struct Pf178 {
+    /// The current command's lookahead: (the absolute position after its ids, the ids).
+    next: Option<(u32, Vec<u32>)>,
+    pre: Option<Pre178>,
+    /// Gathers run under a chunk; their rows and ms.
+    gathers: u64,
+    gather_rows: u64,
+    gather_ms: f64,
+    /// Waits for a gather after the chunk's own wait (the gather was the longer) and their ms.
+    late: u64,
+    late_ms: f64,
+    /// Stages served from a gather (+ rows); stages that found one that did not cover / match
+    /// (gathered as today); gathers no stage used.
+    hits: u64,
+    hit_rows: u64,
+    misses: u64,
+    unused: u64,
+}
+
+impl Pf178 {
+    /// The rows a stage of `ids` (PLE hash ids `pids`) at absolute position `pos` reads from the
+    /// gather, when it covers them and both id lists are EQUAL (the rows are a pure function of
+    /// them): (the gather, the row offset). `None` = gather as today (a held gather that does not
+    /// match is counted a miss).
+    fn take(&mut self, pos: u32, ids: &[u32], pids: &[u64]) -> Option<(Pre178, usize)> {
+        let p = self.pre.take()?;
+        let npid = p.pids.len() / p.ids.len().max(1);
+        let ok = pos >= p.pos && {
+            let o = (pos - p.pos) as usize;
+            o + ids.len() <= p.ids.len()
+                && p.ids[o..o + ids.len()] == *ids
+                && pids.len() == ids.len() * npid
+                && p.pids[o * npid..(o + ids.len()) * npid] == *pids
+        };
+        if ok {
+            let o = (pos - p.pos) as usize;
+            self.hits += 1;
+            self.hit_rows += ids.len() as u64;
+            Some((p, o))
+        } else {
+            self.misses += 1;
+            if !p.used {
+                self.unused += 1;
+            }
+            None
+        }
+    }
+
+    /// The end of a prefill command: a gather from an EARLIER command is dropped.
+    fn command_end(&mut self) {
+        self.next = None;
+        if let Some(p) = self.pre.as_mut() {
+            if p.fresh {
+                p.fresh = false;
+            } else {
+                if !p.used {
+                    self.unused += 1;
+                }
+                self.pre = None;
+            }
+        }
+    }
+
+    fn line(&self, rank: u32) -> String {
+        format!(
+            "fnpfpipe178 rank{rank}: gathers {} rows {} ms {:.1} (late {} {:.1} ms) hits {} rows {} \
+             misses {} unused {}",
+            self.gathers,
+            self.gather_rows,
+            self.gather_ms,
+            self.late,
+            self.late_ms,
+            self.hits,
+            self.hit_rows,
+            self.misses,
+            self.unused
+        )
+    }
+}
+
+/// FN178: the next chunk's PLE + embedding rows on a host thread (no HIP call).
+fn pre_gather(
+    ple: &mut PleTier,
+    recs: &PackRecs,
+    pos: u32,
+    ids: Vec<u32>,
+    pids: Vec<u64>,
+) -> anyhow::Result<Pre178> {
+    let t = Instant::now();
+    let mut staged = vec![0u8; ids.len() * super::run::geo_ple_token_bytes() as usize];
+    let counts = ple
+        .gather(&pids, &mut staged)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let emb = embed_rows(recs, &ids)?;
+    Ok(Pre178 {
+        pos,
+        ids,
+        pids,
+        staged,
+        emb,
+        counts,
+        ms: t.elapsed().as_secs_f64() * 1e3,
+        used: false,
+        fresh: true,
+    })
 }
 
 /// FN56: add the host ms since `t` to the step's phase `name`.
@@ -6991,12 +7703,12 @@ fn tier_flush(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
             // before the next step's begin: a refill touches pool slots only; a lend / reclaim /
             // staged pass at that begin discards them). The upload syncs the stream: it runs
             // last, where the round's host part waits for the round anyway.
-            for l in 0..LAYERS {
+            for l in 0..geo_layers() {
                 let (gu, dn, fetch) = rk.tier.tables(l, rk.rank);
                 ensure!(fetch == 0, "a complete tier has a Fetch placement");
                 rk.tier.put(l, &gu, &dn);
             }
-            rk.tier.upload(rk.hip, &rk.dev.stream, 0, LAYERS)?;
+            rk.tier.upload(rk.hip, &rk.dev.stream, 0, geo_layers())?;
             rk.tier_pre = true;
             rk.tier_pre_n.0 += 1;
         }
@@ -7024,7 +7736,11 @@ fn tier_finish(
             Some(e) => {
                 e.plog_m = None;
                 rk.hip.sync_event(&e.plog_ev)?;
-                Some(e.plog.as_slice()[..(LAYERS * m * 40) as usize].to_vec())
+                Some(
+                    e.plog.as_slice()
+                        [..(u64::from(geo_layers() * m) * super::exec::rid_w()) as usize]
+                        .to_vec(),
+                )
             }
             None => None,
         };
@@ -7045,7 +7761,7 @@ fn tier_finish(
                 &rk.dev,
                 &rk.idlog.own,
                 rk.idlog.addr().as_u64(),
-                (LAYERS * m * 40) as usize,
+                (u64::from(geo_layers() * m) * super::exec::rid_w()) as usize,
             )?,
         };
         host_lap(stat, "te_log", tt);
@@ -7056,9 +7772,9 @@ fn tier_finish(
         if staged_pass {
             rk.tier.tier.decay_prefill_seen();
         }
-        for l in 0..LAYERS as usize {
-            let at = l * m as usize * 40;
-            let routed: Vec<u32> = log[at..at + m as usize * 40]
+        for l in 0..geo_layers() as usize {
+            let at = l * m as usize * super::exec::rid_w() as usize;
+            let routed: Vec<u32> = log[at..at + m as usize * super::exec::rid_w() as usize]
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
@@ -7177,6 +7893,11 @@ fn prefill_with(
     let mut hooked = false;
     let m_all = ids.len() as u32;
     let mut staged_front: Option<ChunkConsts> = None;
+    // FN177 (`--fn-pf-laps`): the host turn per chunk (no byte moves)
+    let laps = f.fn_pf_laps;
+    let since_prev = PF177_LAST.with(|c| c.get().map(|t| t.elapsed().as_secs_f64() * 1e3));
+    let mut stage_l = [0.0f64; 5];
+    let _pf177 = Pf177Guard;
     // FN19: a prompt past 2,048 tokens runs in 2,048-row PIECES (each staged on its own: the
     // embedding / PLE staging buffers hold 2,048 rows); the chunk law inside a piece is unchanged
     // (FN38: pieces of the boot's widest chunk, `--fn-max-chunk`)
@@ -7201,21 +7922,57 @@ fn prefill_with(
                  stat: &mut StepStat,
                  a: u32,
                  b: u32|
-     -> anyhow::Result<()> {
+     -> anyhow::Result<[f64; 5]> {
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        let mut l = [0.0f64; 5];
         let (a, b) = (a as usize, b as usize);
-        let mut staged = vec![0u8; (b - a) * 5120];
+        // FN178: the rows gathered under the previous chunk when they are these rows' own
+        let pre = rk
+            .pf178
+            .take(base + a as u32, &ids[a..b], &pids[a * npid..b * npid]);
+        let t0 = Instant::now();
+        let mut staged = if pre.is_some() {
+            Vec::new()
+        } else {
+            vec![0u8; (b - a) * super::run::geo_ple_token_bytes() as usize]
+        };
+        l[0] = ms(t0);
         let g0 = Instant::now();
-        let c = ple
-            .gather(&pids[a * npid..b * npid], &mut staged)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let c = match pre.as_ref() {
+            Some((p, _)) if p.used => saber_mem::ple_tier::PleCounts::default(),
+            Some((p, _)) => p.counts,
+            None => ple
+                .gather(&pids[a * npid..b * npid], &mut staged)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        };
         if let Some(tw) = rk.trace.as_mut() {
             tw.ple(false, &pids[a * npid..b * npid])?;
         }
         stat.ple_ms += g0.elapsed().as_secs_f64() * 1e3;
         stat.ple_hits += c.cache_hits;
         stat.ple_nvme += c.nvme_reads;
-        let e = embed_rows(recs, &ids[a..b])?;
-        buf_h2d(rk, BufK::Emb, &e)?;
+        l[1] = ms(g0);
+        let t0 = Instant::now();
+        let e = if pre.is_some() {
+            Vec::new()
+        } else {
+            embed_rows(recs, &ids[a..b])?
+        };
+        l[2] = ms(t0);
+        let t0 = Instant::now();
+        let (e, staged) = match pre.as_ref() {
+            Some((p, o)) => {
+                let (n, eb) = (b - a, p.emb.len() / p.ids.len());
+                (
+                    &p.emb[o * eb..(o + n) * eb],
+                    &p.staged[o * super::run::geo_ple_token_bytes() as usize
+                        ..(o + n) * super::run::geo_ple_token_bytes() as usize],
+                )
+            }
+            None => (&e[..], &staged[..]),
+        };
+        buf_h2d(rk, BufK::Emb, e)?;
+        l[3] = ms(t0);
         if let Some(im) = img.as_ref() {
             // FN55b: the tower's rows over the image tokens' embedding rows, BEFORE layer 0's
             // hyper-connection expansion (upstream merges into `embed_tokens`' output)
@@ -7232,11 +7989,18 @@ fn prefill_with(
                 )?;
             }
         }
-        buf_h2d(rk, BufK::Rows, &staged)?;
-        Ok(())
+        let t0 = Instant::now();
+        buf_h2d(rk, BufK::Rows, staged)?;
+        l[4] = ms(t0);
+        if let Some((mut p, _)) = pre {
+            // kept for a later piece of the same command (FN113's pieces)
+            p.used = true;
+            rk.pf178.pre = Some(p);
+        }
+        Ok(l)
     };
     if !pieced {
-        stage(rk, ple, &mut stat, 0, m_all)?;
+        stage_l = stage(rk, ple, &mut stat, 0, m_all)?;
     }
     let cut = if pieced {
         if f.fn_chunk > 0 {
@@ -7265,25 +8029,36 @@ fn prefill_with(
         let m = b - a;
         let last = ci + 1 == cuts.len();
         let chunk = lv.chunks;
+        let lt = Instant::now();
+        let lap = |t: &mut Instant| {
+            let v = t.elapsed().as_secs_f64() * 1e3;
+            *t = Instant::now();
+            v
+        };
+        let mut lt_run = lt;
         // a pieced prompt stages each piece at the buffers' row 0
         let srow = if pieced {
-            stage(rk, ple, &mut stat, a, b)?;
+            stage_l = stage(rk, ple, &mut stat, a, b)?;
             0
         } else {
             a
         };
+        let l_stage = lap(&mut lt_run);
         // FN51f-b: the elastic law before the chunk's step law (a long request's borrow lands
         // here, before its first chunk: the gather fills the reclaimed slots)
         elastic_tick(rk, Some((lv.slot, lv.len + a + m)))?;
+        let l_tick = lap(&mut lt_run);
         // FN130: the chunk's exact opens against the cap the tick left (the demand law)
         elastic_demand(
             rk,
             &[(lv.slot, lv.len + a, lv.len + a + m)],
             "prefill chunk",
         )?;
+        let l_dem = lap(&mut lt_run);
         let cc = kv_consts(rk, m, lv.len + a, chunk, lv.slot)?;
+        let l_kvc = lap(&mut lt_run);
         if em.ctl == Ctl::DropCarry && chunk > 0 {
-            for l in 0..LAYERS as usize {
+            for l in 0..geo_layers() as usize {
                 if plan::kind(l as u32) != LayerKind::Qsa {
                     let v = rk.pools.seq(lv.slot, l);
                     rk.pools
@@ -7292,10 +8067,11 @@ fn prefill_with(
             }
         }
         let complete = tier_begin(rk, em, m, true)?;
+        let l_tb = lap(&mut lt_run);
         rk.hip.record_event(&ev.0, &rk.dev.stream)?;
-        let mut input = LayerIn::Embed(rk.emb.addr().as_u64() + u64::from(srow) * H * 2);
-        let rows = rk.rows.addr().as_u64() + u64::from(srow) * H * 2;
-        for l in 0..LAYERS {
+        let mut input = LayerIn::Embed(rk.emb.addr().as_u64() + u64::from(srow) * geo_h() * 2);
+        let rows = rk.rows.addr().as_u64() + u64::from(srow) * geo_h() * 2;
+        for l in 0..geo_layers() {
             em.taps.clear();
             em.qsa_sel = None;
             let st = rk.pools.seq(lv.slot, l as usize);
@@ -7307,9 +8083,10 @@ fn prefill_with(
                 let qb = d2h_in(&rk.dev, &rk.dev.arena, iq, (rows_ * 512 * 2) as usize)?;
                 c.put_sel(l as usize, (lv.len + a) as usize, &sb, &qb);
             }
-            if let Some(c) = cap.as_deref_mut() {
+            // QW4-WP6b: a final-hidden-only capture reads no layer back
+            if let Some(c) = cap.as_deref_mut().filter(|c| !c.resid.is_empty()) {
                 let mm = u64::from(m);
-                let rsd = em.arena.take(mm * W * 2, super::kern::Seed::None)?;
+                let rsd = em.arena.take(mm * geo_w() * 2, super::kern::Seed::None)?;
                 em.materialize(&o.pend, mm, rsd)?;
                 rk.dev.exec(&rk.table, em)?;
                 let g = |x: u64, n: u64| d2h_in(&rk.dev, &rk.dev.arena, x, n as usize);
@@ -7323,8 +8100,8 @@ fn prefill_with(
                     kp,
                     li,
                     a0,
-                    W as usize * 2,
-                    &g(rsd, mm * W * 2)?,
+                    geo_w() as usize * 2,
+                    &g(rsd, mm * geo_w() * 2)?,
                 );
                 Cap::put_rows(
                     &mut c.att,
@@ -7332,8 +8109,8 @@ fn prefill_with(
                     kp,
                     li,
                     a0,
-                    H as usize * 2,
-                    &g(o.att, mm * H * 2)?,
+                    geo_h() as usize * 2,
+                    &g(o.att, mm * geo_h() * 2)?,
                 );
                 if !c.mlp.is_empty() {
                     Cap::put_rows(
@@ -7342,14 +8119,15 @@ fn prefill_with(
                         kp,
                         li,
                         a0,
-                        H as usize * 2,
-                        &g(o.pend.mo, mm * H * 2)?,
+                        geo_h() as usize * 2,
+                        &g(o.pend.mo, mm * geo_h() * 2)?,
                     );
                 }
-                Cap::put_rows(&mut c.ids, c.t, kp, li, a0, 40, &g(o.ids, mm * 40)?);
+                let iw = super::run::cap_ids_w();
+                Cap::put_rows(&mut c.ids, c.t, kp, li, a0, iw, &g(o.ids, mm * iw as u64)?);
                 if let Some(po) = o.ple {
-                    let b = g(po, mm * W * 2)?;
-                    Cap::put_rows(&mut c.ple, c.t, kp, 0, a0, W as usize * 2, &b);
+                    let b = g(po, mm * geo_w() * 2)?;
+                    Cap::put_rows(&mut c.ple, c.t, kp, 0, a0, geo_w() as usize * 2, &b);
                 }
             }
             if let (Some(dir), false) = (tap, em.taps.is_empty()) {
@@ -7414,7 +8192,12 @@ fn prefill_with(
                 mtp_keep_stream(rk, strm, m)?;
             }
             if let Some(c) = cap.as_deref_mut() {
-                let b = d2h_in(&rk.dev, &rk.dev.arena, fx, (u64::from(m) * H * 2) as usize)?;
+                let b = d2h_in(
+                    &rk.dev,
+                    &rk.dev.arena,
+                    fx,
+                    (u64::from(m) * geo_h() * 2) as usize,
+                )?;
                 let keep = c.keep.clone();
                 Cap::put_rows(
                     &mut c.fin,
@@ -7422,7 +8205,7 @@ fn prefill_with(
                     keep.as_deref(),
                     0,
                     a as usize,
-                    H as usize * 2,
+                    geo_h() as usize * 2,
                     &b,
                 );
             }
@@ -7431,6 +8214,7 @@ fn prefill_with(
             }
         }
         rk.hip.record_event(&ev.1, &rk.dev.stream)?;
+        let l_issue = lap(&mut lt_run);
         tier_refill(rk)?;
         // FN119e (`--fn-first-step chunk`): the K-side front's inputs staged while the chunk runs
         // (async behind it, after its last kernel); its kernels go after the pick's reads
@@ -7452,13 +8236,60 @@ fn prefill_with(
                 hooked = true;
             }
         }
-        rk.dev.wait_event(&ev.1, (1u64 << 62) | u64::from(m))?; // FN57: the boot's sleeper
-        if hooked {
-            // the queued seam / rows landed (FN112's event: right behind the chunk)
-            let o = rk.ov112.as_ref().context("FN112's staging")?;
-            rk.dev.wait_event(&o.ev, (1u64 << 62) | u64::from(m))?;
+        let l_post = lap(&mut lt_run);
+        // FN178 (`--fn-pf-pipe on`): the command's next rows gathered on a host thread while the
+        // card runs this chunk (the command's last computed chunk: it ends where they start)
+        let job = match rk.pf178.next.as_ref() {
+            Some((pos, nids)) if last && *pos == base + m_all => {
+                Some((*pos, nids.clone(), ph.ids(lv.ctx, nids)))
+            }
+            _ => None,
+        };
+        let (waited, pre) = std::thread::scope(|sc| {
+            let h = job.map(|(pos, nids, npids)| {
+                let ple = &mut *ple;
+                sc.spawn(move || pre_gather(ple, recs, pos, nids, npids))
+            });
+            let waited = (|| -> anyhow::Result<()> {
+                rk.dev.wait_event(&ev.1, (1u64 << 62) | u64::from(m))?; // FN57: the boot's sleeper
+                if hooked {
+                    // the queued seam / rows landed (FN112's event: right behind the chunk)
+                    let o = rk.ov112.as_ref().context("FN112's staging")?;
+                    rk.dev.wait_event(&o.ev, (1u64 << 62) | u64::from(m))?;
+                }
+                Ok(())
+            })();
+            let tj = Instant::now();
+            let pre = h.map(|h| {
+                let r = h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("FN178: the gather thread panicked"))
+                    .and_then(|r| r);
+                (r, tj)
+            });
+            (waited, pre)
+        });
+        waited?;
+        if let Some((r, tj)) = pre {
+            let p = r?;
+            let late = tj.elapsed().as_secs_f64() * 1e3;
+            let pf = &mut rk.pf178;
+            if late > 0.05 {
+                pf.late += 1;
+                pf.late_ms += late;
+            }
+            pf.gathers += 1;
+            pf.gather_rows += p.ids.len() as u64;
+            pf.gather_ms += p.ms;
+            if let Some(old) = pf.pre.replace(p) {
+                if !old.used {
+                    pf.unused += 1;
+                }
+            }
         }
-        stat.dev_ms += f64::from(rk.hip.elapsed_ms(&ev.0, &ev.1)?);
+        let l_wait = lap(&mut lt_run);
+        let dev_c = f64::from(rk.hip.elapsed_ms(&ev.0, &ev.1)?);
+        stat.dev_ms += dev_c;
         // FN30c: a prefill chunk's copies are never held (no drafter round is its consumer)
         rk.tier.mover.set_hold(false);
         if hooked {
@@ -7468,7 +8299,44 @@ fn prefill_with(
         } else {
             tier_end(rk, complete, m, &mut stat)?;
         }
+        let l_tend = lap(&mut lt_run);
         times(rk, &mut stat)?;
+        let l_times = lap(&mut lt_run);
+        if laps {
+            let s = stage_l;
+            println!(
+                "fnpf177 rank{}: chunk {ci}/{} rows {m} ctx {} pieced {} since_prev_call_ms {} \
+                 stage {l_stage:.3} [alloc {:.3} ple {:.3} embed {:.3} h2d_emb {:.3} h2d_rows {:.3}] \
+                 tick {l_tick:.3} demand {l_dem:.3} kvc {l_kvc:.3} tbegin {l_tb:.3} issue {l_issue:.3} \
+                 post {l_post:.3} wait {l_wait:.3} tend {l_tend:.3} times {l_times:.3} \
+                 pre_dev {:.3} dev {dev_c:.3} total {:.3}",
+                rk.rank,
+                cuts.len(),
+                lv.len + a,
+                pieced,
+                if ci == 0 {
+                    since_prev.map_or("-".to_string(), |v| format!("{v:.3}"))
+                } else {
+                    "-".to_string()
+                },
+                s[0],
+                s[1],
+                s[2],
+                s[3],
+                s[4],
+                l_stage + l_tick + l_dem + l_kvc + l_tb,
+                lt.elapsed().as_secs_f64() * 1e3,
+            );
+            if !pieced {
+                stage_l = [0.0; 5];
+            }
+        }
+        // QW4-DFP-A3: the chunk's rows' taps into the drafter's context (B1: the sequence's slot)
+        if let Some(d) = rk.df2.as_mut() {
+            rk.hip.sync_stream(&rk.dev.stream)?;
+            d.select(lv.slot as usize)?;
+            d.append(u64::from(lv.len + a), 0, u64::from(m))?;
+        }
         lv.chunks += 1;
     }
     lv.len += m_all;
@@ -7522,7 +8390,7 @@ fn prefill_with(
             } else {
                 Vec::new()
             };
-            for l in (3..LAYERS as usize).step_by(4) {
+            for l in (3..geo_layers() as usize).step_by(4) {
                 let st = rk.pools.seq(lv.slot, l);
                 let (p, off) = rk.pools.owner(st.comp)?;
                 let mut v = vec![0u8; g * 256];
@@ -7863,7 +8731,7 @@ fn front_issue_at(
     cc: ChunkConsts,
     hid: u64,
 ) -> anyhow::Result<()> {
-    let st = rk.pools.seq(slot, LAYERS as usize);
+    let st = rk.pools.seq(slot, geo_layers() as usize);
     let t = Instant::now();
     lend_for(rk, em, mc, true, false)?;
     seg(rk, "lend", t);
@@ -8041,13 +8909,23 @@ fn device_top_launch(rk: &mut Rank<'_, '_>, lg: u64, rows: usize) -> anyhow::Res
         dp.rows_max
     );
     let out = dp.out.addr().as_u64();
+    // FN-STACK2: the body (the parent's arguments and grid; the twin runs 1,024 threads a row)
+    let (plugin, symbol, block) = if dp.reg {
+        (PICK_REG_PLUGIN, PICK_REG_SYMBOL, PICK_REG_BLOCK)
+    } else {
+        (PICK_PLUGIN, PICK_SYMBOL, 256)
+    };
+    ensure!(
+        !dp.reg || half <= PICK_REG_MAX_N && half % 8 == 0,
+        "{symbol}: a row of {half} past its 131,072-element / 8-aligned law"
+    );
     let (func, decl) = rk
         .table
-        .get(PICK_PLUGIN, PICK_SYMBOL)
-        .with_context(|| format!("{PICK_PLUGIN}::{PICK_SYMBOL} not loaded"))?;
+        .get(plugin, symbol)
+        .with_context(|| format!("{plugin}::{symbol} not loaded"))?;
     ensure!(
         decl.kernarg_segment_size == 32,
-        "{PICK_SYMBOL}: the manifest's kernargs are {} B, the launch packs 32",
+        "{symbol}: the manifest's kernargs are {} B, the launch packs 32",
         decl.kernarg_segment_size
     );
     let mut args = Vec::with_capacity(32);
@@ -8064,7 +8942,7 @@ fn device_top_launch(rk: &mut Rank<'_, '_>, lg: u64, rows: usize) -> anyhow::Res
     rk.hip.launch(
         func,
         [rows as u32, 1, 1],
-        [256, 1, 1],
+        [block, 1, 1],
         0,
         &rk.dev.stream,
         &mut args,
@@ -8275,6 +9153,15 @@ fn pick_selftest(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
 pub const PICK_PLUGIN: &str = "flashnext_pick";
 /// FN57: see [`PICK_PLUGIN`].
 pub const PICK_SYMBOL: &str = "fn_pick_top64_bf16";
+/// FN-STACK2 (`--fn-pick-reg on`): the register-resident twin's code object, symbol, block and
+/// row law (n <= 1,024 x 128, n % 8 == 0); the parent's arguments and grid.
+pub const PICK_REG_PLUGIN: &str = "flashnext_pick2";
+/// FN-STACK2: see [`PICK_REG_PLUGIN`].
+pub const PICK_REG_SYMBOL: &str = "fn_pick_top64_bf16_r";
+/// FN-STACK2: see [`PICK_REG_PLUGIN`].
+pub const PICK_REG_BLOCK: u32 = 1024;
+/// FN-STACK2: see [`PICK_REG_PLUGIN`].
+pub const PICK_REG_MAX_N: usize = 1024 * 128;
 
 /// FN57: [`row_lse`] with each distinct bf16's term computed ONCE a row (a row of 124,160 logits
 /// holds a few thousand distinct values): the same f32 term for the same input, summed in the
@@ -8853,7 +9740,7 @@ impl Graphs {
                 let steps = k
                     .runs
                     .iter()
-                    .find(|(s, _)| s.1 > LAYERS)
+                    .find(|(s, _)| s.1 > geo_layers())
                     .map_or(0, |(_, x)| x.uses);
                 let uses: u64 = k.runs.values().map(|x| x.uses).sum();
                 format!(
@@ -8971,8 +9858,8 @@ const GATE98_ENT: usize = 16;
 /// runs) cuts it in two; the head rides the last exec.
 fn one_segs(ple: Option<u32>) -> Vec<(u32, u32)> {
     match ple {
-        Some(p) if p > 0 && p < LAYERS => vec![(0, p), (p, LAYERS + 1)],
-        _ => vec![(0, LAYERS + 1)],
+        Some(p) if p > 0 && p < geo_layers() => vec![(0, p), (p, geo_layers() + 1)],
+        _ => vec![(0, geo_layers() + 1)],
     }
 }
 
@@ -9017,7 +9904,7 @@ fn glue_end(
             g.spilled_seeds
         );
     }
-    let l1 = e.min(LAYERS);
+    let l1 = e.min(geo_layers());
     let copy = stride > 0 && complete && a < l1;
     for v in [zb, ob, stride, u64::from(a), u64::from(e), u64::from(copy)] {
         super::dev::fnv(&mut rk.dev.digest, &v.to_le_bytes());
@@ -9028,7 +9915,7 @@ fn glue_end(
     let buf = rk.glue.as_ref().context("FN120b: the glue region")?;
     if copy {
         ensure!(
-            stride == u64::from(m) * 40,
+            stride == u64::from(m) * super::exec::rid_w(),
             "FN120b: the ids stride is m x 40"
         );
         buf_check(rk, m, "the route-id log")?;
@@ -9102,7 +9989,7 @@ fn df_sticky(rk: &Rank<'_, '_>, em: &Emitter<'_>) -> anyhow::Result<[u64; 3]> {
 /// inside it (FN64's cut points: a block's gate waits no later than the per-layer form's and at
 /// most `q - 1` layers earlier), each `(start, end)`.
 fn one_blocks(a: u32, e: u32, q: u32) -> Vec<(u32, u32)> {
-    let end = e.min(LAYERS);
+    let end = e.min(geo_layers());
     let mut pts: Vec<u32> = (a..end).filter(|&l| l == a || l % q == 0).collect();
     pts.push(end);
     pts.windows(2).map(|w| (w[0], w[1])).collect()
@@ -9152,7 +10039,7 @@ fn lazy_capture(
     if !pre && gr.record.is_some() {
         let mask = segs
             .iter()
-            .filter(|s| s.0 < LAYERS)
+            .filter(|s| s.0 < geo_layers())
             .fold(0u64, |m, s| m | (1u64 << s.0));
         gr.trace.push((key, mask));
     }
@@ -9204,8 +10091,8 @@ fn lazy_capture(
             if let Some(d) = em.df.as_mut() {
                 d.armed = true;
             }
-            if a < LAYERS {
-                for l in a..e.min(LAYERS) {
+            if a < geo_layers() {
+                for l in a..e.min(geo_layers()) {
                     if blocks.iter().any(|b| b.0 == l) {
                         let tab = tab.context("FN98: the gate table")?;
                         em.run(
@@ -9222,7 +10109,7 @@ fn lazy_capture(
                     let o = layer(rk, em, l, complete, st, input, rows, cc, stat, false)?;
                     input = LayerIn::Pending(o.pend);
                 }
-                if e > LAYERS {
+                if e > geo_layers() {
                     // FN98: the head rides the step's last exec
                     let LayerIn::Pending(pend) = input else {
                         bail!("FN98: the head before any layer");
@@ -9262,7 +10149,7 @@ fn lazy_capture(
                 run.digest
             );
             ensure!(
-                e <= LAYERS || lg == lk.lg,
+                e <= geo_layers() || lg == lk.lg,
                 "FN64: the head's logits moved ({lg:#x} vs {:#x})",
                 lk.lg
             );
@@ -9282,7 +10169,7 @@ fn lazy_capture(
                 n as u64 == dl + dm + dc,
                 "FN64 run [{a}, {e}): the graph holds {n} nodes; the run issued {dl} launches (FN98 gates {nw}) + {dm} memsets + {dc} copies"
             );
-            if e > LAYERS {
+            if e > geo_layers() {
                 lk.lg = lg;
             }
             if nw > 0 {
@@ -9405,7 +10292,7 @@ fn lazy_precapture(
         // holds the table's): each takes the recorded b1 form's runs
         let b1 = f
             .mtp_law()?
-            .filter(|l| l.adaptive)
+            .filter(|l| l.adaptive || l.conf_stop)
             .map(|l| (l.table_width(1), l.widths_at(1)));
         return lazy_precapture_recorded(rk, em, gr, set_dir, q, cache, cap, b1);
     }
@@ -9417,9 +10304,8 @@ fn lazy_precapture(
     let plans = super::plan::lazy_cover(q, ple);
     let per_form = super::plan::lazy_reachable(q, ple).len() + 1;
     // the bands a step can land in (FN51f), ascending
-    let mut bands: Vec<u32> = super::kvwire::CTX_BANDS
-        .iter()
-        .copied()
+    let mut bands: Vec<u32> = super::kvwire::ctx_bands(rk.max_ctx)
+        .into_iter()
         .filter(|&b| b < rk.max_ctx)
         .collect();
     bands.push(rk.max_ctx);
@@ -9489,7 +10375,7 @@ fn lazy_precapture(
                         keys.push(key);
                         for plan in &plans {
                             let mut v = plan.clone();
-                            v.push((LAYERS, LAYERS + 1));
+                            v.push((geo_layers(), geo_layers() + 1));
                             lazy_capture(
                                 rk, em, gr, key, &v, dp, true, cc, &mut stat, false, cache, true,
                                 None,
@@ -9664,7 +10550,7 @@ fn lazy_precapture_recorded(
             },
         };
         let (plans, orph) = super::plan::lazy_cover_set(&rset);
-        let want = rset.iter().filter(|r| r.1 <= LAYERS).count() - orph + 1;
+        let want = rset.iter().filter(|r| r.1 <= geo_layers()).count() - orph + 1;
         let held: usize = gr.lazy.values().map(|k| k.runs.len()).sum();
         let free = rk.hip.mem_info()?.0;
         if held + want > cache || free < floor {
@@ -9675,7 +10561,7 @@ fn lazy_precapture_recorded(
         nforms += 1;
         for plan in &plans {
             let mut v = plan.clone();
-            v.push((LAYERS, LAYERS + 1));
+            v.push((geo_layers(), geo_layers() + 1));
             lazy_capture(
                 rk, em, gr, key, &v, dp, true, cc, &mut stat, false, cache, true, None,
             )?;
@@ -9741,7 +10627,7 @@ fn step_body(
 ) -> anyhow::Result<u64> {
     let mut input = LayerIn::Embed(rk.emb.addr().as_u64());
     let rows = rk.rows.addr().as_u64();
-    for l in 0..LAYERS {
+    for l in 0..geo_layers() {
         let st = rk.pools.batch(l as usize, dp);
         let o = layer(rk, em, l, complete, st, input, rows, cc, stat, gate)?;
         input = LayerIn::Pending(o.pend);
@@ -9781,12 +10667,16 @@ fn mtp_keep_stream(rk: &mut Rank<'_, '_>, strm: u64, rows: u32) -> anyhow::Resul
         dst_offset: mt.hid.off,
         src: &rk.dev.arena,
         src_offset: strm - base,
-        bytes: u64::from(rows) * W * 2,
+        bytes: u64::from(rows) * geo_w() * 2,
         stream: &rk.dev.stream,
     }])?;
     rk.copies += 1;
     Ok(())
 }
+
+/// QW4-DFP-A3: the tap buffer's rows (the widest pass a DFlash2 harness boot runs: a 2,048-row
+/// prefill chunk).
+const DF2_TAP_ROWS: u64 = 2048;
 
 fn rk_mtp_on(f: &FnFlags) -> bool {
     f.fn_mtp.on() || f.fn_mtp_ref.is_some()
@@ -9802,12 +10692,26 @@ pub(super) fn mtp_verify(f: &FnFlags) -> bool {
 /// 2,048 band; a serve boot at `--fn-max-ctx`. MTP-k keeps k + 1 GDN snapshots a sequence.
 pub(super) fn pools_geometry(f: &FnFlags, prompts: &[Prompt]) -> anyhow::Result<(u32, u32)> {
     let max_ctx = super::run::pools_ctx(f, prompts);
-    ensure!(
-        max_ctx <= ROPE_POS_MAX,
-        "the pools' context {max_ctx} past the checkpoint's {ROPE_POS_MAX} positions"
-    );
-    let pool_w = if mtp_verify(f) { f.mtp_k() + 1 } else { 1 };
+    super::run::check_pools_ctx(max_ctx)?;
+    // QW4-DFP-A3: the DFlash2 loop verifies anchor + 4 drafts (w5)
+    // QW4-DFP-B3: an `auto-df2` boot verifies both drafters' widths (DF2's 8 >= MTP's)
+    let pool_w = if super::df2spec::drafter(f) {
+        super::df2spec::A3_W.max(if mtp_verify(f) { f.mtp_k() + 1 } else { 1 })
+    } else if mtp_verify(f) {
+        f.mtp_k() + 1
+    } else {
+        1
+    };
     Ok((max_ctx, pool_w))
+}
+
+/// FN183: the GDN snapshot rows a sequence region holds for a boot of table stride `pool_w`:
+/// `pool_w`, or `pool_w - 1` under the live-row tail (`--fn-pools-tail on`).
+///
+/// # Errors
+/// As [`FnFlags::pools_tail`].
+pub(super) fn pools_rows(f: &FnFlags, pool_w: u32) -> anyhow::Result<u32> {
+    Ok(if f.pools_tail()? { pool_w - 1 } else { pool_w })
 }
 
 /// Row `t` of sequence `i`'s verify window: the committed token, then the drafts.
@@ -10208,6 +11112,7 @@ pub(super) fn mtp_pass(
         }
         let mt = rk.mtp.as_mut().context("mtp")?;
         mt.launches.insert(format!("d{m}"), got);
+        let i2 = mt.chain.as_ref().and_then(|c| c.i2last);
         mt.graphs.insert(
             gkey,
             MtpGraph {
@@ -10216,16 +11121,22 @@ pub(super) fn mtp_pass(
                 lg,
                 strm,
                 ids,
+                i2,
             },
         );
     }
     if use_graph {
-        let (lg, strm) = {
+        let (lg, strm, i2) = {
             let mt = rk.mtp.as_ref().context("mtp")?;
             let gph = &mt.graphs[&gkey];
             rk.hip.graph_launch(&gph.exec, &rk.dev.stream)?;
-            (gph.lg, gph.strm)
+            (gph.lg, gph.strm, gph.i2)
         };
+        if tail.is_some() {
+            if let Some(dc) = rk.mtp.as_mut().and_then(|x| x.chain.as_mut()) {
+                dc.i2last = i2;
+            }
+        }
         mtp_gather(rk, strm, gather)?;
         rk.hip.record_event(&ev.1, &rk.dev.stream)?;
         pass_done(rk, ev, t_l, tail.is_none())?;
@@ -10236,7 +11147,7 @@ pub(super) fn mtp_pass(
     let n0 = em.forward_launches();
     let tap0 = em.tap_layer;
     if dump.is_some() && rk.tap_mtp {
-        em.tap_layer = 48;
+        em.tap_layer = super::boot_geom().mtp_index() as i32;
         em.taps.clear();
     }
     let x = em.mtp_pre(&w, emb, hid, u64::from(m))?;
@@ -10300,11 +11211,11 @@ pub(super) fn mtp_pass(
         }
         let mm = u64::from(m);
         for (name, a, n) in [
-            ("mtp_final", fin, mm * H * 2),
-            ("mtp_multi", strm, mm * W * 2),
-            ("mtp_attn_out", o.att, mm * H * 2),
-            ("mtp_mlp_out", o.pend.mo, mm * H * 2),
-            ("mtp_rid", o.ids, mm * 40),
+            ("mtp_final", fin, mm * geo_h() * 2),
+            ("mtp_multi", strm, mm * geo_w() * 2),
+            ("mtp_attn_out", o.att, mm * geo_h() * 2),
+            ("mtp_mlp_out", o.pend.mo, mm * geo_h() * 2),
+            ("mtp_rid", o.ids, mm * super::exec::rid_w()),
         ] {
             let b = d2h_in(&rk.dev, &rk.dev.arena, a, n as usize)?;
             std::fs::write(d.join(format!("{name}.rank{}.bin", rk.rank)), b)?;
@@ -10391,12 +11302,20 @@ fn mtp_trace(rk: &mut Rank<'_, '_>, decode: bool, m: u32, ids: u64) -> anyhow::R
         return Ok(());
     }
     rk.hip.sync_stream(&rk.dev.stream)?;
-    let b = d2h_in(&rk.dev, &rk.dev.arena, ids, m as usize * 40)?;
+    let b = d2h_in(
+        &rk.dev,
+        &rk.dev.arena,
+        ids,
+        m as usize * super::exec::rid_w() as usize,
+    )?;
     let v: Vec<u32> = b
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    ensure!(v.iter().all(|&e| e < 512), "an MTP route id out of range");
+    ensure!(
+        v.iter().all(|&e| e < super::boot_geom().experts),
+        "an MTP route id out of range"
+    );
     let kind = if decode {
         saber_mem::route_trace::StepKind::MtpDecode
     } else {
@@ -10427,7 +11346,7 @@ fn mtp_gather(rk: &mut Rank<'_, '_>, strm: u64, gather: &[(u32, u32)]) -> anyhow
             args.extend_from_slice(&a.to_le_bytes());
         }
         args.extend_from_slice(&(w as i32).to_le_bytes());
-        args.extend_from_slice(&(W as i32).to_le_bytes());
+        args.extend_from_slice(&(geo_w() as i32).to_le_bytes());
         args.resize(decl.kernarg_segment_size as usize, 0);
         rk.hip
             .launch(func, [n, 1, 1], [256, 1, 1], 0, &rk.dev.stream, &mut args)?;
@@ -10449,7 +11368,7 @@ fn mtp_gather(rk: &mut Rank<'_, '_>, strm: u64, gather: &[(u32, u32)]) -> anyhow
             dst_offset: 0,
             src: &rk.dev.arena,
             src_offset: strm - base,
-            bytes: gather.len() as u64 * W * 2,
+            bytes: gather.len() as u64 * geo_w() * 2,
             stream: &rk.dev.stream,
         }])?;
         return Ok(());
@@ -10458,10 +11377,10 @@ fn mtp_gather(rk: &mut Rank<'_, '_>, strm: u64, gather: &[(u32, u32)]) -> anyhow
         .iter()
         .map(|&(src, dst)| Job::MemcpyD2d {
             dst: prev,
-            dst_offset: u64::from(dst) * W * 2,
+            dst_offset: u64::from(dst) * geo_w() * 2,
             src: &rk.dev.arena,
-            src_offset: strm - base + u64::from(src) * W * 2,
-            bytes: W * 2,
+            src_offset: strm - base + u64::from(src) * geo_w() * 2,
+            bytes: geo_w() * 2,
             stream: &rk.dev.stream,
         })
         .collect();
@@ -10572,9 +11491,15 @@ fn mtp_first(
             .context("FN3's first generated token")? as u32;
         *toks.last_mut().context("rows")? = g0;
         let raw = super::run::npy_payload(&d.join(pid).join("resid.npy"))?;
-        let per = m as usize * W as usize * 4;
-        ensure!(raw.len() == 48 * per, "resid.npy [48, {m}, 10240] f32");
-        let l47 = &raw[47 * per..48 * per];
+        let per = m as usize * geo_w() as usize * 4;
+        // QW4-WP6: the last layer's row at the boot geometry (Flash-Next: 48 layers, width 10,240)
+        let nl = super::plan::geo_layers() as usize;
+        ensure!(
+            raw.len() == nl * per,
+            "resid.npy [{nl}, {m}, {}] f32",
+            geo_w()
+        );
+        let l47 = &raw[(nl - 1) * per..nl * per];
         let bf: Vec<u8> = l47
             .chunks_exact(4)
             .flat_map(|c| {
@@ -10628,8 +11553,11 @@ fn mtp_rows(
 ) -> anyhow::Result<u64> {
     let m = toks.len() as u32;
     ensure!(m >= 1, "an empty drafter pass");
+    if dump.is_none() && !rk.dev.op_timing && rk.mtp.as_ref().is_some_and(|x| x.pf187.is_some()) {
+        return mtp_rows_async(rk, em, recs, slot, toks, p0, chunk, hid, gather_last);
+    }
     mtp_rows_emb(rk, recs, slot, toks, p0)?;
-    let st = rk.pools.seq(slot, LAYERS as usize);
+    let st = rk.pools.seq(slot, geo_layers() as usize);
     let mut lg = 0;
     for a in (0..m).step_by(MTP_PIECE as usize) {
         let mc = (m - a).min(MTP_PIECE);
@@ -10647,8 +11575,8 @@ fn mtp_rows(
             rk,
             em,
             mc,
-            rk.emb.addr().as_u64() + u64::from(a) * H * 2,
-            hid + u64::from(a) * W * 2,
+            rk.emb.addr().as_u64() + u64::from(a) * geo_h() * 2,
+            hid + u64::from(a) * geo_w() * 2,
             cc,
             st,
             &gather,
@@ -10658,6 +11586,224 @@ fn mtp_rows(
         )?;
     }
     Ok(lg)
+}
+
+/// FN187 (`--fn-pf-mtp-async on`): [`mtp_rows`] without a host sync a piece -- the same pieces,
+/// kernels and inputs in the same order; each piece's embedding rows (text prompts; an image
+/// prompt's rows are staged up front as today) and tables go through the pinned ring async on the
+/// step stream, the passes' events are kept, and the rank waits ONCE at the end (then the pass
+/// times are read, as the synced form's). The KV tier's mirror is guarded while the rows run.
+#[allow(clippy::too_many_arguments)]
+fn mtp_rows_async(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    recs: &PackRecs,
+    slot: u32,
+    toks: &[u32],
+    p0: u32,
+    chunk: u32,
+    hid: u64,
+    gather_last: bool,
+) -> anyhow::Result<u64> {
+    let m = toks.len() as u32;
+    let img = rk.ropes.get(slot as usize).cloned().flatten().is_some();
+    if img {
+        mtp_rows_emb(rk, recs, slot, toks, p0)?;
+    } else {
+        buf_need(rk, m, "the embedding rows")?;
+        ensure!(
+            u64::from(m) * geo_h() * 2 <= rk.emb.len,
+            "FN100: the embedding rows: {m} rows into a {} B buffer",
+            rk.emb.len
+        );
+    }
+    {
+        let pf = rk
+            .mtp
+            .as_mut()
+            .and_then(|x| x.pf187.as_mut())
+            .context("FN187: the ring")?;
+        ensure!(pf.defer.is_empty() && !pf.active, "FN187: rows inside rows");
+        pf.active = true;
+        pf.calls += 1;
+        pf.img_calls += u64::from(img);
+    }
+    if let Some(k) = rk.pools.kvt.as_ref() {
+        k.borrow_mut().track_async(true);
+    }
+    let r = mtp_rows_async_pieces(rk, em, recs, slot, toks, p0, chunk, hid, gather_last, img);
+    // the rows' ONE wait (also after a failed piece: nothing in flight reads the ring after it)
+    let w = pf187_finish(rk);
+    if let Some(k) = rk.pools.kvt.as_ref() {
+        k.borrow_mut().track_async(false);
+    }
+    let lg = r?;
+    w?;
+    Ok(lg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mtp_rows_async_pieces(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    recs: &PackRecs,
+    slot: u32,
+    toks: &[u32],
+    p0: u32,
+    chunk: u32,
+    hid: u64,
+    gather_last: bool,
+    img: bool,
+) -> anyhow::Result<u64> {
+    let m = toks.len() as u32;
+    let st = rk.pools.seq(slot, geo_layers() as usize);
+    let mut lg = 0;
+    for (j, a) in (0..m).step_by(MTP_PIECE as usize).enumerate() {
+        let mc = (m - a).min(MTP_PIECE);
+        let last = a + mc == m;
+        let (si, wait) = pf187_slot(j);
+        if let Some(w) = wait {
+            // the slot's previous piece must have ended before its bytes are rewritten
+            let t = Instant::now();
+            let pf = rk
+                .mtp
+                .as_mut()
+                .and_then(|x| x.pf187.as_mut())
+                .context("FN187: the ring")?;
+            rk.hip.sync_event(&pf.defer[w].1)?;
+            pf.ring_waits += 1;
+            pf.ring_wait_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+        let base = si * pf187_slot_bytes();
+        if !img {
+            let t = Instant::now();
+            let n = mc as usize * geo_h() as usize * 2;
+            let pf = rk
+                .mtp
+                .as_mut()
+                .and_then(|x| x.pf187.as_mut())
+                .context("FN187: the ring")?;
+            embed_rows_into(
+                recs,
+                &toks[a as usize..(a + mc) as usize],
+                &mut pf.ring.as_mut_slice()[base..base + n],
+            )?;
+            rk.hip.memcpy_h2d_at(
+                &rk.emb.own,
+                rk.emb.off + u64::from(a) * geo_h() * 2,
+                pf.ring.slice(base, n).context("FN187: the ring")?,
+                &rk.dev.stream,
+            )?;
+            seg(rk, "rows_emb", t);
+        }
+        let t = Instant::now();
+        let cc = kv_consts_staged(rk, mc, p0 + a, chunk, slot, base + pf187_emb())?;
+        seg(rk, "rows_consts", t);
+        let gather: Vec<(u32, u32)> = if last && gather_last {
+            vec![(mc - 1, slot)]
+        } else {
+            Vec::new()
+        };
+        lg = mtp_pass(
+            rk,
+            em,
+            mc,
+            rk.emb.addr().as_u64() + u64::from(a) * geo_h() * 2,
+            hid + u64::from(a) * geo_w() * 2,
+            cc,
+            st,
+            &gather,
+            false,
+            None,
+            None,
+        )?;
+    }
+    Ok(lg)
+}
+
+/// FN187: the rows' one wait -- the last piece's end event, then every piece's device time into
+/// `pass_ms` (the synced form's record).
+fn pf187_finish(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
+    let t = Instant::now();
+    let mt = rk.mtp.as_mut().context("mtp")?;
+    let pf = mt.pf187.as_mut().context("FN187: the ring")?;
+    pf.active = false;
+    let evs = std::mem::take(&mut pf.defer);
+    if let Some(e) = evs.last() {
+        rk.hip.sync_event(&e.1)?;
+    }
+    pf.end_wait_ms += t.elapsed().as_secs_f64() * 1e3;
+    for (a, b) in &evs {
+        let ms = f64::from(rk.hip.elapsed_ms(a, b)?);
+        mt.pass_ms.push(ms);
+    }
+    seg(rk, "wait", t);
+    Ok(())
+}
+
+/// FN187: [`kv_consts`] staged through the ring slot's table area (from `at`): the same tables,
+/// copies and KV step law in the same order, every upload async from pinned bytes on the stream.
+fn kv_consts_staged(
+    rk: &mut Rank<'_, '_>,
+    m: u32,
+    p0: u32,
+    chunk: u32,
+    slot: u32,
+    at: usize,
+) -> anyhow::Result<ChunkConsts> {
+    let end = at + PF187_TABLES;
+    let mut at = at;
+    let nb = (p0 + m).div_ceil(16) + 1;
+    let (b, offs) = ChunkConsts::host(m, p0, chunk, nb);
+    let base = rk.dev.consts.addr().as_u64();
+    let mut cc = ChunkConsts::at(base, &offs, m, p0, chunk, nb, rk.dev.cs.addr().as_u64());
+    macro_rules! put {
+        ($off:expr, $bytes:expr) => {
+            pf187_put(
+                rk.hip,
+                &rk.dev.stream,
+                rk.mtp
+                    .as_mut()
+                    .and_then(|x| x.pf187.as_mut())
+                    .context("FN187: the ring")?,
+                &mut at,
+                end,
+                &rk.dev.consts,
+                $off,
+                $bytes,
+            )?
+        };
+    }
+    put!(0, &b);
+    if let Some(im) = rk.ropes.get(slot as usize).cloned().flatten() {
+        // FN55b: an image sequence's rows at its M-RoPE positions ([`kv_consts`])
+        let rows: Vec<_> = (0..m).map(|r| (Some(&im.rope), p0 + r)).collect();
+        let p3 = super::vision::pos3_of(&rows);
+        let pb: Vec<u8> = p3.iter().flat_map(|x| x.to_le_bytes()).collect();
+        put!(cc.pos3 - base, &pb);
+    }
+    let Some(kc) = rk.pools.kvt.as_ref() else {
+        return Ok(cc);
+    };
+    let mut k = kc.borrow_mut();
+    k.begin(rk.hip, &rk.dev.stream, &[(slot, p0, p0 + m)], true)?;
+    let rows: Vec<(u32, u32)> = (0..m).map(|r| (slot, p0 + r)).collect();
+    let (ks, _) = super::kvwire::step_tables_of(&k.tables(), &rows, false);
+    ensure!(
+        KV_PREFILL_OFF + ks.len() as u64 <= rk.dev.consts.len(),
+        "a chunk's per-layer slots past the constants"
+    );
+    put!(KV_PREFILL_OFF, &ks);
+    if let Some(ix) = k.ix.as_ref() {
+        let row: Vec<u8> = ix.row(slot)[..cc.nb as usize]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        put!(cc.bt - base, &row);
+    }
+    cc.kslot = base + KV_PREFILL_OFF;
+    cc.kv_row0 = u64::from(slot) * k.row_bytes();
+    Ok(cc)
 }
 
 /// FN15 / FN55b: the embedding rows of a prefill-form drafter pass (`toks` at positions `p0..`)
@@ -10715,7 +11861,7 @@ fn mtp_kv_rows(
         return Ok(());
     }
     mtp_rows_emb(rk, recs, slot, toks, p0)?;
-    let st = rk.pools.seq(slot, LAYERS as usize);
+    let st = rk.pools.seq(slot, geo_layers() as usize);
     for a in (0..m).step_by(MTP_PIECE as usize) {
         let mc = (m - a).min(MTP_PIECE);
         let t = Instant::now();
@@ -10735,8 +11881,8 @@ fn mtp_kv_rows(
         let n0 = em.forward_launches();
         let x = em.mtp_pre(
             &w,
-            rk.emb.addr().as_u64() + u64::from(a) * H * 2,
-            hid + u64::from(a) * W * 2,
+            rk.emb.addr().as_u64() + u64::from(a) * geo_h() * 2,
+            hid + u64::from(a) * geo_w() * 2,
             u64::from(mc),
         )?;
         super::exec::emit_layer_kv_front(em, &w.lw, &st, x, &cc)?;
@@ -10803,7 +11949,7 @@ pub(super) fn mtp_chain_k(
         let t = Instant::now();
         let cc = decode_consts(rk, &p, n)?;
         seg(rk, "consts", t);
-        let st = rk.pools.batch(LAYERS as usize, 0);
+        let st = rk.pools.batch(geo_layers() as usize, 0);
         let hid = rk.mtp.as_ref().context("mtp")?.prev.addr().as_u64();
         let gather: Vec<(u32, u32)> = (0..n as u32).map(|i| (i, i)).collect();
         let emb = rk.emb.addr().as_u64();
@@ -10971,6 +12117,17 @@ fn pass_done(
 ) -> anyhow::Result<()> {
     seg(rk, "launch", t_l);
     if sync {
+        // FN187: a prefill piece of an async `mtp_rows` keeps its events for the rows' one wait
+        if let Some(pf) = rk
+            .mtp
+            .as_mut()
+            .and_then(|m| m.pf187.as_mut())
+            .filter(|p| p.active)
+        {
+            pf.defer.push(ev);
+            pf.pieces += 1;
+            return Ok(());
+        }
         let t = Instant::now();
         rk.hip.sync_event(&ev.1)?;
         seg(rk, "wait", t);
@@ -10995,7 +12152,7 @@ fn emit_tail(
     m: u64,
     t: TailArgs,
 ) -> anyhow::Result<Option<I2Last>> {
-    use saber_kernels::fn22::{IDS_STRIDE, PAY_ROW, SPLITS};
+    use saber_kernels::fn22::{IDS_STRIDE, SPLITS};
     use saber_model::qwen4_exp::layer_graph::Group;
     let half = VOCAB / 2;
     ensure!(
@@ -11027,7 +12184,7 @@ fn emit_tail(
             Group::Head,
         )?;
     }
-    let n = rows * u64::from(PAY_ROW);
+    let n = rows * super::exec::pay_row();
     let pay = em.arena.take(n * 2, Seed::None)?;
     // LR-N: the coupled tail replaces family 10's fused argmax + pack (the same launch count)
     ensure!(
@@ -11202,8 +12359,13 @@ fn emit_int2_part(
     f10: bool,
 ) -> anyhow::Result<I2Last> {
     use saber_kernels::flashnext::fuse86;
-    use saber_kernels::fn33::{nblk, rerank_cols, KC, NG, ROW_BYTES, XBUF_ROWS, XROWS};
+    use saber_kernels::fn33::{nblk, rerank_cols, KC, XBUF_ROWS, XROWS};
     use saber_model::qwen4_exp::layer_graph::Group;
+    // QW4-WP6: the int2 head at the boot hidden (`fn33::NG` / `ROW_BYTES` at 2,560)
+    let (ng, row_bytes) = (
+        super::exec::i2_ng() as usize,
+        super::exec::i2_row_bytes() as usize,
+    );
     let half = VOCAB / 2;
     let nb = nblk(half as u32);
     let nbk = u64::from(nb * KC);
@@ -11218,7 +12380,9 @@ fn emit_int2_part(
         "FN86d family 10 runs the W8-head rerank only"
     );
     let r = u64::from(rows);
-    let xp = em.arena.take(u64::from(XBUF_ROWS) * H * 2, Seed::None)?;
+    let xp = em
+        .arena
+        .take(u64::from(XBUF_ROWS) * geo_h() * 2, Seed::None)?;
     if !f10 {
         em.run(
             "fn_draft_x_gather",
@@ -11230,18 +12394,18 @@ fn emit_int2_part(
     }
     let xs = em
         .arena
-        .take(u64::from(XROWS) * NG as u64 * 4, Seed::None)?;
+        .take(u64::from(XROWS) * ng as u64 * 4, Seed::None)?;
     if !f10 {
         em.run(
             "dflash_head_group_sum_g128",
-            [(u64::from(XROWS) * NG as u64).div_ceil(8), 1, 1],
+            [(u64::from(XROWS) * ng as u64).div_ceil(8), 1, 1],
             256,
             vec![
                 Arg::P(xp),
                 Arg::P(xs),
                 Arg::I(XROWS as i32),
-                Arg::I(H as i32),
-                Arg::I(NG as i32),
+                Arg::I(geo_h() as i32),
+                Arg::I(ng as i32),
             ],
             Group::Head,
         )?;
@@ -11256,8 +12420,8 @@ fn emit_int2_part(
         let vals = em.arena.take(r * u64::from(kk) * 4, Seed::None)?;
         let pos = em.arena.take(r * u64::from(kk) * 4, Seed::None)?;
         let cand = em.arena.take(r * u64::from(kk) * 4, Seed::None)?;
-        let q = em.arena.take(r * H, Seed::None)?;
-        let qs = em.arena.take(r * (H / 128) * 4, Seed::None)?;
+        let q = em.arena.take(r * geo_h(), Seed::None)?;
+        let qs = em.arena.take(r * (geo_h() / 128) * 4, Seed::None)?;
         em.run(
             fuse86::F10_XG,
             [u64::from(XBUF_ROWS), 1, 1],
@@ -11292,10 +12456,10 @@ fn emit_int2_part(
             Arg::P(bidx),
             Arg::I(XROWS as i32),
             Arg::I(half as i32),
-            Arg::I(H as i32),
-            Arg::I(ROW_BYTES as i32),
-            Arg::I(NG as i32),
-            Arg::I(NG as i32),
+            Arg::I(geo_h() as i32),
+            Arg::I(row_bytes as i32),
+            Arg::I(ng as i32),
+            Arg::I(ng as i32),
             Arg::I(nb as i32),
         ],
         Group::Head,
@@ -11387,21 +12551,21 @@ fn emit_int2_part(
         let (q, qs) = match f10b {
             Some(b) => (b.4, b.5),
             None => (
-                em.arena.take(r * H, Seed::None)?,
-                em.arena.take(r * (H / 128) * 4, Seed::None)?,
+                em.arena.take(r * geo_h(), Seed::None)?,
+                em.arena.take(r * (geo_h() / 128) * 4, Seed::None)?,
             ),
         };
         if f10b.is_none() {
             em.run(
                 fn50::ACT_QUANT_SYMBOL,
-                [fn50::act_quant_blocks(r, H), 1, 1],
+                [fn50::act_quant_blocks(r, geo_h()), 1, 1],
                 fn50::ACT_QUANT_THREADS,
                 vec![
                     Arg::P(xp),
                     Arg::P(q),
                     Arg::P(qs),
                     Arg::I(rows as i32),
-                    Arg::I(H as i32),
+                    Arg::I(geo_h() as i32),
                 ],
                 Group::Head,
             )?;
@@ -11420,7 +12584,7 @@ fn emit_int2_part(
                 Arg::P(sc),
                 Arg::I(rows as i32),
                 Arg::I(ncols as i32),
-                Arg::I(H as i32),
+                Arg::I(geo_h() as i32),
                 Arg::I(rows as i32),
                 Arg::I(kk as i32),
                 Arg::I(kk as i32),
@@ -11429,7 +12593,7 @@ fn emit_int2_part(
             Group::Head,
         )?;
     } else {
-        let wc = em.arena.take(ncols * H * 2, Seed::None)?;
+        let wc = em.arena.take(ncols * geo_h() * 2, Seed::None)?;
         em.run(
             "fn_draft_wgather",
             [ncols, 1, 1],
@@ -11445,7 +12609,18 @@ fn emit_int2_part(
             Group::Head,
         )?;
         sc = em.arena.take(r * ncols * 2, Seed::None)?;
-        em.gemm_cell_at("head.tp2", m, half, xp, wc, sc, r, ncols, H, Group::Head)?;
+        em.gemm_cell_at(
+            "head.tp2",
+            m,
+            half,
+            xp,
+            wc,
+            sc,
+            r,
+            ncols,
+            geo_h(),
+            Group::Head,
+        )?;
     }
     if !f10 {
         em.run(
@@ -11482,7 +12657,12 @@ fn draft_head_boot(
     em: &mut Emitter<'_>,
     host: Option<[Vec<u8>; 3]>,
 ) -> anyhow::Result<()> {
-    use saber_kernels::fn33::{quant_row, NG, ROW_BYTES};
+    use saber_kernels::fn33::quant_row_at;
+    // QW4-WP6: the int2 head at the boot hidden (`fn33::NG` / `ROW_BYTES` at 2,560)
+    let (ng, row_bytes) = (
+        super::exec::i2_ng() as usize,
+        super::exec::i2_row_bytes() as usize,
+    );
     // FN61g: `w8-head` -- no bf16 head on the card: the pack built on the host is uploaded
     if rk.head == 0 {
         let Some(h) = rk
@@ -11563,7 +12743,7 @@ fn draft_head_boot(
     let cb: Vec<u8> = sample.iter().flat_map(|x| x.to_le_bytes()).collect();
     let cdev = rk.hip.malloc(cb.len() as u64)?;
     rk.hip.memcpy_h2d_blocking(&cdev, &cb, &rk.dev.stream)?;
-    let wdev = rk.hip.malloc(ns as u64 * H * 2)?;
+    let wdev = rk.hip.malloc(ns as u64 * geo_h() * 2)?;
     em.run(
         "fn_draft_wgather",
         [ns as u64, 1, 1],
@@ -11580,7 +12760,12 @@ fn draft_head_boot(
     )?;
     rk.dev.exec(&rk.table, em)?;
     rk.hip.sync_stream(&rk.dev.stream)?;
-    let wall = d2h_in(&rk.dev, &wdev, wdev.addr().as_u64(), ns * H as usize * 2)?;
+    let wall = d2h_in(
+        &rk.dev,
+        &wdev,
+        wdev.addr().as_u64(),
+        ns * geo_h() as usize * 2,
+    )?;
     let (wqp, sp, zsp) = {
         let h = rk
             .mtp
@@ -11593,15 +12778,15 @@ fn draft_head_boot(
     let mut bad = 0usize;
     for (si, &row) in sample.iter().enumerate() {
         let row = u64::from(row);
-        let hb = H as usize * 2;
+        let hb = geo_h() as usize * 2;
         let w: Vec<u16> = wall[si * hb..(si + 1) * hb]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        let (c, sv, zv) = quant_row(&w);
-        let dc = d2h_in(&rk.dev, wqp, wq + row * ROW_BYTES as u64, ROW_BYTES)?;
-        let ds = d2h_in(&rk.dev, sp, s + row * NG as u64 * 2, NG * 2)?;
-        let dz = d2h_in(&rk.dev, zsp, zs + row * NG as u64 * 2, NG * 2)?;
+        let (c, sv, zv) = quant_row_at(&w);
+        let dc = d2h_in(&rk.dev, wqp, wq + row * row_bytes as u64, row_bytes)?;
+        let ds = d2h_in(&rk.dev, sp, s + row * ng as u64 * 2, ng * 2)?;
+        let dz = d2h_in(&rk.dev, zsp, zs + row * ng as u64 * 2, ng * 2)?;
         let le = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
         bad += usize::from(dc != c || ds != le(&sv) || dz != le(&zv));
     }
@@ -11609,9 +12794,9 @@ fn draft_head_boot(
         "fndrafthead rank{}: the int2 draft head built on the card in {:.2} s ({:.1} MiB: codes {} B/row + S/ZS {} groups; the ledger class fn.draft.int2); K {k} candidates a rank; host law vs the card on {} sample rows: {} differ",
         rk.rank,
         t0.elapsed().as_secs_f64(),
-        saber_kernels::fn33::pack_bytes(u64::from(n)) as f64 / 1_048_576.0,
-        ROW_BYTES,
-        NG,
+        saber_kernels::fn33::pack_bytes_at(u64::from(n), geo_h() as usize) as f64 / 1_048_576.0,
+        row_bytes,
+        ng,
         sample.len(),
         bad
     );
@@ -11738,13 +12923,52 @@ fn chain_input_bytes(
     tabs: &[(Vec<u8>, Vec<u32>)],
     acc: Option<&[u32]>,
 ) -> anyhow::Result<Vec<u8>> {
+    let (stage, slot) = chain_stage(rk, sel1, n, acc)?;
+    let mut b = vec![0u8; (IN_STAGE + tabs.len() as u64 * slot) as usize];
+    b[..stage.len()].copy_from_slice(&stage);
+    for (j, (tb, _)) in tabs.iter().enumerate() {
+        ensure!(tb.len() as u64 <= slot, "a chain table past its slot");
+        let a = (IN_STAGE + j as u64 * slot) as usize;
+        b[a..a + tb.len()].copy_from_slice(tb);
+    }
+    Ok(b)
+}
+
+/// QW4-ISSUE: [`chain_input_bytes`] held compactly (the stage + the tables, moved in; the zero
+/// tails never built): `.full()` is that Vec byte for byte.
+fn chain_input_img(
+    rk: &Rank<'_, '_>,
+    sel1: &[i32],
+    n: usize,
+    tabs: Vec<Vec<u8>>,
+    acc: Option<&[u32]>,
+) -> anyhow::Result<super::dstep::ChainImg> {
+    let (stage, slot) = chain_stage(rk, sel1, n, acc)?;
+    for tb in &tabs {
+        ensure!(tb.len() as u64 <= slot, "a chain table past its slot");
+    }
+    Ok(super::dstep::ChainImg {
+        stage,
+        tabs,
+        slot: slot as usize,
+    })
+}
+
+/// The chain inputs' stage (`IN_STAGE` bytes: the pass counter 0, the selections, the coupled
+/// region) and the table slot.
+fn chain_stage(
+    rk: &Rank<'_, '_>,
+    sel1: &[i32],
+    n: usize,
+    acc: Option<&[u32]>,
+) -> anyhow::Result<(Vec<u8>, u64)> {
     let dc = rk
         .mtp
         .as_ref()
         .and_then(|m| m.chain.as_ref())
         .context("the device chain")?;
     let slot = dc.slot;
-    let mut b = vec![0u8; (IN_STAGE + tabs.len() as u64 * slot) as usize];
+    let mut b = vec![0u8; IN_STAGE as usize];
     if let (Some(c), Some(acc)) = (dc.couple.as_ref(), acc) {
         let r = super::couple::couple_region(&c.cur, acc, n);
         let a = super::couple::IN_COUPLE as usize;
@@ -11767,12 +12991,7 @@ fn chain_input_bytes(
         let a = IN_SELC as usize + 4 * i;
         b[a..a + 4].copy_from_slice(&sc.to_le_bytes());
     }
-    for (j, (tb, _)) in tabs.iter().enumerate() {
-        ensure!(tb.len() as u64 <= slot, "a chain table past its slot");
-        let a = (IN_STAGE + j as u64 * slot) as usize;
-        b[a..a + tb.len()].copy_from_slice(tb);
-    }
-    Ok(b)
+    Ok((b, slot))
 }
 
 /// LR-N: one round's coupled rows counted (`fncouple`'s end line).
@@ -11825,7 +13044,7 @@ fn chain_passes(
         .as_ref()
         .and_then(|m| m.chain.as_ref())
         .is_some_and(|c| c.conf.is_some());
-    let st = rk.pools.batch(LAYERS as usize, 0);
+    let st = rk.pools.batch(geo_layers() as usize, 0);
     let hid = rk.mtp.as_ref().context("mtp")?.prev.addr().as_u64();
     let emb = rk.emb.addr().as_u64();
     let gather: Vec<(u32, u32)> = (0..n as u32).map(|i| (i, i)).collect();
@@ -11909,7 +13128,7 @@ fn chain_graph(
         .and_then(|m| m.chain.as_ref())
         .context("chain")?
         .slot;
-    let st = rk.pools.batch(LAYERS as usize, 0);
+    let st = rk.pools.batch(geo_layers() as usize, 0);
     let hid = rk.mtp.as_ref().context("mtp")?.prev.addr().as_u64();
     let emb = rk.emb.addr().as_u64();
     let gather: Vec<(u32, u32)> = (0..n as u32).map(|i| (i, i)).collect();
@@ -11981,6 +13200,7 @@ fn chain_graph(
                 lg,
                 strm,
                 ids,
+                i2: None,
             },
         );
     }
@@ -12119,7 +13339,7 @@ fn check_pass(
             &rk.dev,
             &rk.emb.own,
             rk.emb.addr().as_u64(),
-            sel.len() * H as usize * 2,
+            sel.len() * geo_h() as usize * 2,
         )?;
         (d, e)
     };
@@ -12274,7 +13494,7 @@ fn drafter_round(
     rd(rk, "rd_emb_rows", t);
     if s1 {
         // the FN100 tails reclaimed first, as `buf_h2d` does before its copy
-        let rows = (e.len() as u64).div_ceil(H * 2);
+        let rows = (e.len() as u64).div_ceil(geo_h() * 2);
         buf_need(rk, u32::try_from(rows)?, "the embedding rows")?;
     } else {
         // FN58c: the step's stream drained first (the work still queued when the round starts),
@@ -12317,7 +13537,7 @@ fn drafter_round(
     seg(rk, "consts1", t);
     rd(rk, "rd_consts", t);
     let t = Instant::now();
-    let sv = rk.pools.batch(LAYERS as usize, 0);
+    let sv = rk.pools.batch(geo_layers() as usize, 0);
     let hid = rk.mtp.as_ref().context("mtp")?.hid.addr().as_u64();
     let gather: Vec<(u32, u32)> = (0..n as u32)
         .map(|i| (i * w + acc[i as usize], i))
@@ -12346,8 +13566,9 @@ fn drafter_round(
         } else {
             chain_inputs(rk, &sel1, n, &tabs, cacc)?;
         }
-        if cacc.is_some() {
+        if let Some(a) = cacc {
             couple_count(rk, n);
+            conf_couple(rk, n, a);
         }
         let tail = tail_args(rk, IN_SEL1, bucket)?;
         emb_count(rk, 1, bucket);
@@ -12548,7 +13769,7 @@ fn chain_selftest(
             &rk.dev,
             &rk.emb.own,
             rk.emb.addr().as_u64(),
-            8 * H as usize * 2,
+            8 * geo_h() as usize * 2,
         )?;
         got.push((ids[..8].to_vec(), e));
     }
@@ -12556,7 +13777,7 @@ fn chain_selftest(
     let ok_ids = ids.iter().zip(&want).filter(|(a, b)| a == b).count();
     let ok_emb = (0..8)
         .filter(|&r| {
-            let n = H as usize * 2;
+            let n = geo_h() as usize * 2;
             e[r * n..(r + 1) * n] == wemb[r * n..(r + 1) * n]
         })
         .count();
@@ -12719,6 +13940,14 @@ fn moe_sync_check(rk: &Rank<'_, '_>, em: &Emitter<'_>) -> anyhow::Result<(u64, u
         em.route163_n[1][0],
         em.route163_n[1][1]
     );
+    // FN179's which-path counter: prefill dq downs on a flashnext_hc179 symbol / shipped
+    println!(
+        "fnpfd179 rank{}: arm {}; prefill dq downs on a flashnext_hc179 symbol {}, on the shipped down {}",
+        rk.rank,
+        saber_kernels::flashnext::down179::names(em.rules.hc.down179),
+        em.down179_n[0],
+        em.down179_n[1]
+    );
     // FN131's which-path counter: fp8-mixer decode downs on a flashnext_hc131 symbol / shipped
     println!(
         "fnhcd131 rank{}: arm {}; decode downs on a flashnext_hc131 symbol {}, on the shipped down {}",
@@ -12829,7 +14058,8 @@ fn moe_sync_check(rk: &Rank<'_, '_>, em: &Emitter<'_>) -> anyhow::Result<(u64, u
                     0
                 }
             };
-            for j in 0..super::dev::MIX_WGS {
+            // QW4-WP6e: the workgroups the geometry's kernel runs (40 at 2,560, 32 at 2,048)
+            for j in 0..super::dev::mix_wgs(geo_h()) {
                 let v = word(super::dev::MIX_CTR0 + j);
                 lo = lo.min(v);
                 hi = hi.max(v);
@@ -12882,7 +14112,7 @@ fn chain_report(rk: &mut Rank<'_, '_>, out: &Path) -> anyhow::Result<Value> {
             .join(", ")
     );
     if let Some(dc) = mt.chain.as_ref() {
-        let rb = H * 2;
+        let rb = geo_h() * 2;
         println!(
             "fnembed99 rank{rank}: placement {} -- {} B; {} chain tails read {} embedding rows \
              ({:.1} rows a tail, {:.3} MiB{})",
@@ -13038,7 +14268,7 @@ pub(super) fn decode_step_with(
     let b = bucket as usize;
     let wu = w as usize;
     ensure!(
-        (1..=super::exec::WMAX).contains(&w) && w <= rk.pools.pool_w,
+        (1..=crate::flashnext::exec::wmax()).contains(&w) && w <= rk.pools.pool_w,
         "verify width {w} (the pools hold {} snapshots a sequence)",
         rk.pools.pool_w
     );
@@ -13154,7 +14384,7 @@ pub(super) fn decode_step_with(
     // the rewind to the committed tokens)
     let g0 = Instant::now();
     let ovl = rk.ple_ov.is_some();
-    let rb = (H * 2) as usize;
+    let rb = (geo_h() * 2) as usize;
     let nst = b * wu * rb;
     // FN58b: the rows still to gather (row, ids) -- the drafts', and a committed token's whose
     // stash (gathered under the drafter round) does not match
@@ -13226,7 +14456,10 @@ pub(super) fn decode_step_with(
             }
         }
         let g = ple
-            .gather(&all, &mut staged[..n * wu * 5120])
+            .gather(
+                &all,
+                &mut staged[..n * wu * super::run::geo_ple_token_bytes() as usize],
+            )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         stat.ple_hits += g.cache_hits;
         stat.ple_nvme += g.nvme_reads;
@@ -13237,7 +14470,11 @@ pub(super) fn decode_step_with(
                 let pids = ph.ids_step(&mut c, &[tok_of_row(lv.next, &dloc, i, t)]);
                 let r = i * wu + t;
                 let g = ple
-                    .gather(&pids, &mut staged[r * 5120..(r + 1) * 5120])
+                    .gather(
+                        &pids,
+                        &mut staged[r * super::run::geo_ple_token_bytes() as usize
+                            ..(r + 1) * super::run::geo_ple_token_bytes() as usize],
+                    )
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 if let Some(tw) = rk.trace.as_mut() {
                     tw.ple(true, &pids)?;
@@ -13323,7 +14560,9 @@ pub(super) fn decode_step_with(
     };
     if use_graph {
         // FN64: the layers whose gate waits this step (copies in flight), before any gate
-        let gated: Vec<bool> = (0..LAYERS).map(|l| rk.tier.mover.in_flight(l)).collect();
+        let gated: Vec<bool> = (0..geo_layers())
+            .map(|l| rk.tier.mover.in_flight(l))
+            .collect();
         // FN53c: a miss-flag step's graphs hold one more launch a layer: their own forms
         // (parity + 2; never recorded for the pre-capture)
         let xm_key = if rk.xmiss.as_ref().is_some_and(|x| x.step) {
@@ -13340,7 +14579,7 @@ pub(super) fn decode_step_with(
             } else {
                 let mut v =
                     plan::lazy_runs(|l| gated[l as usize], q, at_l1.then_some(plan::PLE_LAYER));
-                v.push((LAYERS, LAYERS + 1));
+                v.push((geo_layers(), geo_layers() + 1));
                 v
             };
             // FN119d: a run to capture syncs the stream (the round with it): resolve first
@@ -13374,13 +14613,13 @@ pub(super) fn decode_step_with(
             )?;
             v
         } else if per_layer {
-            (0..=LAYERS).map(|l| (l, l + 1)).collect()
+            (0..=geo_layers()).map(|l| (l, l + 1)).collect()
         } else {
-            vec![(0, LAYERS + 1)]
+            vec![(0, geo_layers() + 1)]
         };
         if !per_layer && lazy.is_none() {
             // ONE graph: every layer's copies must land before it (law 3, hoisted)
-            for l in 0..LAYERS {
+            for l in 0..geo_layers() {
                 rk.tier
                     .mover
                     .gate(l, &rk.dev.stream)
@@ -13400,7 +14639,7 @@ pub(super) fn decode_step_with(
             if per_layer {
                 let mut input = LayerIn::Embed(rk.emb.addr().as_u64());
                 let rows = rk.rows.addr().as_u64();
-                for l in 0..LAYERS {
+                for l in 0..geo_layers() {
                     let st = rk.pools.batch(l as usize, dp);
                     let mut out = None;
                     let (e, g, n) = cap(rk, &mut |rk| {
@@ -13515,7 +14754,7 @@ pub(super) fn decode_step_with(
                     one98.0 += 1;
                 }
             }
-            let n = LAYERS as usize * GATE98_ENT;
+            let n = geo_layers() as usize * GATE98_ENT;
             rk.hip.memcpy_h2d_at(
                 tdev,
                 0,
@@ -13583,7 +14822,7 @@ pub(super) fn decode_step_with(
             // own layers' copies (FN64: a run's gates all before its graph -- a run has copies in
             // flight only for its first quantum), so the LRU's promotions overlap the layers before
             for i in if (per_layer || lazy.is_some()) && gr.one.is_none() {
-                a..e.min(LAYERS)
+                a..e.min(geo_layers())
             } else {
                 0..0
             } {
@@ -13817,6 +15056,9 @@ fn decode(
     if rk.mtp.is_some() && mtp_verify(f) {
         return verify::decode_mtp(rk, em, ple, ph, recs, lives, n, f, gr, dp, group);
     }
+    if super::df2spec::on(f) {
+        return verify::decode_df2(rk, em, ple, ph, recs, lives, n, f, gr, dp, group);
+    }
     let mut res = Decoded {
         acc: Vec::new(),
         widths: Vec::new(),
@@ -13851,6 +15093,10 @@ fn decode(
         let reqs: Vec<RowReq> = (0..b)
             .map(|i| ref_req(group.get(i).copied(), t as usize))
             .collect();
+        // FITQ-I4b: the idle-gap probe (`--fn-decode-gap-ms`; outside the step's timer)
+        if f.fn_decode_gap_ms > 0 && t % 8 == 0 {
+            std::thread::sleep(Duration::from_millis(f.fn_decode_gap_ms));
+        }
         let (outs, stat) = decode_step(
             rk,
             em,
@@ -13890,7 +15136,7 @@ fn decode(
             let e = embed_rows(recs, &toks)?;
             buf_h2d(rk, BufK::Emb, &e)?;
             let cc = decode_consts(rk, &pp, b)?;
-            let st = rk.pools.batch(LAYERS as usize, 0);
+            let st = rk.pools.batch(geo_layers() as usize, 0);
             let hid = rk.mtp.as_ref().context("mtp")?.hid.addr().as_u64();
             let gather: Vec<(u32, u32)> = (0..b as u32).map(|i| (i, i)).collect();
             rk.mtp.as_mut().context("mtp")?.pass_ms.clear();
@@ -13929,14 +15175,14 @@ impl Pools {
             k.borrow_mut().move_seq(from, to)?;
         }
         // index 48 = the MTP drafter's own KV / indexer pools (FN15b: they move with the slot)
-        for l in 0..=LAYERS as usize {
+        for l in 0..=geo_layers() as usize {
             let (a, z) = (self.seq(from, l), self.seq(to, l));
             let spans: Vec<(u64, u64, u64)> =
-                if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+                if l == geo_layers() as usize || plan::kind(l as u32) == LayerKind::Qsa {
                     vec![
                         (z.kv, a.kv, self.kvb_of(l)),
-                        (z.ring, a.ring, RING * 256),
-                        (z.ringp, a.ringp, RING * 24),
+                        (z.ring, a.ring, crate::flashnext::exec::ring() * 256),
+                        (z.ringp, a.ringp, crate::flashnext::exec::ring() * 24),
                         // FN51: a paged store moves its row (the tier's `move_seq`), no byte
                         (
                             z.comp,
@@ -13951,7 +15197,7 @@ impl Pools {
                 } else {
                     vec![
                         (z.cst, a.cst, self.cb),
-                        (z.h[0], a.h[0], u64::from(self.pool_w) * self.hb),
+                        (z.h[0], a.h[0], u64::from(self.rows) * self.hb),
                         (z.h[1], a.h[1], self.hb),
                     ]
                 };
@@ -14036,10 +15282,10 @@ fn grow(
                     // FN16: the drafter's stream row moves with its slot
                     rk.hip.run_batch(&[Job::MemcpyD2d {
                         dst: &mt.prev,
-                        dst_offset: k as u64 * W * 2,
+                        dst_offset: k as u64 * geo_w() * 2,
                         src: &mt.prev,
-                        src_offset: last as u64 * W * 2,
-                        bytes: W * 2,
+                        src_offset: last as u64 * geo_w() * 2,
+                        bytes: geo_w() * 2,
                         stream: &rk.dev.stream,
                     }])?;
                 }
@@ -14248,6 +15494,18 @@ struct SrvState {
     /// FN16: the MTP width law (`None` at SPEC 0), the verify step awaiting its commit, the last
     /// prompt chunk awaiting its first drafter pass, the counters on `/metrics`.
     law: Option<verify::MtpLaw>,
+    /// QW4-DFP-B3 (`auto-df2`): the other side's law (swapped with `law` at each switch) and the
+    /// switch (`None` on every other boot).
+    law_alt: Option<verify::MtpLaw>,
+    asw: Option<super::df2spec::AutoSw>,
+    /// QW4-DFP-B4 (`auto-df2`): the DF2 side's MTP-layer holes by pool slot (the hole's first
+    /// position, the token after each stashed row) and the stashed target-stream rows
+    /// `[MAX_SEQS + 1][HOLE_ROWS][W]`; rebuilt by one prefill-form MTP pass (`mtp_hole_flush`)
+    /// before the slot's first MTP step, a move, or a full stash.
+    mh: Vec<Option<(u32, Vec<u32>)>>,
+    mh_buf: Option<DevicePtr>,
+    /// (flushes, rows rebuilt, flush ms, rows stashed, DF2-side first rounds with no MTP round)
+    mh_n: (u64, u64, f64, u64, u64),
     pend: Option<Pend>,
     last_chunk: Option<(Vec<u32>, u32, u32)>,
     ms: MtpStats,
@@ -14503,8 +15761,8 @@ fn mtp_after_chunk(
     lv.stash = d2h_in(
         &rk.dev,
         &mt.hid.own,
-        hid + u64::from(m - 1) * W * 2,
-        (W * 2) as usize,
+        hid + u64::from(m - 1) * geo_w() * 2,
+        (geo_w() * 2) as usize,
     )?;
     Ok(None)
 }
@@ -14841,8 +16099,8 @@ fn end_block(
     lv.stash = d2h_in(
         &rk.dev,
         &rk.mtp.as_ref().context("mtp")?.hid.own,
-        hid + (m - 1) * W * 2,
-        (W * 2) as usize,
+        hid + (m - 1) * geo_w() * 2,
+        (geo_w() * 2) as usize,
     )?;
     let mtp_ms = te.elapsed().as_secs_f64() * 1e3;
     match prep {
@@ -15067,7 +16325,7 @@ fn first_dev_issue(
             let src = mt
                 .hid
                 .addr()
-                .offset(u64::from(m - 1) * W * 2)
+                .offset(u64::from(m - 1) * geo_w() * 2)
                 .context("FN119f: the stash row")?;
             let e = rk
                 .ahead
@@ -15076,7 +16334,7 @@ fn first_dev_issue(
                 .context("FN119f: the early buffers")?;
             rk.hip.memcpy_d2h_addr(
                 e.stash
-                    .slice_mut(0, (W * 2) as usize)
+                    .slice_mut(0, (geo_w() * 2) as usize)
                     .context("FN119f: the stash read-back")?,
                 src,
                 &rk.dev.stream,
@@ -15100,8 +16358,8 @@ fn first_dev_issue(
                 dst: &own,
                 dst_offset: off,
                 src: &own,
-                src_offset: off + u64::from(m - 1) * W * 2,
-                bytes: W * 2,
+                src_offset: off + u64::from(m - 1) * geo_w() * 2,
+                bytes: geo_w() * 2,
                 stream: &rk.dev.stream,
             }])?;
         }
@@ -15151,7 +16409,7 @@ fn first_dev_issue(
 /// FN119f: the chunk's route log (`m` rows) read back behind it into the early pinned buffer (its
 /// event); the deferred tier end reads it there.
 fn plog_queue(rk: &mut Rank<'_, '_>, m: u32) -> anyhow::Result<()> {
-    let n = (LAYERS * m * 40) as usize;
+    let n = (u64::from(geo_layers() * m) * super::exec::rid_w()) as usize;
     let src = rk.idlog.addr();
     let e = rk
         .ahead
@@ -15304,6 +16562,8 @@ fn run_chunk_as(
     // round will be the `kv` form at pool slot 0 (alone in the ready set, a chain to run, no image)
     rk.front_want = last
         && super::run::first_step_front(f)
+        // QW4-DFP-B4b: no MTP first round on the auto-df2 DF2 side
+        && !st.asw.is_some_and(|a| a.df2)
         && st.ds.next()
         && st.ready == 0
         && lv.slot == 0
@@ -15324,6 +16584,7 @@ fn run_chunk_as(
         Some(x)
             if last
                 && super::run::first_step_dev(f)
+                && !st.asw.is_some_and(|a| a.df2)
                 && st.ready == 0
                 && lv.slot == 0
                 && next_k(st) > 1
@@ -15393,11 +16654,25 @@ fn run_chunk_as(
         let tm = Instant::now();
         let n0 = rk.mtp.as_ref().map_or(0, |m| m.pass_ms.len());
         st.last_chunk = mtp_after_chunk(rk, em, recs, lv, ids, last)?;
+        let mut dsum = 0.0;
         if let Some(mt) = rk.mtp.as_ref() {
             st.ms.passes += (mt.pass_ms.len() - n0) as u64;
-            st.ms.dev_ms += mt.pass_ms[n0..].iter().sum::<f64>();
+            dsum = mt.pass_ms[n0..].iter().sum::<f64>();
+            st.ms.dev_ms += dsum;
         }
-        st.ms.host_ms += tm.elapsed().as_secs_f64() * 1e3;
+        let wall = tm.elapsed().as_secs_f64() * 1e3;
+        st.ms.host_ms += wall;
+        if f.fn_pf_laps {
+            // FN178: the drafter rows' turn split (wall = device passes + the host between them)
+            println!(
+                "fnpf178 rank{}: mtp rows {} last {last} passes {} wall {wall:.3} dev {dsum:.3} \
+                 host {:.3}",
+                rk.rank,
+                ids.len(),
+                rk.mtp.as_ref().map_or(0, |m| m.pass_ms.len() - n0),
+                wall - dsum
+            );
+        }
     }
     if let (Some(k), Some(pc)) = (key, st.pc.as_mut()) {
         if store {
@@ -15435,6 +16710,10 @@ fn apply(
         for (i, x) in st.slots.iter().enumerate() {
             rk.ropes[i] = x.as_ref().and_then(|l| l.img.clone());
         }
+    }
+    // FN182: a stopped round's passes all issued before any command but its commit
+    if !matches!(cmd, Cmd::Commit { .. }) {
+        cstop_complete(rk, em)?;
     }
     // FN119d (`next`): a round a commit left pending is read before any other command
     if st.rpend.is_some() && !matches!(cmd, Cmd::Decode { .. }) {
@@ -15516,10 +16795,14 @@ fn apply(
             req,
             last,
             ah,
+            next,
         } => {
             let mut lv = st.slots[*slot as usize]
                 .take()
                 .context("prefill into an empty slot")?;
+            // FN178: the rows after this command's ids are gathered under its last computed chunk
+            rk.pf178.next = (!next.is_empty() && super::run::pf_pipe_on(f))
+                .then(|| (lv.len + ids.len() as u32, next.clone()));
             lookup_extend(&lv, ids);
             // FN119f: the first token's device block, taken by the last piece's chunk
             ensure!(
@@ -15529,6 +16812,7 @@ fn apply(
             rk.first_ah = ah.clone().map(|a| (a, *dp));
             let r = prefill_cached(rk, em, ple, ph, recs, f, st, &mut lv, ids, req, *last);
             rk.first_ah = None;
+            rk.pf178.command_end();
             if *last && lv.img.is_some() {
                 st.i125.prompts += 1;
                 // FN125: a prompt in whose prefill no computed chunk touched an image run: the
@@ -15553,6 +16837,11 @@ fn apply(
         }
         Cmd::Ready { slot, to } => {
             let (s, t) = (*slot, *to);
+            // QW4-DFP-B4: no hole crosses a slot move
+            if s != t {
+                mtp_hole_flush_all(rk, em, recs, st, "move")?;
+            }
+            st.mh[s as usize] = None;
             ensure!(
                 t as usize == st.ready,
                 "ready at {t}, the ready set ends at {}",
@@ -15576,10 +16865,16 @@ fn apply(
                     rk.pools.move_slot(rk.hip, &rk.dev, s, t)?;
                     rk.pools.move_slot(rk.hip, &rk.dev, SPARE, s)?;
                     st.slots.swap(s as usize, t as usize);
+                    if let Some(d) = rk.df2.as_mut() {
+                        d.swap(s as usize, t as usize);
+                    }
                     st.moves += 3;
                 } else {
                     rk.pools.move_slot(rk.hip, &rk.dev, s, t)?;
                     st.slots.swap(s as usize, t as usize);
+                    if let Some(d) = rk.df2.as_mut() {
+                        d.swap(s as usize, t as usize);
+                    }
                     st.moves += 1;
                 }
                 for (i, x) in st.slots.iter_mut().enumerate() {
@@ -15594,10 +16889,18 @@ fn apply(
             let k = *from as usize;
             ensure!(k < st.ready, "leave from {k}: not a ready slot");
             let last = st.ready - 1;
+            // QW4-DFP-B4: the leaving sequence's hole is dropped; the moved one's rebuilt first
+            st.mh[k] = None;
+            if k != last {
+                mtp_hole_flush(rk, em, recs, st, last, "move")?;
+            }
             st.slots[k] = None;
             if k != last {
                 rk.pools.move_slot(rk.hip, &rk.dev, last as u32, k as u32)?;
                 st.slots.swap(k, last);
+                if let Some(d) = rk.df2.as_mut() {
+                    d.swap(k, last);
+                }
                 if let Some(l) = st.slots[k].as_mut() {
                     l.slot = k as u32;
                 }
@@ -15610,6 +16913,7 @@ fn apply(
         Cmd::Free { slot } => {
             ensure!(*slot as usize >= st.ready, "free {slot}: a ready slot");
             st.slots[*slot as usize] = None;
+            st.mh[*slot as usize] = None;
             if let Some(k) = rk.pools.kvt.as_ref() {
                 k.borrow_mut().release(*slot)?;
             }
@@ -15641,7 +16945,7 @@ fn apply(
                 toks.len() == n && reqs.len() == n,
                 "decode: {n} ready slots"
             );
-            let mtp = rk.mtp.is_some() && st.law.is_some();
+            let mtp = (rk.mtp.is_some() || super::df2spec::on(f)) && st.law.is_some();
             ensure!(w == 1 || mtp, "a width-{w} step without the MTP law");
             // FN119d (`next`): the pending round feeds this step early only at its own shape (the
             // same ready set, a chain long enough for the width); otherwise it is read now
@@ -15926,6 +17230,54 @@ fn apply(
                 st.ms.committed += u64::from(a + 1);
                 lv.drafts.clear();
             }
+            // QW4-DFP-B1: the DFlash2 drafter after the commit (no MTP layer, no issue-ahead)
+            if super::df2spec::on(f) {
+                df2_after_commit(rk, st, &pend.pos0, w, acc, last)?;
+                return Ok((Vec::new(), Vec::new()));
+            }
+            // QW4-DFP-B3 (`auto-df2`): the DF2 context takes this verify's kept taps on EVERY step;
+            // the switch reads the ready set; a DF2 side keeps the MTP layer's KV (pass 1 over the
+            // verify rows, or the round issued ahead drained) and drafts the DF2 round
+            if let Some(mut sw) = st.asw {
+                df2_append(rk, st, &pend.pos0, w, acc, false)?;
+                if sw.observe(bucket_for(n)) {
+                    std::mem::swap(&mut st.law, &mut st.law_alt);
+                    if sw.switches <= 64 || sw.switches % 256 == 0 {
+                        println!(
+                            "fndf2 b3 rank{}: switch {} -> {} at n {n} (law {})",
+                            rk.rank,
+                            sw.switches,
+                            if sw.df2 { "dflash2" } else { "mtp" },
+                            st.law
+                                .as_ref()
+                                .map_or("none".to_owned(), ToString::to_string)
+                        );
+                    }
+                }
+                st.asw = Some(sw);
+                if sw.df2 {
+                    if issued.is_some_and(|i| i.round) {
+                        cstop_complete(rk, em)?;
+                        let _ = finish_chain(rk, issued.map_or(0, |i| i.kn))?;
+                        rk.mtp.as_mut().context("mtp")?.pass_ms.clear();
+                        tier_flush(rk)?;
+                        rk.tier
+                            .mover
+                            .release(&rk.dev.stream)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    } else {
+                        // QW4-DFP-B4: no MTP pass on the DF2 side -- the kept rows' target stream
+                        // is stashed (one async copy a slot) and rebuilt before the slot's first
+                        // MTP step
+                        mtp_hole_stash(rk, em, recs, st, &pend.pos0, &pend.drafts, w, acc, last)?;
+                    }
+                    df2_rounds(rk, st, &pend.pos0, acc, last)?;
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                // QW4-DFP-B4: the MTP side: every hole rebuilt before this step's pass 1 reads
+                // the MTP layer's KV
+                mtp_hole_flush_all(rk, em, recs, st, "switch")?;
+            }
             // FN92: the leader's depth when it sent one (both ranks hold it for the next step)
             if let (Some(k), Some(c)) = (kn, st.ms.depth.as_mut()) {
                 c.follow(*k as usize);
@@ -15933,6 +17285,7 @@ fn apply(
             let kn = kn.unwrap_or_else(|| next_k(st));
             if kn == 0 && issued.is_some_and(|i| i.round) {
                 // FN119: a round issued ahead that the law no longer wants: drained
+                cstop_complete(rk, em)?;
                 let _ = finish_chain(rk, issued.map_or(0, |i| i.kn))?;
                 rk.mtp.as_mut().context("mtp")?.pass_ms.clear();
             }
@@ -15994,9 +17347,15 @@ fn apply(
                             }
                         })
                         .collect();
-                    let want = chain_input_bytes(rk, &sel1, n, &tabs, Some(acc))?;
+                    let want = chain_input_img(
+                        rk,
+                        &sel1,
+                        n,
+                        tabs.into_iter().map(|(t, _)| t).collect(),
+                        Some(acc),
+                    )?;
                     ensure!(
-                        c.compose(acc) == want,
+                        c.compose(acc).same_full(&want),
                         "FN119c: the composed chain inputs differ from the host's at counts {acc:?}"
                     );
                     let ms = tchk.elapsed().as_secs_f64() * 1e3;
@@ -16007,6 +17366,9 @@ fn apply(
                     rd(rk, "rd_chk119c", tchk);
                 }
                 if next_ok {
+                    // FN182: a stopped round's later passes, as its reads allow (both ranks); the
+                    // ids read back and the next width = the drafts kept
+                    let kn = cstop_finish(rk, em)?.unwrap_or(kn);
                     // FN119d: the host half without the ids; the next step reads them
                     ahead_defer(rk, kn, if ov { Some(&mut hook) } else { None })?;
                     st.rpend = Some(super::dstep::RoundPend {
@@ -16023,10 +17385,12 @@ fn apply(
                     return Ok((Vec::new(), Vec::new()));
                 }
                 // FN119 (`ahead`): the round is on the card behind the verify -- its host half
+                cstop_complete(rk, em)?;
                 ahead_finish(rk, n, bucket, kn, if ov { Some(&mut hook) } else { None })?
             } else {
                 if round_ahead {
                     // the round issued ahead is void: drained, then today's round on these commits
+                    cstop_complete(rk, em)?;
                     let ik = issued.map_or(0, |i| i.kn);
                     let _ = finish_chain(rk, ik)?;
                     rk.mtp.as_mut().context("mtp")?.pass_ms.clear();
@@ -16089,6 +17453,96 @@ fn apply(
                     it.2 = round_ms;
                 }
             }
+        }
+        Cmd::First { slot, tok, .. } if super::df2spec::on(f) => {
+            // QW4-DFP-B1: the prompt's taps are in the slot's context (every prefill chunk appended
+            // them); the first round at the sampled token
+            st.last_chunk = None;
+            let s = *slot as usize;
+            ensure!(s < st.ready, "first round: slot {s} is not ready");
+            let pos = st.slots[s]
+                .as_ref()
+                .context("first round: an empty slot")?
+                .len;
+            let d = df2_slot_rounds(rk, &[(s, *tok, pos)])?;
+            if let Some(lv) = st.slots[s].as_mut() {
+                lv.drafts = d.into_iter().next().unwrap_or_default();
+                lv.next = *tok;
+                lookup_extend(lv, &[*tok]);
+            }
+            st.ms.firsts += 1;
+        }
+        Cmd::First { slot, tok, .. }
+            if st.asw.is_some_and(|a| a.df2) && rk.first_dev.is_none() && !rk.front_done =>
+        {
+            // QW4-DFP-B4b (`auto-df2`, the DF2 side): no MTP first round -- the prompt's last
+            // rows join the slot's MTP hole (rebuilt by `mtp_hole_flush` on a switch / move /
+            // full stash); an END node takes FN113's m - 1 row pass first (its drafter part), the
+            // last row joins the hole; a chunk over the hole's rows runs the KV-only pass now.
+            // The DF2 round at the sampled token drafts the first verify.
+            let (ids, p0, chunk) = st
+                .last_chunk
+                .take()
+                .context("a first round without its prompt chunk")?;
+            rk.lg_backup = None;
+            let s = *slot as usize;
+            ensure!(s < st.ready, "first round: slot {s} is not ready");
+            {
+                let mut lv = st.slots[s].take().context("first round: an empty slot")?;
+                let r = mtp_stash_row(rk, em, recs, &mut lv, ids[0], p0, chunk);
+                st.slots[s] = Some(lv);
+                r?;
+            }
+            let mut toks = ids[1..].to_vec();
+            toks.push(*tok);
+            let m = toks.len() as u32;
+            let hid = rk.mtp.as_ref().context("mtp")?.hid.addr().as_u64();
+            rk.mtp.as_mut().context("mtp")?.pass_ms.clear();
+            let mut h0 = 0u32;
+            if st.slots[s].as_ref().is_some_and(|l| l.pt_end.is_some()) {
+                let te = Instant::now();
+                if m >= 2 {
+                    mtp_rows(rk, em, recs, *slot, &ids[1..], p0, chunk, hid, false, None)?;
+                }
+                let mut lv = st.slots[s].take().context("first round: an empty slot")?;
+                let r = end_block(rk, st, f, &mut lv, hid, u64::from(m), te);
+                lv.stash.clear();
+                st.slots[s] = Some(lv);
+                r?;
+                h0 = m - 1;
+            } else if m > super::df2spec::HOLE_ROWS {
+                mtp_rows(rk, em, recs, *slot, &toks, p0, chunk, hid, false, None)?;
+                h0 = m;
+            }
+            if h0 < m {
+                let rowb = geo_w() * 2;
+                let cap = u64::from(super::df2spec::HOLE_ROWS);
+                let buf = st.mh_buf.as_ref().context("B4: no stash")?;
+                let mt = rk.mtp.as_ref().context("mtp")?;
+                rk.hip.run_batch(&[Job::MemcpyD2d {
+                    dst: buf,
+                    dst_offset: s as u64 * cap * rowb,
+                    src: &mt.hid.own,
+                    src_offset: mt.hid.off + u64::from(h0) * rowb,
+                    bytes: u64::from(m - h0) * rowb,
+                    stream: &rk.dev.stream,
+                }])?;
+                st.mh[s] = Some((p0 + h0, toks[h0 as usize..].to_vec()));
+                st.mh_n.3 += u64::from(m - h0);
+            }
+            let pos = st.slots[s]
+                .as_ref()
+                .context("first round: an empty slot")?
+                .len;
+            let d = df2_slot_rounds(rk, &[(s, *tok, pos)])?;
+            if let Some(lv) = st.slots[s].as_mut() {
+                lv.drafts = d.into_iter().next().unwrap_or_default();
+                lv.next = *tok;
+                lookup_extend(lv, &[*tok]);
+            }
+            ple_prefetch_cand(rk, ple, ph, st.slots[s..=s].iter().flatten())?;
+            st.ms.firsts += 1;
+            st.mh_n.4 += 1;
         }
         Cmd::First { slot, tok, redo } => {
             let (ids, p0, chunk) = st
@@ -16172,7 +17626,7 @@ fn apply(
                         .and_then(|a| a.early.as_ref())
                         .context("FN119f: the early buffers")?;
                     rk.hip.sync_event(&e.stash_ev)?;
-                    let stash = e.stash.as_slice()[..(W * 2) as usize].to_vec();
+                    let stash = e.stash.as_slice()[..(geo_w() * 2) as usize].to_vec();
                     st.slots[s]
                         .as_mut()
                         .context("first pass: an empty slot")?
@@ -16257,8 +17711,8 @@ fn apply(
                     let stash = d2h_in(
                         &rk.dev,
                         &rk.mtp.as_ref().context("mtp")?.hid.own,
-                        hid + u64::from(m - 1) * W * 2,
-                        (W * 2) as usize,
+                        hid + u64::from(m - 1) * geo_w() * 2,
+                        (geo_w() * 2) as usize,
                     )?;
                     st.slots[s]
                         .as_mut()
@@ -16285,8 +17739,8 @@ fn apply(
                         dst: &own,
                         dst_offset: off,
                         src: &own,
-                        src_offset: off + u64::from(m - 1) * W * 2,
-                        bytes: W * 2,
+                        src_offset: off + u64::from(m - 1) * geo_w() * 2,
+                        bytes: geo_w() * 2,
                         stream: &rk.dev.stream,
                     }])?;
                 }
@@ -16356,8 +17810,8 @@ fn apply(
                     let stash = d2h_in(
                         &rk.dev,
                         &rk.mtp.as_ref().context("mtp")?.hid.own,
-                        hid + (m - 1) * W * 2,
-                        (W * 2) as usize,
+                        hid + (m - 1) * geo_w() * 2,
+                        (geo_w() * 2) as usize,
                     )?;
                     st.slots[s]
                         .as_mut()
@@ -16448,6 +17902,21 @@ fn apply(
                 // FN69: the prompt's first generated token, then the merge law
                 lookup_extend(lv, &[*tok]);
                 lookup_merge(lv, cap, &mut st.ms.lk);
+            }
+            // QW4-DFP-B3 (`auto-df2`, the DF2 side): the MTP first round kept its KV; its pending
+            // ids resolved now, then the DF2 round at the sampled token drafts the first verify
+            if st.asw.is_some_and(|a| a.df2) {
+                if st.rpend.is_some() {
+                    resolve_pending(rk, st, ple, ph, false)?;
+                }
+                let pos = st.slots[s]
+                    .as_ref()
+                    .context("first round: an empty slot")?
+                    .len;
+                let d = df2_slot_rounds(rk, &[(s, *tok, pos)])?;
+                if let Some(lv) = st.slots[s].as_mut() {
+                    lv.drafts = d.into_iter().next().unwrap_or_default();
+                }
             }
             // FN121 (`cand`): the first verify's candidate rows on their way
             ple_prefetch_cand(rk, ple, ph, st.slots[s..=s].iter().flatten())?;
@@ -16547,6 +18016,240 @@ fn apply(
     Ok((Vec::new(), Vec::new()))
 }
 
+/// QW4-DFP-B1: the DFlash2 rounds for `(pool slot, anchor, anchor position)`, sequential on rank
+/// 0's drafter (each slot's own context + captured round), the drafts exchanged to rank 1 in one
+/// frame. Returns each entry's `BLOCK - 1` drafts.
+fn df2_slot_rounds(
+    rk: &mut Rank<'_, '_>,
+    rows: &[(usize, u32, u32)],
+) -> anyhow::Result<Vec<Vec<u32>>> {
+    let k = super::df2spec::BLOCK as usize - 1;
+    let mut mine: Vec<u32> = Vec::with_capacity(rows.len() * k);
+    if let Some(d) = rk.df2.as_mut() {
+        // QW4-DFP-B2: one batched round for every slot (B1 ran one round a slot)
+        let e: Vec<(usize, u32, u64)> =
+            rows.iter().map(|&(s, a, p)| (s, a, u64::from(p))).collect();
+        for ch in e.chunks(super::df2::MB as usize) {
+            for v in d.draft_b(ch)? {
+                ensure!(v.len() == k, "QW4-DFP: a round of {} drafts", v.len());
+                mine.extend_from_slice(&v);
+            }
+        }
+    } else {
+        mine.resize(rows.len() * k, 0);
+    }
+    let b: Vec<u8> = mine.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let theirs = rk.peer.exchange().xchg_bytes("qw4dfp.b1.drafts", &b)?;
+    let ids: Vec<u32> = if rk.rank == 0 {
+        mine
+    } else {
+        ensure!(
+            theirs.len() == b.len(),
+            "QW4-DFP: the leader's drafts frame ({} B, {} wanted)",
+            theirs.len(),
+            b.len()
+        );
+        theirs
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    Ok(ids.chunks(k).map(<[u32]>::to_vec).collect())
+}
+
+/// QW4-DFP-B1: after a verify's commit (both ranks): each ready slot's accepted rows' taps (verify
+/// rows `i x w .. i x w + acc`, positions `pos0 ..`) into its drafter context, then its round at
+/// the committed token -> the slot's next drafts.
+fn df2_after_commit(
+    rk: &mut Rank<'_, '_>,
+    st: &mut SrvState,
+    pos0: &[u32],
+    w: u32,
+    acc: &[u32],
+    last: &[u32],
+) -> anyhow::Result<()> {
+    df2_append(rk, st, pos0, w, acc, true)?;
+    df2_rounds(rk, st, pos0, acc, last)
+}
+
+/// QW4-DFP-B3: the batched append of a commit's kept taps (rank 0's drafter; `sync` = drain the
+/// target's stream first -- the `auto-df2` MTP side skips it: the host read the verify's
+/// results before this commit, and a round issued ahead may still run behind it).
+fn df2_append(
+    rk: &mut Rank<'_, '_>,
+    st: &mut SrvState,
+    pos0: &[u32],
+    w: u32,
+    acc: &[u32],
+    sync: bool,
+) -> anyhow::Result<()> {
+    let tm = Instant::now();
+    let n = acc.len();
+    if let Some(d) = rk.df2.as_mut() {
+        if sync {
+            rk.hip.sync_stream(&rk.dev.stream)?;
+        }
+        // QW4-DFP-B2: one batched append of every slot's kept rows (B1: one store a slot)
+        let e: Vec<(usize, u32, u64, u64)> = (0..n)
+            .map(|i| (i, pos0[i], (i as u64) * u64::from(w), u64::from(acc[i]) + 1))
+            .collect();
+        d.append_b(
+            (n as u64) * u64::from(w),
+            &e,
+            (!sync).then_some(&rk.dev.stream),
+        )?;
+        if st.ms.rounds % 512 == 0 {
+            println!(
+                "fndf2 b2 rank0: round {} n {n} w {w}: append dev {:.3} ms, last round dev {:.3} ms",
+                st.ms.rounds, d.append_dev_ms, d.round_dev_ms
+            );
+        }
+    }
+    st.ms.host_ms += tm.elapsed().as_secs_f64() * 1e3;
+    Ok(())
+}
+
+/// QW4-DFP-B4 (`auto-df2`, the DF2 side): each ready slot's kept verify rows (`acc + 1` from row
+/// `i * w`) join the slot's MTP hole: their target-stream rows copied (async, the step stream)
+/// into the stash, the token after each row kept on the host. A full or broken hole is rebuilt
+/// first.
+#[allow(clippy::too_many_arguments)]
+fn mtp_hole_stash(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    recs: &PackRecs,
+    st: &mut SrvState,
+    pos0: &[u32],
+    drafts: &[Vec<u32>],
+    w: u32,
+    acc: &[u32],
+    last: &[u32],
+) -> anyhow::Result<()> {
+    let rowb = geo_w() * 2;
+    let cap = super::df2spec::HOLE_ROWS;
+    for i in 0..acc.len() {
+        let k = acc[i] + 1;
+        let full = st.mh[i]
+            .as_ref()
+            .is_some_and(|(p, t)| p + t.len() as u32 != pos0[i] || t.len() as u32 + k > cap);
+        if full {
+            mtp_hole_flush(rk, em, recs, st, i, "full")?;
+        }
+        let (p0, toks) = st.mh[i].get_or_insert_with(|| (pos0[i], Vec::new()));
+        ensure!(
+            *p0 + toks.len() as u32 == pos0[i],
+            "B4: a hole out of order"
+        );
+        let at = toks.len() as u64;
+        // k = acc + 1 rows: the accepted drafts, then the bonus token.
+        toks.extend_from_slice(&drafts[i][..acc[i] as usize]);
+        toks.push(last[i]);
+        let hid = &rk.mtp.as_ref().context("mtp")?.hid;
+        let buf = st.mh_buf.as_ref().context("B4: no stash")?;
+        rk.hip.run_batch(&[Job::MemcpyD2d {
+            dst: buf,
+            dst_offset: (i as u64 * u64::from(cap) + at) * rowb,
+            src: &hid.own,
+            src_offset: hid.off + (i as u64) * u64::from(w) * rowb,
+            bytes: u64::from(k) * rowb,
+            stream: &rk.dev.stream,
+        }])?;
+        st.mh_n.3 += u64::from(k);
+    }
+    Ok(())
+}
+
+/// QW4-DFP-B4: slot `s`'s MTP hole rebuilt -- one prefill-form MTP pass (`mtp_rows`) over the
+/// stashed rows at their positions (the MTP layer's KV only: no gather, no draft).
+fn mtp_hole_flush(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    recs: &PackRecs,
+    st: &mut SrvState,
+    s: usize,
+    why: &str,
+) -> anyhow::Result<()> {
+    let Some((p0, toks)) = st.mh[s].take() else {
+        return Ok(());
+    };
+    if toks.is_empty() {
+        return Ok(());
+    }
+    let chunk = st.slots[s]
+        .as_ref()
+        .map_or(0, |l| l.chunks.saturating_sub(1));
+    let base = st.mh_buf.as_ref().context("B4: no stash")?.addr().as_u64()
+        + s as u64 * u64::from(super::df2spec::HOLE_ROWS) * geo_w() * 2;
+    let t = Instant::now();
+    rk.mtp.as_mut().context("mtp")?.pass_ms.clear();
+    mtp_rows(rk, em, recs, s as u32, &toks, p0, chunk, base, false, None)?;
+    rk.hip.sync_stream(&rk.dev.stream)?;
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    st.mh_n.0 += 1;
+    st.mh_n.1 += toks.len() as u64;
+    st.mh_n.2 += ms;
+    if st.mh_n.0 <= 64 || st.mh_n.0 % 256 == 0 {
+        println!(
+            "fndf2 b4 rank{}: rebuild {} ({why}) slot {s}: {} rows at {p0} in {ms:.3} ms; total {} rows {:.1} ms, stashed {}, df2 firsts {}",
+            rk.rank,
+            st.mh_n.0,
+            toks.len(),
+            st.mh_n.1,
+            st.mh_n.2,
+            st.mh_n.3,
+            st.mh_n.4
+        );
+    }
+    Ok(())
+}
+
+/// QW4-DFP-B4: every slot's hole rebuilt (a switch to the MTP side, a slot move).
+fn mtp_hole_flush_all(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    recs: &PackRecs,
+    st: &mut SrvState,
+    why: &str,
+) -> anyhow::Result<()> {
+    for s in 0..st.mh.len() {
+        if st.mh[s].is_some() {
+            mtp_hole_flush(rk, em, recs, st, s, why)?;
+        }
+    }
+    Ok(())
+}
+
+/// QW4-DFP-B3: each ready slot's DF2 round at its committed token (both ranks; the drafts
+/// exchanged) -> the slot's next drafts.
+fn df2_rounds(
+    rk: &mut Rank<'_, '_>,
+    st: &mut SrvState,
+    pos0: &[u32],
+    acc: &[u32],
+    last: &[u32],
+) -> anyhow::Result<()> {
+    let tm = Instant::now();
+    let n = acc.len();
+    let rows: Vec<(usize, u32, u32)> = (0..n).map(|i| (i, last[i], pos0[i] + acc[i] + 1)).collect();
+    let dr = df2_slot_rounds(rk, &rows)?;
+    for (i, d) in dr.into_iter().enumerate() {
+        if let Some(lv) = st.slots[i].as_mut() {
+            ensure!(
+                lv.len == rows[i].2 && lv.next == rows[i].1,
+                "QW4-DFP: slot {i} committed to {} / {}, the round at {} / {}",
+                lv.len,
+                lv.next,
+                rows[i].2,
+                rows[i].1
+            );
+            lv.drafts = d;
+        }
+    }
+    st.ms.rounds += 1;
+    st.ms.host_ms += tm.elapsed().as_secs_f64() * 1e3;
+    Ok(())
+}
+
 /// FN16: one MTP decode step on rank 0 -- the law's width for the ready set (the table at the
 /// bucket, the EMA cap arm, the pools' context), the verify rows (`Cmd::Decode`), F40's walk per
 /// slot (`verify::walk_slot`: the 27B's drawn-row code), the dense rows the seam could not decide,
@@ -16615,6 +18318,16 @@ fn mtp_step(
     }
     .min(room)
     .max(1);
+    // FN182: at b1 under the confidence stop the width follows the drafts the pending round kept
+    let w = match st.rpend.as_ref() {
+        Some(p) if law.conf_stop && bucket == 1 && p.n == 1 && p.kn + 1 < w => {
+            if let Some(c) = rk.cstop.as_mut() {
+                c.c.clamped += 1;
+            }
+            p.kn + 1
+        }
+        _ => w,
+    };
     let t_step = Instant::now();
     if adaptive {
         if let (Some((t0, v, r)), Some(c)) = (st.ms.it, st.ms.depth.as_mut()) {
@@ -16668,6 +18381,7 @@ fn mtp_step(
         // FN119c: any batch whose sequences all draft (b > 1 composes the chain inputs per sequence)
         let ok = n >= 1
             && w > 1
+            && !st.asw.is_some_and(|a| a.df2)
             && per.iter().all(|p| p.1)
             && !law.dynamic
             && !adaptive
@@ -17021,9 +18735,13 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // QW4-WP6e: the routed walk (`ahead_walk_kernel`; the parent at exec::WMAX)
+    let wk = ahead_walk_kernel()?;
+    rk.table
+        .get(wk.plugin, wk.symbol)
+        .with_context(|| format!("{}::{} not loaded", wk.plugin, wk.symbol))?;
     for k in [
         "fn119a_push",
-        "fn119a_walk",
         "fn119a_emb",
         "fn119a_gather",
         "fn119a_sel",
@@ -17052,7 +18770,7 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
     let stg = rk.hip.host_malloc(8192)?;
     let stride = (inb as usize).div_ceil(4096) * 4096;
     // >= 2 MiB: the huge-page form (device pointer == host VA, checked by the allocator)
-    let runs_off = super::exec::WMAX as usize * stride;
+    let runs_off = crate::flashnext::exec::WMAX as usize * stride;
     let vbytes = (runs_off + super::dstep::RUNS_BYTES).max(2 << 20);
     let var = rk.hip.host_malloc(vbytes as u64)?;
     let cs = rk.hip.host_malloc(4 << 20)?;
@@ -17067,14 +18785,14 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
             ids_ev: rk.hip.create_event(EventFlags::Default)?,
             tb: rk.hip.host_malloc(rk.dev.consts.len())?,
             out0: rk.hip.host_malloc(4096)?,
-            stash: rk.hip.host_malloc(4096.max(W * 2))?,
+            stash: rk.hip.host_malloc(4096.max(geo_w() * 2))?,
             stash_ev: rk.hip.create_event(EventFlags::Default)?,
             plog: rk
                 .hip
-                .host_malloc(u64::from(LAYERS) * (u64::from(MTP_PIECE) + 1) * 40)?,
+                .host_malloc(u64::from(geo_layers()) * (u64::from(MTP_PIECE) + 1) * 40)?,
             plog_ev: rk.hip.create_event(EventFlags::Default)?,
             plog_m: None,
-            stin: rk.hip.host_malloc(4096.max(W * 2))?,
+            stin: rk.hip.host_malloc(4096.max(geo_w() * 2))?,
         };
         println!(
             "fnahead119 rank{}: NEXT (FN119d) -- the commit leaves the round's ids pending; the \
@@ -17094,7 +18812,7 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
          from its result block; chain-input variants {} x {} B pinned, tables 4 MiB pinned",
         rk.rank,
         super::dstep::WIN_BYTES,
-        super::exec::WMAX,
+        crate::flashnext::exec::WMAX,
         stride
     );
     rk.ahead = Some(AheadRt {
@@ -17108,6 +18826,10 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
         issued: None,
         chk: None,
         runs_off,
+        var_hw: vec![
+            vec![usize::MAX; saber_kernels::fn22::MAX_PASSES as usize];
+            crate::flashnext::exec::WMAX as usize
+        ],
         early,
         c: super::dstep::AheadCounts::default(),
     });
@@ -17124,10 +18846,43 @@ fn ahead_launch(
     ptrs: &[u64],
     ints: &[i32],
 ) -> anyhow::Result<()> {
+    ahead_launch_in(rk, super::dstep::AHEAD_PLUGIN, sym, grid, block, ptrs, ints)
+}
+
+/// QW4-WP6e: FN119a's walk at the MTP drafter's widest verify (`exec::WMAX` = 5), routed through
+/// `qw4::walk_symbol` (`dstep::walk_kernel`). QW4-DFP-A4b: the issue-ahead serves the MTP device chain
+/// only, so it stays at the const 5 on every geometry (the parent, 8-word blocks, `AHEAD_ROWS` 40);
+/// a served DFlash2 issue-ahead at Qwen4's `exec::wmax()` 8 needs the 16-word region (round B).
+fn ahead_walk_kernel() -> anyhow::Result<super::dstep::WalkKernel> {
+    let wk = super::dstep::walk_kernel(
+        super::dstep::AHEAD_PLUGIN,
+        "fn119a_walk",
+        crate::flashnext::exec::WMAX,
+    )?;
+    ensure!(
+        wk.sq_words == 8,
+        "FN119a: {}::{} takes {}-word sequence blocks; the issue-ahead's region is 8 words a sequence",
+        wk.plugin,
+        wk.symbol,
+        wk.sq_words
+    );
+    Ok(wk)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ahead_launch_in(
+    rk: &Rank<'_, '_>,
+    plugin: &str,
+    sym: &str,
+    grid: [u32; 3],
+    block: u32,
+    ptrs: &[u64],
+    ints: &[i32],
+) -> anyhow::Result<()> {
     let (func, decl) = rk
         .table
-        .get(super::dstep::AHEAD_PLUGIN, sym)
-        .with_context(|| format!("flashnext_ahead::{sym} not loaded"))?;
+        .get(plugin, sym)
+        .with_context(|| format!("{plugin}::{sym} not loaded"))?;
     let mut args = Vec::with_capacity(decl.kernarg_segment_size as usize);
     for p in ptrs {
         args.extend_from_slice(&p.to_le_bytes());
@@ -17247,14 +19002,11 @@ fn ahead_issue(
                 b[o..o + 4].copy_from_slice(&x.to_le_bytes());
             }
         }
+        // QW4-WP6e: the routed walk's sequence block (the parent's 8 words at exec::WMAX; the
+        // region below is sized for them -- `ahead_walk_kernel` refuses another)
+        let wk = ahead_walk_kernel()?;
         for (i, d) in drafts.iter().enumerate() {
-            let mut sq = [0u32; 8];
-            sq[0] = (i * wu) as u32;
-            sq[1] = w;
-            sq[2] = (wu - 1) as u32;
-            for (q, &t) in d.iter().take(5).enumerate() {
-                sq[3 + q] = t;
-            }
+            let sq = wk.sq_block((i * wu) as u32, w, (wu - 1) as u32, d);
             for (q, x) in sq.iter().enumerate() {
                 let o = AheadRt::SQ + i * 32 + 4 * q;
                 b[o..o + 4].copy_from_slice(&x.to_le_bytes());
@@ -17292,11 +19044,13 @@ fn ahead_issue(
         // it as landed (h8: two b8 walks merged a stale peer seam -> FATAL by the host's check)
         &[super::dstep::push_rows(n, wu) as i32, AHEAD_ROWS as i32],
     )?;
-    ahead_launch(
+    let wk = ahead_walk_kernel()?;
+    ahead_launch_in(
         rk,
-        "fn119a_walk",
+        wk.plugin,
+        wk.symbol,
         [n as u32, 1, 1],
-        32 * super::exec::WMAX,
+        32 * wk.waves,
         &[seam, win_own, ctr, rp, sq, out, rowout],
         &[n as i32, AHEAD_ROWS as i32],
     )?;
@@ -17357,13 +19111,19 @@ fn ahead_issue(
             .collect();
         k.borrow_mut().begin(rk.hip, &rk.dev.stream, &seqs, false)?;
     }
-    // one chain-input build per accepted-count vector (sequence i at acc[i])
+    // one chain-input build per accepted-count vector (sequence i at acc[i]); QW4-ISSUE: each
+    // held compactly (the stage + the tables moved in: no full 4.2 MiB image is materialized,
+    // compared or cloned on the host)
     let mut key0: Option<((u32, u32), Vec<bool>)> = None;
     let mut same = true;
     let mut first: Option<(Vec<(Vec<u8>, Vec<u32>)>, Vec<(&'static str, usize)>)> = None;
-    let mut build = |rk: &Rank<'_, '_>, acc: &[u32]| -> anyhow::Result<Vec<u8>> {
+    let (mut t_tab, mut t_img, mut tab_bytes) = (0f64, 0f64, 0u64);
+    let mut build = |rk: &Rank<'_, '_>, acc: &[u32]| -> anyhow::Result<super::dstep::ChainImg> {
+        let t0 = Instant::now();
         let dpos: Vec<u32> = (0..n).map(|i| pos0[i] + acc[i]).collect();
         let (tabs, toffs) = chain_tables_at(rk, &dpos, n, bucket, kn, false)?;
+        let t1 = Instant::now();
+        t_tab += (t1 - t0).as_secs_f64() * 1e3;
         let key = (
             step_band(rk, &tabs[0].1),
             tabs.iter()
@@ -17383,23 +19143,31 @@ fn ahead_issue(
                 }
             })
             .collect();
-        // LR-N: a prompt's first round (width 1) has no coupled rows
-        let b = chain_input_bytes(rk, &sel1, n, &tabs, (w > 1).then_some(acc))?;
-        if first.is_none() {
+        tab_bytes += tabs.iter().map(|(t, _)| t.len() as u64).sum::<u64>();
+        let tb: Vec<Vec<u8>> = if first.is_none() {
+            let c = tabs.iter().map(|(t, _)| t.clone()).collect();
             first = Some((tabs, toffs));
-        }
+            c
+        } else {
+            tabs.into_iter().map(|(t, _)| t).collect()
+        };
+        // LR-N: a prompt's first round (width 1) has no coupled rows
+        let b = chain_input_img(rk, &sel1, n, tb, (w > 1).then_some(acc))?;
+        t_img += t1.elapsed().as_secs_f64() * 1e3;
         Ok(b)
     };
     // the uniform variants (every sequence at a), and at b > 1 the single-sequence ones (sequence s
     // at a, every other at 0): the words each sequence owns
     let tbuild = Instant::now();
-    let mut vars: Vec<Vec<u8>> = Vec::with_capacity(wu);
+    let mut vars: Vec<super::dstep::ChainImg> = Vec::with_capacity(wu);
     for a in 0..w {
         vars.push(build(rk, &vec![a; n])?);
     }
     let mut runs: Option<Vec<[u32; 3]>> = None;
+    let mut chk: Option<super::dstep::ComposeChk> = None;
+    let mut t_runs = 0f64;
     if n > 1 {
-        let mut single: Vec<Vec<Vec<u8>>> = Vec::with_capacity(n);
+        let mut single: Vec<Vec<super::dstep::ChainImg>> = Vec::with_capacity(n);
         for s in 0..n {
             let mut v = Vec::with_capacity(wu - 1);
             for a in 1..w {
@@ -17409,18 +19177,29 @@ fn ahead_issue(
             }
             single.push(v);
         }
-        runs = super::dstep::owner_runs(&vars[0], &single);
+        let tr = Instant::now();
+        runs = super::dstep::owner_runs_img(&vars[0], &single);
+        drop(single);
         // the composition law on the uniform vectors (every sequence at a == variant a)
-        if let Some(r) = runs.as_ref() {
+        if let Some(r) = runs.take() {
             let c = super::dstep::ComposeChk {
                 pos0: pos0.to_vec(),
-                vars: vars.clone(),
-                runs: r.clone(),
+                vars: std::mem::take(&mut vars),
+                runs: r,
             };
-            if (0..w).any(|a| c.compose(&vec![a; n]) != vars[a as usize]) {
-                runs = None;
+            if (0..w).all(|a| c.compose(&vec![a; n]).same_full(&c.vars[a as usize])) {
+                runs = Some(c.runs.clone());
+            }
+            vars = c.vars;
+            if runs.is_some() {
+                chk = Some(super::dstep::ComposeChk {
+                    pos0: pos0.to_vec(),
+                    vars: Vec::new(),
+                    runs: runs.clone().unwrap_or_default(),
+                });
             }
         }
+        t_runs = tr.elapsed().as_secs_f64() * 1e3;
     }
     let _ = build;
     if n > 1 && runs.is_none() {
@@ -17431,6 +19210,11 @@ fn ahead_issue(
         let ms = tbuild.elapsed().as_secs_f64() * 1e3;
         if n > 1 {
             a.c.build_multi_ms.add(ms);
+            a.c.iss_tab_ms.add(t_tab);
+            a.c.iss_img_ms.add(t_img);
+            a.c.iss_runs_ms.add(t_runs);
+            a.c.iss_tab_bytes += tab_bytes;
+            a.c.iss_bytes += tab_bytes + IN_STAGE * (wu + n * (wu - 1)) as u64;
         } else {
             a.c.build_one_ms.add(ms);
         }
@@ -17447,30 +19231,39 @@ fn ahead_issue(
         couple_count(rk, n);
     }
     // 4. the pass-1 tables -> the constant region (async, behind the verify that reads them), the
-    // variants -> the pinned region; the walk's acc picks one into the chain's inputs
+    // variants -> the pinned region; the walk's acc picks one into the chain's inputs. QW4-ISSUE:
+    // variant 0 written whole (its zero tails only where the region held more), at b > 1 the
+    // variants past 0 only at the runs' words (all `fn119b_compose` reads of them)
     let (inb_dev, inb_len) = {
         let dc = rk
             .mtp
             .as_ref()
             .and_then(|m| m.chain.as_ref())
             .context("the device chain")?;
-        (dc.inb.addr().as_u64(), vars[0].len())
+        (dc.inb.addr().as_u64(), vars[0].full_len())
     };
     {
+        let tst = Instant::now();
         let a = rk.ahead.as_mut().context("FN119: the ahead")?;
         ensure!(
             tb.len() <= 4 << 20
                 && vars
                     .iter()
-                    .all(|v| v.len() == inb_len && v.len() <= a.var_stride),
+                    .all(|v| v.full_len() == inb_len && v.full_len() <= a.var_stride)
+                && vars.iter().all(|v| v.tabs.len() <= a.var_hw[0].len()),
             "FN119: the round's inputs past the staging"
         );
         a.cs.as_mut_slice()[..tb.len()].copy_from_slice(&tb);
         let stride = a.var_stride;
         let roff = a.runs_off;
         let vb = a.var.as_mut_slice();
+        let mut nb = 0usize;
         for (i, v) in vars.iter().enumerate() {
-            vb[i * stride..i * stride + v.len()].copy_from_slice(v);
+            let d = &mut vb[i * stride..i * stride + v.full_len()];
+            nb += match runs.as_ref() {
+                Some(r) if i > 0 => super::dstep::stage_runs(d, v, r, &mut a.var_hw[i]),
+                _ => super::dstep::stage_full(d, v, &mut a.var_hw[i]),
+            };
         }
         if let Some(r) = runs.as_ref() {
             ensure!(
@@ -17484,6 +19277,11 @@ fn ahead_issue(
                     vb[o..o + 4].copy_from_slice(&x.to_le_bytes());
                 }
             }
+            nb += r.len() * 12;
+        }
+        if n > 1 {
+            a.c.iss_stage_ms.add(tst.elapsed().as_secs_f64() * 1e3);
+            a.c.iss_bytes += nb as u64;
         }
         rk.hip.run_batch(&[Job::MemcpyPinned {
             dev: &rk.dev.consts,
@@ -17494,6 +19292,10 @@ fn ahead_issue(
             kind: saber_hip::MemcpyKind::HostToDevice,
             stream: &rk.dev.stream,
         }])?;
+        // QW4-ISSUE: the card already idle when the build ends = the host was on its path
+        if n > 1 && rk.hip.stream_ready(&rk.dev.stream)? {
+            a.c.iss_idle += 1;
+        }
     }
     let (var_addr, stride, roff) = {
         let a = rk.ahead.as_ref().context("FN119: the ahead")?;
@@ -17520,11 +19322,9 @@ fn ahead_issue(
         }
         let a = rk.ahead.as_mut().context("FN119: the ahead")?;
         a.c.multi += 1;
-        a.chk = Some(super::dstep::ComposeChk {
-            pos0: pos0.to_vec(),
-            vars: vars.clone(),
-            runs: r.clone(),
-        });
+        let mut c = chk.take().context("FN119c: the composition")?;
+        c.vars = std::mem::take(&mut vars);
+        a.chk = Some(c);
     } else {
         ahead_launch(
             rk,
@@ -17545,7 +19345,7 @@ fn ahead_issue(
         .addr();
     buf_need(rk, u32::try_from(rows)?, "the embedding rows")?;
     em.arena.new_layer();
-    let pay = em.arena.take(rows as u64 * H * 2, Seed::None)?;
+    let pay = em.arena.take(rows as u64 * geo_h() * 2, Seed::None)?;
     em.run(
         "fn119a_emb",
         [rows as u64, 1, 1],
@@ -17577,11 +19377,11 @@ fn ahead_issue(
         dst_offset: rk.emb.off,
         src: &rk.dev.arena,
         src_offset: red - abase,
-        bytes: rows as u64 * H * 2,
+        bytes: rows as u64 * geo_h() * 2,
         stream: &rk.dev.stream,
     }])?;
     // 6. pass 1 (its gather on the card) and the chain
-    let sv = rk.pools.batch(LAYERS as usize, 0);
+    let sv = rk.pools.batch(geo_layers() as usize, 0);
     let hid = rk.mtp.as_ref().context("mtp")?.hid.addr().as_u64();
     let emb = rk.emb.addr().as_u64();
     let tail = tail_args(rk, IN_SEL1, bucket)?;
@@ -17608,7 +19408,29 @@ fn ahead_issue(
     if let Some(h) = mid {
         h(rk)?;
     }
-    chain_passes(rk, em, recs, &tabs0, &toffs0, n, bucket, 1)?;
+    if cstop_wants(rk, n, bucket, w, kn) {
+        // FN182: pass 1's scores read back, passes 2..PRE issued behind it (one read each); the
+        // commit drives the rest ([`cstop_finish`])
+        let k1 = cstop_queue(rk, 1)?;
+        let mut p = CStopPend {
+            tabs: tabs0,
+            toffs: toffs0,
+            n,
+            bucket,
+            kn,
+            issued: 1,
+            k: vec![k1],
+        };
+        while p.issued < super::cstop::PRE_PASSES.min(kn) {
+            let j = p.issued + 1;
+            cstop_issue(rk, em, &mut p, j)?;
+        }
+        let c = rk.cstop.as_mut().context("FN182: the stop")?;
+        ensure!(c.pend.is_none(), "FN182: a round issued over a pending one");
+        c.pend = Some(p);
+    } else {
+        chain_passes(rk, em, recs, &tabs0, &toffs0, n, bucket, 1)?;
+    }
     let a = rk.ahead.as_mut().context("FN119: the ahead")?;
     a.c.rounds += 1;
     a.issued = Some(Issued { kn, round: true });
@@ -17720,6 +19542,261 @@ fn queue_ids(rk: &mut Rank<'_, '_>, kn: u32) -> anyhow::Result<()> {
         &rk.dev.stream,
     )?;
     rk.hip.record_event(&e.ids_ev, &rk.dev.stream)?;
+    Ok(())
+}
+
+/// FN182 (`--fn-conf-stop on`): the b1 confidence stop's state on one rank -- a read-back slot +
+/// event a pass, the round left by the verify step, the counters.
+pub(super) struct CStopRt {
+    theta: f64,
+    buf: saber_hip::PinnedBuf,
+    evs: Vec<saber_hip::Event>,
+    pend: Option<CStopPend>,
+    c: super::cstop::Counts,
+}
+
+/// FN182: a round the verify step issued its first passes of: the chain's tables (pass j >= 2 =
+/// `tabs[j - 2]`, staged at `IN_STAGE + (j - 2) x slot`), the shape, the passes issued so far and
+/// each read-back's score count.
+struct CStopPend {
+    tabs: Vec<(Vec<u8>, Vec<u32>)>,
+    toffs: Vec<(&'static str, usize)>,
+    n: usize,
+    bucket: u32,
+    kn: u32,
+    issued: u32,
+    k: Vec<u32>,
+}
+
+/// FN182: the stop's slots (only with the issue-ahead's `next` form and the device chain's
+/// per-pass graphs; anything else refuses the boot by name).
+fn cstop_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
+    use super::cstop::{MAX_PASSES, SLOT_BYTES};
+    let cs = f.conf_stop()?;
+    if !cs.on {
+        return Ok(());
+    }
+    ensure!(
+        rk.ahead.as_ref().is_some_and(|a| a.early.is_some()),
+        "FN182: --fn-conf-stop on drives the issue-ahead round: it needs --fn-device-step next \
+         with the device chain (this boot's issue-ahead stood down or is another form)"
+    );
+    ensure!(
+        rk.mtp
+            .as_ref()
+            .and_then(|m| m.chain.as_ref())
+            .is_some_and(|c| !c.graph && c.check.is_none() && c.conf.is_none()),
+        "FN182: --fn-conf-stop on issues the chain's passes one at a time: not with \
+         --fn-mtp-chain-graph, the chain check or the conf log"
+    );
+    let buf = rk
+        .hip
+        .host_malloc((MAX_PASSES as usize * SLOT_BYTES) as u64)?;
+    let evs = (0..MAX_PASSES)
+        .map(|_| rk.hip.create_event(EventFlags::Default))
+        .collect::<Result<Vec<_>, _>>()?;
+    println!(
+        "fncstop182 rank{}: CONFIDENCE STOP on at b1 -- theta {}, passes 1..{} issued behind the \
+         verify, each later pass after the previous pass's read (K scores a pass read back, 8 B \
+         swapped), the last pass of the cap never waited on",
+        rk.rank,
+        cs.theta,
+        super::cstop::PRE_PASSES
+    );
+    rk.cstop = Some(CStopRt {
+        theta: cs.theta,
+        buf,
+        evs,
+        pend: None,
+        c: super::cstop::Counts::default(),
+    });
+    Ok(())
+}
+
+/// FN182: does this round take the stop (one sequence at bucket 1, a verify's round, a chain the
+/// arm drives)?
+fn cstop_wants(rk: &Rank<'_, '_>, n: usize, bucket: u32, w: u32, kn: u32) -> bool {
+    rk.cstop.is_some()
+        && n == 1
+        && bucket == 1
+        && w > 1
+        && (2..=super::cstop::MAX_PASSES).contains(&kn)
+}
+
+/// FN182: pass j's candidate scores (row 0, the int2 tail's K bf16) read back async into its slot,
+/// its event behind them. Returns K.
+fn cstop_queue(rk: &mut Rank<'_, '_>, j: u32) -> anyhow::Result<u32> {
+    use super::cstop::SLOT_BYTES;
+    let l = rk
+        .mtp
+        .as_ref()
+        .and_then(|m| m.chain.as_ref())
+        .and_then(|c| c.i2last)
+        .context("FN182: the stop reads the int2 tail's candidates (--fn-draft-head int2)")?;
+    let bytes = l.k as usize * 2;
+    ensure!(
+        bytes <= SLOT_BYTES && l.rows >= 1,
+        "FN182: {} candidates past the read-back slot",
+        l.k
+    );
+    let base = rk.dev.arena.addr().as_u64();
+    ensure!(
+        l.sc >= base && l.sc - base + bytes as u64 <= rk.dev.arena.len(),
+        "FN182: the candidate scores outside the arena"
+    );
+    let src = rk
+        .dev
+        .arena
+        .addr()
+        .offset(l.sc - base)
+        .context("FN182: offset")?;
+    let c = rk.cstop.as_mut().context("FN182: the stop")?;
+    let o = (j as usize - 1) * SLOT_BYTES;
+    rk.hip.memcpy_d2h_addr(
+        c.buf
+            .slice_mut(o, bytes)
+            .context("FN182: the read-back slot")?,
+        src,
+        &rk.dev.stream,
+    )?;
+    rk.hip
+        .record_event(&c.evs[j as usize - 1], &rk.dev.stream)?;
+    Ok(l.k)
+}
+
+/// FN182: pass j's merged top mass -- its slot's event, this rank's (top-1, lse), the pair's
+/// 8-byte swap, the symmetric merge (both ranks compute the same bits).
+fn cstop_read(rk: &mut Rank<'_, '_>, j: u32, k: u32) -> anyhow::Result<f32> {
+    use super::cstop::SLOT_BYTES;
+    let t = Instant::now();
+    let mine = {
+        let c = rk.cstop.as_ref().context("FN182: the stop")?;
+        rk.hip.sync_event(&c.evs[j as usize - 1])?;
+        let o = (j as usize - 1) * SLOT_BYTES;
+        let b = &c.buf.as_slice()[o..o + k as usize * 2];
+        let sc: Vec<f32> = b
+            .chunks_exact(2)
+            .map(|x| f32::from_bits(u32::from(u16::from_le_bytes([x[0], x[1]])) << 16))
+            .collect();
+        super::cstop::local(&sc)
+    };
+    let tw = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let theirs = rk
+        .peer
+        .exchange()
+        .xchg_bytes("fn182.conf", &super::cstop::frame(mine))?;
+    let theirs = super::cstop::unframe(&theirs)?;
+    let c = rk.cstop.as_mut().context("FN182: the stop")?;
+    c.c.reads += 1;
+    c.c.wait_ms += tw;
+    c.c.xchg_ms += t.elapsed().as_secs_f64() * 1e3;
+    Ok(super::cstop::merge(mine, theirs))
+}
+
+/// FN182: pass j (>= 2) of the pending round -- its tables from the chain's staged inputs, the
+/// per-pass drafter graph (`mtp_pass`), its scores queued for the read.
+fn cstop_issue(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    p: &mut CStopPend,
+    j: u32,
+) -> anyhow::Result<()> {
+    ensure!(
+        (2..=p.kn).contains(&j) && j == p.issued + 1,
+        "FN182: pass {j} out of order ({} of {} issued)",
+        p.issued,
+        p.kn
+    );
+    let i = (j - 2) as usize;
+    let (tb, pp) = &p.tabs[i];
+    let tail = tail_args(rk, IN_SELC, p.bucket)?;
+    emb_count(rk, 1, p.bucket);
+    {
+        let dc = rk
+            .mtp
+            .as_ref()
+            .and_then(|m| m.chain.as_ref())
+            .context("chain")?;
+        rk.hip.run_batch(&[Job::MemcpyD2d {
+            dst: &rk.dev.consts,
+            dst_offset: 0,
+            src: &dc.inb,
+            src_offset: IN_STAGE + i as u64 * dc.slot,
+            bytes: tb.len() as u64,
+            stream: &rk.dev.stream,
+        }])?;
+    }
+    let st = rk.pools.batch(geo_layers() as usize, 0);
+    let hid = rk.mtp.as_ref().context("mtp")?.prev.addr().as_u64();
+    let emb = rk.emb.addr().as_u64();
+    let gather: Vec<(u32, u32)> = (0..p.n as u32).map(|r| (r, r)).collect();
+    let cc = decode_cc(rk, &p.toffs, pp, step_band(rk, &p.tabs[0].1));
+    mtp_pass(
+        rk,
+        em,
+        p.bucket,
+        emb,
+        hid,
+        cc,
+        st,
+        &gather,
+        true,
+        None,
+        Some(tail),
+    )?;
+    let k = cstop_queue(rk, j)?;
+    p.k.push(k);
+    p.issued = j;
+    Ok(())
+}
+
+/// FN182: the commit's half of a stopped round (both ranks, in lockstep): the control law over the
+/// pending round's reads, the later passes issued as it allows. Returns the drafts kept (`None` =
+/// no round pending).
+fn cstop_finish(rk: &mut Rank<'_, '_>, em: &mut Emitter<'_>) -> anyhow::Result<Option<u32>> {
+    let Some(mut p) = rk.cstop.as_mut().and_then(|c| c.pend.take()) else {
+        return Ok(None);
+    };
+    let theta = rk.cstop.as_ref().context("FN182: the stop")?.theta;
+    let pre = p.issued;
+    let kn = p.kn;
+    let r = super::cstop::drive(kn, pre, theta, |o| match o {
+        super::cstop::Op::Read(j) => {
+            let k = p.k[j as usize - 1];
+            cstop_read(rk, j, k)
+        }
+        super::cstop::Op::Issue(j) => cstop_issue(rk, em, &mut p, j).map(|()| 0.0),
+    })?;
+    ensure!(
+        r.issued == p.issued,
+        "FN182: the law issued {} passes, the rank {}",
+        r.issued,
+        p.issued
+    );
+    let c = &mut rk.cstop.as_mut().context("FN182: the stop")?.c;
+    c.driven += 1;
+    c.depth[r.depth as usize] += 1;
+    c.stopped += u64::from(r.stopped);
+    c.passes += u64::from(r.issued);
+    c.passes_full += u64::from(kn);
+    Ok(Some(r.depth))
+}
+
+/// FN182: a pending round consumed another way (the round resolved at the commit, a void / redo
+/// round, a command before the commit): every remaining pass issued, the whole chain (counted).
+fn cstop_complete(rk: &mut Rank<'_, '_>, em: &mut Emitter<'_>) -> anyhow::Result<()> {
+    let Some(mut p) = rk.cstop.as_mut().and_then(|c| c.pend.take()) else {
+        return Ok(());
+    };
+    while p.issued < p.kn {
+        let j = p.issued + 1;
+        cstop_issue(rk, em, &mut p, j)?;
+    }
+    let c = &mut rk.cstop.as_mut().context("FN182: the stop")?.c;
+    c.full += 1;
+    c.passes += u64::from(p.kn);
+    c.passes_full += u64::from(p.kn);
     Ok(())
 }
 
@@ -17868,7 +19945,7 @@ fn early_emb(
         + super::dstep::AheadRt::OUT as u64;
     buf_need(rk, u32::try_from(rows)?, "the embedding rows")?;
     em.arena.new_layer();
-    let pay = em.arena.take(rows as u64 * H * 2, Seed::None)?;
+    let pay = em.arena.take(rows as u64 * geo_h() * 2, Seed::None)?;
     em.run(
         "fn119d_vemb",
         [rows as u64, 1, 1],
@@ -17900,7 +19977,7 @@ fn early_emb(
         dst_offset: rk.emb.off,
         src: &rk.dev.arena,
         src_offset: red - abase,
-        bytes: rows as u64 * H * 2,
+        bytes: rows as u64 * geo_h() * 2,
         stream: &rk.dev.stream,
     }])?;
     Ok(())
@@ -18116,6 +20193,7 @@ fn run_batch(
         let mut samp = s.sampling.clone();
         let fah = if last
             && super::run::first_step_dev(f)
+            && !st.asw.is_some_and(|a| a.df2)
             && st.ds.next()
             && rk.ahead.as_ref().is_some_and(|a| a.early.is_some())
             && st.ready == 0
@@ -18159,6 +20237,7 @@ fn run_batch(
                 req: rq,
                 last,
                 ah: fah,
+                next: s.ahead.clone(),
             },
         )?;
         let fdev = rk.first_dev.is_some();
@@ -18634,6 +20713,21 @@ fn padgate(
                     }),
                     sampling: samp(0),
                     verify_width: 0,
+                    // FN178: the lookahead the serve plane would send (`--fn-pf-pipe on`)
+                    ahead: serve::lookahead(
+                        ids,
+                        Some(saber_sched::PrefillChunk {
+                            prompt_tokens: (b - a) as u32,
+                            tokens_done_before: a as u32,
+                            last: b == ids.len(),
+                            next_prompt_token: None,
+                        }),
+                        if super::run::pf_pipe_on(f) {
+                            f.max_chunk()
+                        } else {
+                            0
+                        },
+                    ),
                 }],
             }
         }};
@@ -18657,6 +20751,7 @@ fn padgate(
                         chunk: None,
                         sampling: samp(g.toks.len()),
                         verify_width: if g.steps == 0 { 0 } else { kw },
+                        ahead: Vec::new(),
                     }
                 })
                 .collect();
@@ -18689,6 +20784,7 @@ fn padgate(
                         chunk: None,
                         sampling: samp(g.toks.len()),
                         verify_width: if g.steps == 0 { 0 } else { kw },
+                        ahead: Vec::new(),
                     }
                 })
                 .collect();
@@ -18928,11 +21024,39 @@ fn serve_rank(
     prompts: &[Prompt],
     out: &Path,
 ) -> anyhow::Result<()> {
-    let law = f.mtp_law()?;
+    let mut law = f.mtp_law()?;
     ensure!(
         law.is_none() || rk.mtp.is_some(),
         "--fn-mtp in the serve plane needs the drafter"
     );
+    // QW4-DFP-B1: the DFlash2 drafter drives the verify width law (rank 0 drafts, rank 1 follows)
+    // QW4-DFP-B3 (`auto-df2`): the DF2 law is the active one at boot (no sequence = bucket 1), the
+    // MTP law waits as the other side
+    let mut law_alt = None;
+    if super::df2spec::auto(f) {
+        let l = verify::MtpLaw::df2(f)?;
+        println!(
+            "fndf2 rank{}: auto-df2: DFlash2 law {l} at buckets <= {}, the MTP law {} above \
+             (switch after {} commits on the other side)",
+            rk.rank,
+            f.fn_spec_df2_k,
+            law.as_ref().map_or("none".to_owned(), ToString::to_string),
+            super::df2spec::AUTO_HYST
+        );
+        law_alt = law.take();
+        law = Some(l);
+    }
+    let law = if super::df2spec::on(f) {
+        let l = verify::MtpLaw::df2(f)?;
+        println!(
+            "fndf2 rank{}: the served DFlash2 width law: {l} (per-slot drafter contexts, one \
+             batched round over the ready slots; prefix cache / tree OFF for this boot)",
+            rk.rank
+        );
+        Some(l)
+    } else {
+        law
+    };
     // HF2: the tokenizer / template / generation config from the pack's `base/` when it ships them
     let files = super::paths::model_files_dir(&recs.dir, ckpt);
     let mut st = SrvState {
@@ -18976,6 +21100,19 @@ fn serve_rank(
             (Vec::new(), 0.0)
         },
         law,
+        asw: law_alt
+            .is_some()
+            .then(|| super::df2spec::AutoSw::new(f.fn_spec_df2_k)),
+        mh: vec![None; MAX_SEQS as usize + 1],
+        mh_buf: if law_alt.is_some() {
+            Some(rk.hip.malloc(
+                u64::from(MAX_SEQS + 1) * u64::from(super::df2spec::HOLE_ROWS) * geo_w() * 2,
+            )?)
+        } else {
+            None
+        },
+        mh_n: (0, 0, 0.0, 0, 0),
+        law_alt,
         pend: None,
         last_chunk: None,
         ms: MtpStats {
@@ -19032,7 +21169,9 @@ fn serve_rank(
         ),
         _ => println!("speclookup     off (FN69's control and the default)"),
     }
-    if let Some((dir, budget)) = f.kv_pcache(rk.rank) {
+    // QW4-DFP-B1: a prefix hit would skip the chunks whose taps feed the drafter's context: the
+    // DFlash2 boot serves every prompt computed (no prompt cache, no tree)
+    if let Some((dir, budget)) = f.kv_pcache(rk.rank).filter(|_| !super::df2spec::drafter(f)) {
         ensure!(
             rk.pools.kvt.is_some(),
             "--fn-kv-pcache-gib needs the tiered KV"
@@ -19046,6 +21185,17 @@ fn serve_rank(
             f.fn_gdn_state_f32,
             rk.mtp.is_some()
         );
+        // FN183: the GDN / conv rows' geometry (a snapshot of another region layout never
+        // reloads: FN183 h1's C_2 / C25 FATAL reloaded an AUTO boot's 6-slot conv rows into the
+        // tail's padded 8-slot ones); AUTO_TABLE's boot keeps its identity
+        let auto_w =
+            verify::MtpLaw::parse(verify::AUTO_TABLE, false, true).map_or(0, |l| l.kmax() + 1);
+        if rk.pools.tail || (rk.mtp.is_some() && rk.pools.pool_w != auto_w) {
+            model.push_str(&format!(
+                "|gdn rows {} stride {} conv {} B",
+                rk.pools.rows, rk.pools.pool_w, rk.pools.cb
+            ));
+        }
         // FN68b: fp8 pages key on the dtype and the scale law (a bf16 snapshot, or one written
         // under another law, never reloads into this boot); bf16's identity is unchanged
         if let Some(ks) = rk.kv_scales.as_ref() {
@@ -19164,6 +21314,12 @@ fn serve_rank(
         if let Some(a) = rk.ahead.as_ref() {
             println!("fnahead119 rank1: {}", a.c);
         }
+        if super::run::pf_pipe_on(f) {
+            println!("{}", rk.pf178.line(rk.rank));
+        }
+        if let Some(l) = pf187_line(rk) {
+            println!("{l}");
+        }
         println!(
             "fnserve rank1: stopped ({} graphs, {} moves)",
             gr.captured, st.moves
@@ -19173,6 +21329,9 @@ fn serve_rank(
     }
     if f.scripted() {
         let r = padgate(rk, em, ple, ph, recs, cfg, f, gr, dp, &mut st, prompts, out);
+        if super::run::pf_pipe_on(f) {
+            println!("{}", rk.pf178.line(rk.rank));
+        }
         let _ = rk
             .peer
             .exchange()
@@ -19232,7 +21391,7 @@ fn serve_rank(
         ckpt,
         &files,
         f.fn_chat_template.as_ref(),
-        &f.fn_served_name,
+        &served_name(&f.fn_served_name, ckpt),
         rk.max_ctx,
         match f.fn_thinking.as_str() {
             "on" => true,
@@ -19259,6 +21418,12 @@ fn serve_rank(
         rk.vis_on && super::run::image_cache_defers(f, st.pc.is_some()),
         warm,
         f.fn_step_trace.as_deref(),
+        // FN178: the chunks' lookahead rows (0 = off)
+        if super::run::pf_pipe_on(f) {
+            f.max_chunk()
+        } else {
+            0
+        },
     )?;
     if let Some(l) = &st.law {
         println!(
@@ -19524,6 +21689,15 @@ fn serve_rank(
     if let Some(a) = rk.ahead.as_ref() {
         println!("fnahead119 rank0: {}", a.c);
     }
+    if let Some(c) = rk.cstop.as_ref() {
+        println!("fncstop182 rank0: {}", c.c);
+    }
+    if super::run::pf_pipe_on(f) {
+        println!("{}", rk.pf178.line(rk.rank));
+    }
+    if let Some(l) = pf187_line(rk) {
+        println!("{l}");
+    }
     println!(
         "fnserve rank0: stopped after {steps} steps ({} mixed, carrying {} chunks); graphs {} ({} replays, {} eager); {} compaction moves; {} declc cells run as the pair (emitted); verify class {}: {} layers emitted in SPEC 0's class, {} in their own M's (emitted)",
         st.mixed_steps, st.mixed_chunks, gr.captured, gr.replays, gr.eager, st.moves, em.declc_as_pair,
@@ -19562,12 +21736,12 @@ fn kv_pages_lines(rk: &Rank<'_, '_>) -> anyhow::Result<()> {
         })
     };
     for slot in 0..=MAX_SEQS {
-        for l in 0..=LAYERS as usize {
+        for l in 0..=geo_layers() as usize {
             let Some(tl) = super::kvwire::tier_layer(l as i32) else {
                 continue;
             };
             // FN68d: the MTP layer's pages at its own dtype
-            let bb = super::kvwire::page_bytes(if l == LAYERS as usize {
+            let bb = super::kvwire::page_bytes(if l == geo_layers() as usize {
                 rk.pools.kv_mtp_dt
             } else {
                 rk.pools.kv_dt
@@ -19756,7 +21930,7 @@ fn hand_s1_alloc(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
         );
         return Ok(());
     };
-    let emb = (MAX_SEQS * super::exec::WMAX) as usize * (H * 2) as usize;
+    let emb = (MAX_SEQS * crate::flashnext::exec::wmax()) as usize * (geo_h() * 2) as usize;
     let lay = super::hand::S1Lay::of(emb, 4 << 20, inb as usize);
     let stg = rk.hip.host_malloc(lay.total as u64)?;
     println!(
@@ -19895,12 +22069,13 @@ fn hand_s2_build(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
         return Ok(());
     }
     let t = Instant::now();
-    for l in 0..LAYERS {
+    for l in 0..geo_layers() {
         let (gu, dn, fetch) = rk.tier.tables(l, rk.rank);
         ensure!(fetch == 0, "a complete tier has a Fetch placement");
         rk.tier.put(l, &gu, &dn);
     }
-    rk.tier.upload_async(rk.hip, &rk.dev.stream, 0, LAYERS)?;
+    rk.tier
+        .upload_async(rk.hip, &rk.dev.stream, 0, geo_layers())?;
     let key = rk.tier.tier.xptr_key();
     let h = rk.hand.as_mut().context("FN117b: the hand")?;
     h.pre = Some(key);
@@ -19919,8 +22094,8 @@ fn hand_s2_keep(
     let check = rk.hand.as_ref().is_some_and(|h| h.hand.check);
     if same && check {
         let xb = rk.tier.xn * 8;
-        let mut want = vec![0u8; LAYERS as usize * 2 * xb];
-        for l in 0..LAYERS {
+        let mut want = vec![0u8; geo_layers() as usize * 2 * xb];
+        for l in 0..geo_layers() {
             let (gu, dn, _) = rk.tier.tables(l, rk.rank);
             let base = l as usize * 2 * xb;
             for (i, v) in gu.iter().chain(dn.iter()).enumerate() {
@@ -20013,8 +22188,15 @@ fn tier_end_line(rk: &Rank<'_, '_>) {
         a.4 / n,
         a.5 / n,
         rk.dpick.as_ref().map_or(String::new(), |d| format!(
-            " | device: {} rows, {} checked vs the host seam, {} differ",
-            d.rows, d.checked, d.differ
+            " | device: {} rows, {} checked vs the host seam, {} differ | body {}",
+            d.rows,
+            d.checked,
+            d.differ,
+            if d.reg {
+                PICK_REG_SYMBOL
+            } else {
+                PICK_SYMBOL
+            }
         ))
     );
     if let Some(k) = rk.pools.kvt.as_ref() {
@@ -20237,18 +22419,23 @@ mod pick_tests {
     /// head in the last), the blocks are the lazy cut points (FN64's grid) and tile the layers.
     #[test]
     fn fn98_one_form_execs_and_gate_blocks() {
-        assert_eq!(super::one_segs(None), vec![(0, LAYERS + 1)]);
-        assert_eq!(super::one_segs(Some(1)), vec![(0, 1), (1, LAYERS + 1)]);
+        assert_eq!(super::one_segs(None), vec![(0, geo_layers() + 1)]);
+        assert_eq!(
+            super::one_segs(Some(1)),
+            vec![(0, 1), (1, geo_layers() + 1)]
+        );
         assert_eq!(super::one_blocks(0, 1, 4), vec![(0, 1)]);
-        let b = super::one_blocks(1, LAYERS + 1, 4);
+        let b = super::one_blocks(1, geo_layers() + 1, 4);
         assert_eq!(b.first(), Some(&(1, 4)));
-        assert_eq!(b.last(), Some(&(44, LAYERS)));
+        assert_eq!(b.last(), Some(&(44, geo_layers())));
         assert_eq!(b.len(), 12);
         assert!(b.windows(2).all(|w| w[0].1 == w[1].0));
-        let all = super::one_blocks(0, LAYERS + 1, 1);
-        assert_eq!(all.len(), LAYERS as usize);
+        let all = super::one_blocks(0, geo_layers() + 1, 1);
+        assert_eq!(all.len(), geo_layers() as usize);
         // every block start is a cut point FN64's lazy split can draw from (q 4 + the PLE layer)
-        let pts: Vec<u32> = (0..LAYERS).filter(|&l| l % 4 == 0 || l == 1).collect();
+        let pts: Vec<u32> = (0..geo_layers())
+            .filter(|&l| l % 4 == 0 || l == 1)
+            .collect();
         let mut starts: Vec<u32> = super::one_blocks(0, 1, 4)
             .iter()
             .chain(b.iter())
@@ -20337,7 +22524,7 @@ mod pick_tests {
     #[test]
     fn the_device_chain_law_is_the_host_chains() {
         let half = 2048usize;
-        let hu = H as usize;
+        let hu = geo_h() as usize;
         let mut s = 11u64;
         let mut rnd = move || {
             s = s
@@ -20653,4 +22840,120 @@ mod pick_tests {
             assert!((f64::from(got) - want).abs() < 1e-5, "{got} vs {want}");
         }
     }
+}
+
+#[cfg(test)]
+mod conf174_tests {
+    use super::super::couple::{couple_base, pair_pick, rank_pick};
+
+    fn bf(x: f32) -> f32 {
+        f32::from_bits(x.to_bits() & 0xFFFF_0000)
+    }
+
+    /// FN174: conf-log v2's per-draft confidences -- a coupled row's fed draft (the race winner of
+    /// the host twin `couple::rank_pick` / `pair_pick`) is KEPT with a non-negative race margin and
+    /// `win`; any other candidate has a negative margin and no `win`; the drafter-law probs sum to 1
+    /// over each rank's top_k; a greedy row keeps FN154's reading (p == pT, the top-1 wins); a draft
+    /// outside the candidates is refused (the negative control).
+    #[test]
+    fn conf_v2_reads_the_drafted_token_of_a_coupled_row() {
+        let half = 24u32;
+        let mut g = 0x5eed_u64;
+        let mut rnd = || {
+            g = super::super::dstep::mix(g);
+            (g >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // each rank's K = 8 candidates (local ids), exact bf16 scores
+        let loc: [Vec<u32>; 2] = [
+            vec![0, 3, 5, 7, 9, 11, 13, 20],
+            vec![1, 2, 4, 6, 8, 10, 15, 23],
+        ];
+        let sc: [Vec<f32>; 2] = [
+            (0..8).map(|_| bf(rnd() as f32 * 4.0)).collect(),
+            (0..8).map(|_| bf(rnd() as f32 * 4.0)).collect(),
+        ];
+        let c: Vec<(u32, f32)> = (0..2u32)
+            .flat_map(|r| {
+                let (l, s) = (&loc[r as usize], &sc[r as usize]);
+                l.iter().zip(s).map(move |(&i, &v)| (r * half + i, v))
+            })
+            .collect();
+        for (tk, temp) in [(0u32, 0.7f32), (3, 0.7), (5, 1.0)] {
+            for pos in 0..6u32 {
+                let base = couple_base(42 + u64::from(pos), 0);
+                let row = [
+                    base as u32,
+                    (base >> 32) as u32,
+                    100 + pos,
+                    (1.0 / temp).to_bits(),
+                    tk,
+                ];
+                let pass = (pos % 3) as usize;
+                let cands = |r: usize| -> Vec<(u32, u16)> {
+                    loc[r]
+                        .iter()
+                        .zip(&sc[r])
+                        .map(|(&i, &v)| (i, (v.to_bits() >> 16) as u16))
+                        .collect()
+                };
+                let cr = row;
+                let w = pair_pick(
+                    rank_pick(&cands(0), &cr, pass as u32, 0, half, &f32::ln),
+                    rank_pick(&cands(1), &cr, pass as u32, 1, half, &f32::ln),
+                    half,
+                );
+                let (x, win) =
+                    super::conf_x(&c, w, pass, row, half).expect("the winner is a candidate");
+                assert!(
+                    win,
+                    "tk {tk} T {temp} pos {pos}: the host race names the fed draft"
+                );
+                assert!(x[3] >= 0.0, "the winner's race margin {}", x[3]);
+                assert!(x[0] > 0.0 && x[0] <= 1.0 && x[1] > 0.0 && x[1] <= 1.0);
+                let mut pt = 0.0f64;
+                for &(id, _) in &c {
+                    let (y, wy) = super::conf_x(&c, id, pass, row, half).unwrap();
+                    pt += f64::from(y[1]);
+                    if id != w {
+                        assert!(!wy);
+                        assert!(
+                            y[3].is_nan() || y[3] < 0.0,
+                            "a loser's race margin {}",
+                            y[3]
+                        );
+                    }
+                }
+                assert!((pt - 1.0).abs() < 1e-5, "the drafter law's probs sum {pt}");
+            }
+        }
+        // a greedy row: the top-1 wins with p == pT and the top-1 / top-2 margin
+        let top = c
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+            .unwrap()
+            .0;
+        let (x, win) = super::conf_x(&c, top, 0, [0; 5], half).unwrap();
+        assert!(win && x[0] == x[1] && x[2] >= 0.0 && x[2] == x[3]);
+        let other = c.iter().find(|x| x.0 != top).unwrap().0;
+        let (y, wy) = super::conf_x(&c, other, 0, [0; 5], half).unwrap();
+        assert!(!wy && y[2] <= 0.0);
+        // the negative control: a draft outside the candidates is refused
+        assert!(super::conf_x(&c, 40, 0, [0; 5], half).is_none());
+    }
+}
+
+/// QW4-WP6d: the served model name -- `--fn-served-name` when given; at its (Flash-Next) default on
+/// any other geometry, the checkpoint directory's name (the Qwen4 pack served as
+/// `Qwen3.8-Flash-Next`). Flash-Next's boot keeps its name byte for byte.
+fn served_name(flag: &str, ckpt: &std::path::Path) -> String {
+    if flag == "Qwen3.8-Flash-Next" && !super::boot_geom().is_flashnext() {
+        if let Some(n) = ckpt
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+        {
+            return n.to_owned();
+        }
+    }
+    flag.to_owned()
 }

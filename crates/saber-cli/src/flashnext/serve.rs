@@ -68,6 +68,11 @@ pub enum Cmd {
         /// today's host draw.
         #[serde(default)]
         ah: Option<super::dstep::AheadCmd>,
+        /// FN178 (`--fn-pf-pipe on`): the prompt's ids right after this chunk (at most the widest
+        /// chunk; a non-last chunk only) -- both ranks gather their PLE + embedding rows while
+        /// this chunk runs. Empty = off (the pre-FN178 frame, byte for byte).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        next: Vec<u32>,
     },
     /// `slot`'s prompt is in: normalize its state to the batch's parities and place it at the
     /// ready set's end `to` (through the spare slot when `to` holds a prefilling sequence).
@@ -190,6 +195,9 @@ pub struct OwnedSlot {
     /// Rows the scheduler scheduled this slot (FN16: 0 on a sequence's first step -- it may not
     /// draft --, else the bucket's width; the engine reports `<=` this many drafts).
     pub verify_width: u32,
+    /// FN178 (`--fn-pf-pipe on`): a non-last prefill chunk's lookahead -- the prompt's ids right
+    /// after it, at most the widest chunk (empty off the arm, on a last chunk, at decode).
+    pub ahead: Vec<TokenId>,
 }
 
 /// FN55b / FN125: an encoded request's facts until its admission.
@@ -235,30 +243,57 @@ pub struct FnExec {
     pending: std::collections::BTreeMap<saber_serve::engine::RequestId, Pending>,
     /// FN75: the served-step ledger (the scheduler's half lands here at every commit).
     ledger: Arc<Mutex<super::stepledger::StepLedger>>,
+    /// FN178 (`--fn-pf-pipe on`): each admitted sequence's prompt (its chunks' lookahead) and the
+    /// lookahead's rows (the widest chunk); 0 = off (no prompt is kept).
+    ahead_rows: u32,
+    prompts: std::collections::BTreeMap<SeqId, Arc<Vec<TokenId>>>,
 }
 
-/// A [`StepBatch`] as the engine thread's own.
-fn own(batch: &StepBatch<'_>) -> OwnedBatch {
-    OwnedBatch {
-        phase: batch.phase,
-        slots: batch
-            .slots
-            .iter()
-            .map(|s| OwnedSlot {
-                seq: s.seq_id,
-                input: s.input_tokens.clone(),
-                chunk: s.chunk,
-                sampling: s.sampling.clone(),
-                verify_width: s.verify_width,
-            })
-            .collect(),
+/// FN178: a non-last chunk's lookahead -- the prompt's ids after it, at most `rows`.
+#[must_use]
+pub fn lookahead(prompt: &[TokenId], chunk: Option<PrefillChunk>, rows: u32) -> Vec<TokenId> {
+    match chunk {
+        Some(c) if !c.last && rows > 0 => {
+            let a = (c.tokens_done_before + c.prompt_tokens) as usize;
+            let b = (a + rows as usize).min(prompt.len());
+            prompt
+                .get(a..b)
+                .map(<[TokenId]>::to_vec)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl FnExec {
+    /// A [`StepBatch`] as the engine thread's own.
+    fn own(&self, batch: &StepBatch<'_>) -> OwnedBatch {
+        OwnedBatch {
+            phase: batch.phase,
+            slots: batch
+                .slots
+                .iter()
+                .map(|s| OwnedSlot {
+                    seq: s.seq_id,
+                    input: s.input_tokens.clone(),
+                    chunk: s.chunk,
+                    sampling: s.sampling.clone(),
+                    verify_width: s.verify_width,
+                    ahead: self
+                        .prompts
+                        .get(&s.seq_id)
+                        .map(|p| lookahead(p, s.chunk, self.ahead_rows))
+                        .unwrap_or_default(),
+                })
+                .collect(),
+        }
     }
 }
 
 impl StepExecutor for FnExec {
     fn execute(&mut self, batch: &StepBatch<'_>) -> StepResult {
         let (rtx, rrx) = channel();
-        if self.tx.send(Job::Step(own(batch), rtx)).is_err() {
+        if self.tx.send(Job::Step(self.own(batch), rtx)).is_err() {
             return StepResult::default();
         }
         rrx.recv().unwrap_or_default()
@@ -286,8 +321,8 @@ impl StepExecutor for FnExec {
         if self
             .tx
             .send(Job::Mixed(
-                own(decode),
-                chunks.iter().map(own).collect(),
+                self.own(decode),
+                chunks.iter().map(|c| self.own(c)).collect(),
                 rtx,
             ))
             .is_err()
@@ -297,6 +332,10 @@ impl StepExecutor for FnExec {
         rrx.recv().unwrap_or_else(|_| empty())
     }
     fn admit(&mut self, seq: &saber_sched::AdmittedSeq) {
+        if self.ahead_rows > 0 {
+            self.prompts
+                .insert(seq.seq_id, Arc::new(seq.prompt_tokens.clone()));
+        }
         let tokens = u32::try_from(seq.kv_blocks.len() * 16).unwrap_or(u32::MAX);
         // FN55b: an image request's facts from its EXPANDED prompt and its grids (a layout the
         // grids do not account for is admitted as nothing: its first step finds no sequence and
@@ -368,6 +407,7 @@ impl StepExecutor for FnExec {
         Ok(())
     }
     fn release(&mut self, seq: SeqId) {
+        self.prompts.remove(&seq);
         let _ = self.tx.send(Job::Release(seq));
     }
     fn memory_plane(&self) -> Option<Arc<Mutex<String>>> {
@@ -441,6 +481,25 @@ pub fn budget_line(arena_patches: u32) -> String {
             "prod's own"
         }
     )
+}
+
+/// QW4-WP5: a Qwen4 checkpoint's end-of-turn ids = `generation_config.json`'s `eos_token_id`
+/// (`[<|im_end|>, <|endoftext|>]`); it ships no tokenizer.json to fall back on, so none is refused.
+fn qwen4_eos_ids(ckpt: &Path) -> anyhow::Result<Vec<TokenId>> {
+    let p = ckpt.join("generation_config.json");
+    let v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&p).with_context(|| p.display().to_string())?,
+    )?;
+    let out: Vec<TokenId> = match &v["eos_token_id"] {
+        serde_json::Value::Number(n) => n.as_u64().map(|x| vec![x as TokenId]).unwrap_or_default(),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_u64().map(|x| x as TokenId))
+            .collect(),
+        _ => Vec::new(),
+    };
+    ensure!(!out.is_empty(), "{}: no eos_token_id", p.display());
+    Ok(out)
 }
 
 /// The checkpoint's default sampling (`generation_config.json`), the keys the reference server's
@@ -587,20 +646,55 @@ pub fn start(
         saber_serve::warm::CacheProbe,
     )>,
     step_trace: Option<&Path>,
+    ahead_rows: u32,
 ) -> anyhow::Result<Started> {
-    let tokenizer = Arc::new(
-        saber_model::Tokenizer::from_file(files.join("tokenizer.json"))
-            .context("the checkpoint's tokenizer.json")?,
-    );
+    // QW4-WP5: the plane is the CHECKPOINT's -- Qwen4-35B-A3B (`model_type: qwen4_moe`) encodes
+    // its prompts itself (segment ids, `tiktoken.model`, no Jinja, no NFC); every other checkpoint
+    // keeps the template + tokenizer.json plane below, byte for byte.
+    let qwen4 = saber_model::qwen4chat::is_qwen4_checkpoint(files);
     let tpath = template
         .cloned()
         .unwrap_or_else(|| files.join("chat_template.jinja"));
-    let renderer = Arc::new(
-        saber_serve::state::TemplateRenderer::from_file(&tpath)
-            .with_context(|| format!("loading {}", tpath.display()))?,
-    );
-    let eos = crate::serve::eos_ids(&tokenizer, files)?;
     let sampling = default_sampling(files)?;
+    let (codec, renderer, eos, tok_name): (
+        Arc<dyn saber_serve::detok::TextCodec>,
+        Arc<dyn saber_serve::state::ChatRenderer>,
+        Vec<TokenId>,
+        PathBuf,
+    ) = if qwen4 {
+        ensure!(
+            template.is_none(),
+            "--fn-chat-template: a Qwen4 checkpoint encodes its prompts with its own encoder \
+             (segment ids); its tokenizer-compat Jinja does not give the model's ids"
+        );
+        let bpe = Arc::new(
+            saber_model::qwen4chat::Qwen4Bpe::from_model_dir(files)
+                .context("the checkpoint's tiktoken.model + tokenizer_config.json")?,
+        );
+        let eos = qwen4_eos_ids(files)?;
+        (
+            Arc::new(saber_serve::qwen4::Qwen4Codec::new(Arc::clone(&bpe))),
+            Arc::new(saber_serve::qwen4::Qwen4Renderer::new(bpe)),
+            eos,
+            files.join("tiktoken.model"),
+        )
+    } else {
+        let tokenizer = Arc::new(
+            saber_model::Tokenizer::from_file(files.join("tokenizer.json"))
+                .context("the checkpoint's tokenizer.json")?,
+        );
+        let renderer = Arc::new(
+            saber_serve::state::TemplateRenderer::from_file(&tpath)
+                .with_context(|| format!("loading {}", tpath.display()))?,
+        );
+        let eos = crate::serve::eos_ids(&tokenizer, files)?;
+        (
+            Arc::new(saber_serve::detok::ModelCodec::new(tokenizer)),
+            renderer,
+            eos,
+            files.join("tokenizer.json"),
+        )
+    };
     let mut config = scheduler_config(max_ctx, width, mixed, wide, busy, kv_tokens)?;
     // LR-B (`--fn-prefill-yield`, an arm): decode steps between two prefill chunks
     config.prefill = config.prefill.clone().with_yield_steps(yield_steps);
@@ -638,18 +732,35 @@ pub fn start(
         hash125: Arc::clone(&hash125),
         pending: std::collections::BTreeMap::new(),
         ledger: Arc::clone(&steps75),
+        ahead_rows,
+        prompts: std::collections::BTreeMap::new(),
     };
     let scheduler = Arc::new(Scheduler::new(config, exec, model, ledger)?);
     let parsers = saber_serve::state::ParserFlags::default()
         .resolve()
         .map_err(anyhow::Error::msg)?;
+    if qwen4 {
+        println!(
+            "fnserve: QW4-WP5 Qwen4 plane (model_type qwen4_moe): the model's own chat encoding \
+             (segment ids, reasoning_effort xhigh|high|low|off, preserve_thinking), reply parser \
+             qwen4 (reasoning to </think> + the model's tool detector; the parser flags gate the \
+             phases), sampling by effort (thinking {sampling:?}; off 0.7/0.8/20 presence 1.5), \
+             implicit max_tokens {} / {} (thinking / off)",
+            saber_serve::qwen4::MAX_REASONING_TOKENS + saber_serve::qwen4::MAX_RESPONSE_TOKENS,
+            saber_serve::qwen4::MAX_RESPONSE_TOKENS,
+        );
+    }
     println!(
         "fnserve: template {} (reasoning_effort xhigh|medium|low), tokenizer {}, eos {eos:?}, \
          default sampling {sampling:?}, parsers tool {:?} reasoning {:?}, buckets 1/2/4/8 x width {width}, \
          prefill rungs {:?} (beside decode: {}), max ctx {max_ctx}, {MAX_SEQS} sequences, thinking by default {thinking}, \
          mixed step {}, decode steps between chunks {yield_steps}",
-        tpath.display(),
-        files.join("tokenizer.json").display(),
+        if qwen4 {
+            std::path::Path::new("(none: the Qwen4 encoder)").display()
+        } else {
+            tpath.display()
+        },
+        tok_name.display(),
         parsers.tool_call_parser_name,
         parsers.reasoning_parser_name,
         rungs,
@@ -667,7 +778,7 @@ pub fn start(
     let steps = saber_sched::spawn_step_loop(Arc::clone(&scheduler));
     let state = saber_serve::state::ServerState::builder(
         Arc::clone(&scheduler) as Arc<dyn saber_serve::engine::Engine>,
-        Arc::new(saber_serve::detok::ModelCodec::new(Arc::clone(&tokenizer))),
+        codec,
         renderer,
     )
     .parsers(&parsers)
@@ -676,7 +787,18 @@ pub fn start(
     .max_logprobs(20)
     // FN25: the reference 0.29's tool-call `arguments` law (the template iterates `arguments|items`; the
     // OpenAI wire sends a JSON string) -- the plane FN2's template gate is measured against.
-    .tool_arguments(saber_serve::state::ToolArguments::Objects);
+    .tool_arguments(if qwen4 {
+        // QW4-WP5: the Qwen4 encoder takes `arguments` as sent (a JSON string, a mapping or a
+        // list of mappings) and refuses a malformed one itself.
+        saber_serve::state::ToolArguments::Verbatim
+    } else {
+        saber_serve::state::ToolArguments::Objects
+    });
+    let state = if qwen4 {
+        state.qwen4(saber_serve::qwen4::Qwen4Plane::card(sampling))
+    } else {
+        state
+    };
     // FN28: the conversation stays `AsSent` (the builder default) -- the reference 0.29's
     // `_parse_chat_message_content` rebuild is the same code as 0.27.1's, but aligning the
     // Flash-Next plane to it is the user's call (LEDGER FN28).
@@ -935,6 +1057,15 @@ mod tests {
                 req: RowReq::default(),
                 last: false,
                 ah: None,
+                next: Vec::new(),
+            },
+            Cmd::Prefill {
+                slot: 1,
+                ids: vec![5, 6],
+                req: RowReq::default(),
+                last: false,
+                ah: None,
+                next: vec![7, 8, 9],
             },
         ] {
             assert_eq!(dec(&enc(&c).unwrap()).unwrap(), c);
@@ -945,6 +1076,41 @@ mod tests {
             dec(old.as_bytes()).unwrap(),
             Cmd::Decode { w: 1, .. }
         ));
+    }
+
+    #[test]
+    fn fn178_the_lookahead_is_the_next_ids_and_off_is_the_old_frame() {
+        let p: Vec<u32> = (0..20).collect();
+        let c = |done: u32, n: u32, last: bool| {
+            Some(PrefillChunk {
+                prompt_tokens: n,
+                tokens_done_before: done,
+                last,
+                next_prompt_token: None,
+            })
+        };
+        assert_eq!(
+            lookahead(&p, c(0, 8, false), 8),
+            (8..16).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            lookahead(&p, c(8, 8, false), 8),
+            (16..20).collect::<Vec<_>>()
+        );
+        assert!(lookahead(&p, c(16, 4, true), 8).is_empty());
+        assert!(lookahead(&p, c(0, 8, false), 0).is_empty());
+        assert!(lookahead(&p, None, 8).is_empty());
+        // off: the Prefill frame carries no `next` key (the pre-FN178 bytes)
+        let off = Cmd::Prefill {
+            slot: 0,
+            ids: vec![1],
+            req: RowReq::default(),
+            last: false,
+            ah: None,
+            next: Vec::new(),
+        };
+        let s = String::from_utf8(enc(&off).unwrap()).unwrap();
+        assert!(!s.contains("next"), "{s}");
     }
 
     #[test]
