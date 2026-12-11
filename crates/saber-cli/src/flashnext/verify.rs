@@ -365,6 +365,73 @@ pub fn dense_decide(
     }
 }
 
+/// QW4-W4: walk one slot's b1 tree verify rows (greedy `temp=0` and lossless sampled `temp>0` via
+/// `TreePlan::drawn_verdict`). Returns `(Walk, path_rows)` where `Walk.dense` is the undecided
+/// verify row index (if any) and `path_rows` are the accepted verify rows (`[0, ...]`).
+#[must_use]
+pub fn walk_tree_slot(
+    sampler: &std::sync::Arc<saber_serve::sampler::Sampler>,
+    rows: &[RowOut],
+    plan: &saber_engine::spec_tree::TreePlan,
+    s: &saber_sched::SlotSampling,
+) -> (Walk, Vec<usize>) {
+    let (params, pen, _) = super::super::serve::row_req(s);
+    let mut lps: Vec<Option<saber_serve::engine::SampledLogprobs>> = Vec::new();
+    let mut decide = |row: usize, depth: usize, path: &[i64]| -> Option<(i64, bool)> {
+        let row_out = rows.get(row)?;
+        let p32: Vec<u32> = path.iter().map(|&x| x as u32).collect();
+        let sj = sampling_at(s, depth, &p32);
+        let (tok, lp) = super::super::serve::sample(sampler, row_out, None, &params, &pen, &sj)?;
+        lps.push(lp);
+        Some((i64::from(tok), false))
+    };
+    let argmax = |row: usize| -> i64 { rows.get(row).map_or(0, |o| i64::from(o.top[0].0)) };
+    let dw = plan.drawn_verdict(&mut decide, &argmax);
+    let dense = dw.undecided_row();
+    let tokens: Vec<u32> = dw.verdict.committed.iter().map(|&t| t as u32).collect();
+    lps.resize(tokens.len(), None);
+    (
+        Walk {
+            tokens,
+            lps,
+            dense,
+        },
+        dw.verdict.path_rows,
+    )
+}
+
+/// QW4-W4: decide an undecided tree walk's last row from its DENSE logits.
+pub fn dense_decide_tree(
+    sampler: &saber_serve::sampler::Sampler,
+    walk: &mut Walk,
+    path_rows: &[usize],
+    row: &RowOut,
+    dense: Vec<f32>,
+    plan: &saber_engine::spec_tree::TreePlan,
+    s: &saber_sched::SlotSampling,
+) {
+    if walk.dense.take().is_none() {
+        return;
+    }
+    let depth = path_rows.len().saturating_sub(1);
+    let p32: Vec<u32> = path_rows[1..]
+        .iter()
+        .map(|&r| plan.tokens()[r] as u32)
+        .collect();
+    let sj = sampling_at(s, depth, &p32);
+    let (params, pen, _) = super::super::serve::row_req(s);
+    if let Some((t, lp)) =
+        super::super::serve::sample(sampler, row, Some(dense), &params, &pen, &sj)
+    {
+        if let Some(last) = walk.tokens.last_mut() {
+            *last = t;
+        }
+        if let Some(last_lp) = walk.lps.last_mut() {
+            *last_lp = lp;
+        }
+    }
+}
+
 /// The 27B's acceptance-EMA width cap (`saber_sched::width`): `obs = a + (a >= scheduled)`,
 /// `ema = 0.35 obs + 0.65 ema`, `w = max(ceil(ema) + 2, 2)`, at most `k + 1`; cold = full width.
 #[derive(Debug, Clone, Copy, Default)]
@@ -631,6 +698,7 @@ pub(super) fn decode_mtp(
 /// round + the exchange.
 fn df2_drafts(
     rk: &mut Rank<'_, '_>,
+    recs: &PackRecs,
     anchor: u32,
     pos: u32,
     k: usize,
@@ -638,8 +706,8 @@ fn df2_drafts(
     let t = Instant::now();
     let (mine, dev) = match rk.df2.as_mut() {
         Some(d) => {
-            let v = d.draft(anchor, u64::from(pos))?;
-            (v[..k].to_vec(), d.round_dev_ms)
+            let v = d.draft_b(recs, &[(0, anchor, u64::from(pos))], k, &[])?;
+            (v.into_iter().next().unwrap_or_default(), d.round_dev_ms)
         }
         None => (vec![0u32; k], 0.0),
     };
@@ -694,7 +762,7 @@ pub(super) fn decode_df2(
         shas: vec![Vec::new(); b],
         steps: Vec::new(),
     };
-    let (d0, h0, v0) = df2_drafts(rk, lives[0].next, lives[0].len, wu - 1)?;
+    let (d0, h0, v0) = df2_drafts(rk, recs, lives[0].next, lives[0].len, wu - 1)?;
     let mut drafts = vec![d0];
     res.mtp_ms.push((h0, v0));
     while res.ids[0].len() < want {
@@ -743,15 +811,20 @@ pub(super) fn decode_df2(
         if res.ids[0].len() >= want {
             break;
         }
-        // the drafter: the accepted rows' taps (anchor..d_a at pos0..), then the next block
+        // the drafter: compacted graph-captured append chained behind verify, then the next block
         let ta = Instant::now();
-        let mut adev = 0.0;
         if let Some(d) = rk.df2.as_mut() {
-            d.append(u64::from(pos0), 0, u64::from(a) + 1)?;
-            adev = d.append_dev_ms;
+            d.append_b(
+                u64::from(w),
+                &[(0, pos0, 0, u64::from(a) + 1)],
+                Some(&rk.dev.stream),
+                None,
+                true,
+            )?;
         }
         let ah = ta.elapsed().as_secs_f64() * 1e3;
-        let (dn, rh, rdev) = df2_drafts(rk, anchor, apos, wu - 1)?;
+        let (dn, rh, rdev) = df2_drafts(rk, recs, anchor, apos, wu - 1)?;
+        let adev = rk.df2.as_ref().map_or(0.0, |d| d.append_dev_ms);
         drafts = vec![dn];
         res.mtp_ms.push((ah + rh, adev + rdev));
         iter_census(&mut res, ti, (ah + rh, adev + rdev), 0.0);

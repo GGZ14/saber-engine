@@ -234,7 +234,7 @@ pub mod hcgeom {
         hc8p: "flashnext_hc8p_qw4",
         hc131: "flashnext_hc131_qw4",
         hc141: "flashnext_hc141_qw4",
-        hc179: None,
+        hc179: Some("flashnext_hc179_qw4"),
         down_kc: QW4_KC,
         sps_allowed: &[1, 2, 4, 8],
     };
@@ -363,7 +363,7 @@ pub mod hcgeom {
             for (cfg, sps, _, _) in crate::flashnext::down131::ROUTE {
                 assert_eq!(q.hidden % sps, 0, "{cfg}");
             }
-            assert_eq!(QWEN4.objects().len(), 5);
+            assert_eq!(QWEN4.objects().len(), 6);
             assert!(QWEN4.objects().iter().all(|o| o.ends_with("_qw4")));
         }
     }
@@ -388,7 +388,14 @@ pub mod down179 {
     pub const CFG: &str = "m4w21t1k64p4qa4so12l";
     pub const MF: u32 = 4;
     pub const WAVES: u32 = 21;
+    pub const WAVES_QW4: u32 = 17;
     pub const MODES: [&str; 4] = ["mix", "expand", "combine", "final"];
+
+    /// Waves per workgroup for `hc_lowrank` (17 for Qwen4's 256+4 columns, 21 for Flash-Next's 320+4).
+    #[must_use]
+    pub const fn waves_for(hc_lowrank: u32) -> u32 {
+        if hc_lowrank == 256 { WAVES_QW4 } else { WAVES }
+    }
 
     /// The added symbol for a planned dq down `sym` (`fn_hc_down_<mode>_v2_m8w21t1k64qb`) at
     /// `sps` slices; `None` = keep it (another cfg / mode / sps: S1 is only the sps 1 class).
@@ -704,8 +711,12 @@ pub mod sel128 {
     pub const MAX_ROWS: u32 = 8;
     /// Threads a workgroup.
     pub const UNION_THREADS: u32 = 1024;
+    pub const UNION_BM_THREADS: u32 = 512;
+    pub const UNION_BM_MAX_ROWS: u32 = 16;
+    pub const UNION_BM_MAX_GROUPS: u64 = 16_384;
     pub const SCORE_THREADS: u32 = 64;
     pub const UNION_SYMBOL: &str = "fn128_qsa_union_s1k";
+    pub const UNION_BM_SYMBOL: &str = "fn128_qsa_union_bm";
     pub const SCORE_SYMBOL: &str = "fn128_qsa_score_s1";
     /// The top-k's instantiations: (keys a thread, threads, symbol), smallest first.
     /// (the 262,144 band = 128 keys a thread at 512: not built, that band keeps the parent; 64
@@ -727,14 +738,29 @@ pub mod sel128 {
             .map(|(_, nt, s)| (*s, *nt))
     }
 
+    /// QW4-W6c: 8-bit LDS histogram top-512 at 256 threads for `sstride <= 8192` (6.4x faster at
+    /// 8k, 2.1x at 16k, 1.8x at 32k; bit-exact), falling back to `topk_cell` above 8192.
+    #[must_use]
+    pub fn topk_cell_h8(sstride: u64) -> Option<(&'static str, u32)> {
+        if sstride <= 2048 {
+            Some(("fn128_qsa_topk512_h8_k8", 256))
+        } else if sstride <= 4096 {
+            Some(("fn128_qsa_topk512_h8_k16", 256))
+        } else if sstride <= 8192 {
+            Some(("fn128_qsa_topk512_h8_k32", 256))
+        } else {
+            topk_cell(sstride)
+        }
+    }
+
     /// Is `sym` one of the added symbols (its parent's class: byte-equal by the oracle)?
     #[must_use]
     pub fn parent(sym: &str) -> Option<&'static str> {
-        if TOPK_CELLS.iter().any(|c| c.2 == sym) {
+        if TOPK_CELLS.iter().any(|c| c.2 == sym) || sym.starts_with("fn128_qsa_topk512_h8_") {
             Some(crate::fn19::TOPK_SYMBOL)
-        } else if sym.starts_with("fn128_qsa_union_s") {
+        } else if sym.starts_with("fn128_qsa_union_s") || sym == UNION_BM_SYMBOL {
             Some(crate::fn19::UNION_SYMBOL)
-        } else if sym == SCORE_SYMBOL {
+        } else if sym == SCORE_SYMBOL || sym.starts_with("fn128_qsa_score_wmma_r32") {
             Some(crate::fn19::SCORE_SYMBOL)
         } else {
             None
@@ -1205,9 +1231,10 @@ pub mod fuse86 {
     pub const F6_MAX_W: u32 = 5;
     /// Launches family 6 removes at a site.
     pub const F6_SAVED: u32 = 2;
-    /// Family 6's symbols (bf16 / e4m3 KV pages).
+    /// Family 6's symbols (bf16 / e4m3 / int8 KV pages).
     pub const F6_FRONT_BF16: &str = "fn_attnfuse_front_h256_bf16";
     pub const F6_FRONT_FP8: &str = "fn_attnfuse_front_h256_fp8";
+    pub const F6_FRONT_I8: &str = "fn_attnfuse_front_h256_i8";
     /// Family 7 (ATTN-OPT-3): a TARGET QSA layer's split-KV combine + family 1's gate + act quant at a
     /// decode / verify step as ONE launch (`fn_attnfuse_combine_gate_q8_h256`, 2 -> 1; byte-equal to
     /// the pair); its site is family 1's (the q8 gate), so `f7` needs `f1`. In [`ALL`] since the

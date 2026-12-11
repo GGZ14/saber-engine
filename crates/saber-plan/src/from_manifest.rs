@@ -1136,6 +1136,61 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
          named by `saber_cli::flashnext::df2`, never a row of the 27B's text plan",
     ),
     (
+        "qw4_df2_tp2",
+        "Qwen4-35B-A3B: TP=2 DFlash2 drafter kernels (fused WMMA attention, batched LM head, \
+         native FitQ t4/t6 layers) -- named by `saber_cli::flashnext::df2`, never a 27B text row",
+    ),
+    (
+        "qw4_tree_commit",
+        "Qwen4-35B-A3B: tree-verification commit, GDN tree recurrence, and sparse-QSA tree \
+         selection kernels -- named by `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_attn_g8_kvi8",
+        "Qwen4-35B-A3B: GQA-8 online per-64-dim INT8 KV attention kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_attn_g8_tree",
+        "Qwen4-35B-A3B: GQA-8 speculative tree-verify attention kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_attnfuse_kvi8",
+        "Qwen4-35B-A3B: fused QSA front-end kernels for online INT8 KV -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_glue_kvi8",
+        "Qwen4-35B-A3B: online INT8 KV append/dequant glue kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_hc179_qw4",
+        "Qwen4-35B-A3B: lean prefill HC down+up (4 x 2,048) kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_trunk8ip",
+        "Qwen4-35B-A3B: prefill rotated-INT8 W8A8 trunk GEMM kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "tqd46",
+        "Qwen4-35B-A3B: specialized {t4, t6} FitQ trellis expert front-half kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "tqd46_back",
+        "Qwen4-35B-A3B: specialized {t4, t6} FitQ trellis expert fused back-half kernels -- named \
+         by `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "tqd_rot",
+        "Qwen4-35B-A3B: multi-rot_in FitQ expert cross-rank Hadamard-512 butterfly glue kernels -- \
+         named by `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
         "ink_fa55",
         "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
          (`saber_cli::inkling2_exec`), never a 27B registry row",

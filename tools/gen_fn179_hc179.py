@@ -34,11 +34,16 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "crates/saber-kernels/hip/flashnext_hc8p.hip")
 OUT = os.path.join(ROOT, "crates/saber-kernels/hip/flashnext_hc179.hip")
+QW4_OUT = os.path.join(ROOT, "crates/saber-kernels/hip/flashnext_hc179_qw4.hip")
 # the card-1 sweep (twins t1-t3): every cfg below, a PROBE object (never shipped)
 PROBE_OUT = os.path.join(ROOT, "tools/capture/fn179/flashnext_hc179_probe.hip")
 # the SHIPPED cfg (MEASURED, LEDGER FN179 t3: 0.871 x the parent at 8,192 rows, 110 VGPRs, 0 spills,
 # two workgroups a WGP): MF 4, KC 64, PF 4, PIPE, AFH 4, S1, OCC 12, WL
 SHIP = (4, 21, 1, 64, 4, 1, 4, 1, 12, 1)
+# QW4-W2: Qwen4-35B-A3B has 17 column tiles (256 + 4 = 260 -> 17 tiles), so NW = 17 (544 threads,
+# zero idle waves, two 17-wave workgroups per WGP at <= 128 VGPRs). Symbol names stay `SHIP`'s so
+# `hcgeom::QWEN4` swaps `flashnext_hc179_qw4` in place of `flashnext_hc179`.
+SHIP_QW4 = (4, 17, 1, 64, 4, 1, 4, 1, 10, 1)
 
 # (MF, NW, T, KC, PF, PIPE, AFH, S1, OCC, WL); the first row is the parent's cfg REBUILT (the build control)
 CFGS = [
@@ -150,16 +155,19 @@ def lean(s):
     return "\n// ---- FN179: the lean q down (the parent's body + AFH / S1; see the generator)\n" + d
 
 
-def symbols(cfgs):
+def symbols(cfgs, qw4=False):
     out = ["\n// ============================================================================ FN179: the symbols\n"]
     for c in cfgs:
         mf, nw, t, kc, pf, pipe, afh, s1, occ, wl = c
-        assert nw * t >= 21 and 2560 % kc == 0 and (kc // 16) % pf == 0 and mf % afh == 0, c
+        h = 2048 if qw4 else 2560
+        min_tiles = 17 if qw4 else 21
+        assert nw * t >= min_tiles and h % kc == 0 and (kc // 16) % pf == 0 and mf % afh == 0, c
         assert 2 * 16 * mf * (kc + 8) * 2 + 2 * 16 * mf * 4 <= 65536, c
         attr = f" __attribute__((amdgpu_waves_per_eu({occ})))" if occ else ""
+        sym_cfg = cfg_name(SHIP) if qw4 else cfg_name(c)
         for mode, mv, ninj in MODES:
             out.append(
-                f'extern "C" __global__ __launch_bounds__({nw * 32}){attr} void fn179_down_{mode}_v2_{cfg_name(c)}(\n'
+                f'extern "C" __global__ __launch_bounds__({nw * 32}){attr} void fn179_down_{mode}_v2_{sym_cfg}(\n'
                 "    const __bf16 *__restrict__ src, const __bf16 *__restrict__ blk, const __bf16 *__restrict__ inj,\n"
                 "    __bf16 *__restrict__ hid, const __bf16 *__restrict__ nw, const __bf16 *__restrict__ wdn,\n"
                 "    const __bf16 *__restrict__ wij, float *__restrict__ part, float *__restrict__ rr,\n"
@@ -171,7 +179,7 @@ def symbols(cfgs):
     return "".join(out)
 
 
-def derive(cfgs):
+def derive(cfgs, qw4=False):
     s = open(SRC).read()
     k = s.index("// ============================================================================ FN122b: the prefill tiles")
     prefix = s[:k]
@@ -183,20 +191,25 @@ def derive(cfgs):
     a = prefix.index("extern \"C\" __global__ __launch_bounds__(256) void fn122_hc8_dequant(")
     b = prefix.index("\n}\n", a) + 3
     prefix = prefix[:a] + prefix[b:]
-    return HEADER + prefix.rstrip() + "\n" + lean(s) + symbols(cfgs)
+    geom = "#define FN_GEOM_QW4 1\n" if qw4 else ""
+    return HEADER + geom + prefix.rstrip() + "\n" + lean(s) + symbols(cfgs, qw4=qw4)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--probe", action="store_true", help="the sweep object (tools/capture/fn179/)")
+    ap.add_argument("--qw4", action="store_true", help="Qwen4-35B-A3B geometry object (flashnext_hc179_qw4.hip)")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
-    cfgs, out_path = (CFGS, PROBE_OUT) if a.probe else ([SHIP], OUT)
+    if a.qw4:
+        cfgs, out_path = [SHIP_QW4], QW4_OUT
+    else:
+        cfgs, out_path = (CFGS, PROBE_OUT) if a.probe else ([SHIP], OUT)
     if a.list:
         print(",".join(cfg_name(c) for c in cfgs))
         return 0
-    out = derive(cfgs)
+    out = derive(cfgs, qw4=a.qw4)
     name = os.path.basename(out_path)
     if a.check:
         cur = open(out_path).read() if os.path.exists(out_path) else ""

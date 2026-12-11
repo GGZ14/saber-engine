@@ -1099,6 +1099,10 @@ pub fn tqd4h_pf_symbol(g: MoeGemm) -> Option<&'static str> {
 /// grid (N / 128, items), [`TQD4H_THREADS`]; Y == `tqd4_dn_pf_nw4` + [`TQD4_EPI_W8_SYMBOL`] byte for byte
 /// (the epi launch is gone).
 pub const TQD4I_DN_EPI_SYMBOL: &str = "tqd4i_dn_pf_epi";
+/// QW4-W8a: 4-wave (128-thread), 2-N-tile/wave, bf16-LDS twin of [`TQD4I_DN_EPI_SYMBOL`] in
+/// `tqd46_back` (17.4 KiB LDS -> 3 WGs/CU, 100% bit-exact across t4 and t6 experts).
+pub const TQD4I_DN_EPI_W4N2_SYMBOL: &str = "tqd4i_dn_pf_epi_w4n2";
+pub const TQD4I_DN_EPI_W4N2_THREADS: u32 = 128;
 /// TQD-I (`--fn-tqd4-prefill tqdi`): the tm 4 band's routed gate_up at TWO n tiles a workgroup
 /// (`t4i_gu_n2`: each activation fragment feeds both decoded slabs; 64 KiB of LDS; items <= 64 rows),
 /// the tqd4 GEMM args, grid (N / [`TQD4I_GU_COLS`], items), [`TQD4H_THREADS`]; byte-equal to
@@ -1117,6 +1121,23 @@ pub const PLUGIN_TQD4_BACK: &str = "tqd4_back";
 pub const PLUGIN_TQDMIX: &str = "tqdmix";
 /// FITQ-I2: see [`PLUGIN_TQDMIX`].
 pub const PLUGIN_TQDMIX_BACK: &str = "tqdmix_back";
+/// Specialized `{t4, t6}`-only expert bodies (`tools/gen_tqd46.py`), loaded in place of `tqdmix`
+/// when a FITQ container uses only `t4`/`t6` routed experts.
+pub const PLUGIN_TQD46: &str = "tqd46";
+/// See [`PLUGIN_TQD46`].
+pub const PLUGIN_TQD46_BACK: &str = "tqd46_back";
+/// Multi-rot_in FITQ expert glue (`crates/saber-kernels/hip/tqd_rot.hip`): `rot_in = 128` wave
+/// silu + `rot_in = 512` exact TP=2 cross-rank Hadamard-512 butterfly.
+pub const PLUGIN_TQD_ROT: &str = "tqd_rot";
+/// Multi-rot_in: wave-per-row silu + `H_128` + int8 quant (`rot_in = 128`, same ABI as
+/// `tqd4_silu_w8_t256`).
+pub const TQD_SILU_R128_SYMBOL: &str = "tqd_silu_r128_w8_t256";
+/// Multi-rot_in: phase 1 of TP=2 cross-rank `H_512` (`H_128^-1`, SwiGLU, `H_256` -> BF16 `U`).
+pub const TQD_SILU_H512_PRE_SYMBOL: &str = "tqd_silu_h512_pre_w8_t256";
+/// Multi-rot_in: phase 2 of TP=2 cross-rank `H_512` (chunked P2P butterfly + int8 quant `Q,sc,sa`).
+pub const TQD_H512_XCHG_Q8_SYMBOL: &str = "tqd_h512_xchg_q8_t256";
+/// Fixed workgroup count for [`TQD_H512_XCHG_Q8_SYMBOL`] (32 blocks -> lockstep per-block seq/flags).
+pub const TQD_H512_XCHG_BLOCKS: u32 = 32;
 /// TQD-D: (history; TQD-G's [`tqd4_back_gut`] no longer picks it) the one-token width (512 / 16 n tiles a
 /// workgroup each, 8 waves over k; the shared tile uses its first 4, MACFN7's at ks 1).
 pub const TQD4_BACK_GUT: u32 = 32;

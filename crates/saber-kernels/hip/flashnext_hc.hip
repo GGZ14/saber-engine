@@ -2039,6 +2039,109 @@ __device__ __forceinline__ void fn_hc_up2p_body(
   __threadfence();
   fn_hc_up2_tail<MB, NT, QUANT>(bi, q8, scale, amax, m, m0, nrow, s_mx, s_rs);
 }
+#ifdef FN_GEOM_QW4
+// QW4-W7: Stream-pipelined, LDS-staged, 2-WG/CU BF16 HC up for Qwen4 prefill (FN_R=256, MF=4,
+// MB=64, NW=8 -> exact 32 KiB XOR-swizzled LDS, 151 VGPRs, 0 scratch; 1.64x faster than p4s).
+// Issues hid[s] + nw[s] GDDR6 loads BEFORE each stream's WMMA chain so 134 MB/layer hid traffic
+// overlaps 100% behind the 64 BF16 WMMAs; hardware rcp(1 + exp(-g)) replaces 29 KiB s_tab.
+__device__ __forceinline__ void fn_hc_up2p_qw4_bf16_body(
+    const __bf16 *__restrict__ hid, const float *__restrict__ rr, const __bf16 *__restrict__ nw,
+    const __bf16 *__restrict__ lora, const __bf16 *__restrict__ wup, __bf16 *__restrict__ bi,
+    unsigned char *__restrict__ q8, float *__restrict__ scale, float *__restrict__ amax,
+    int *__restrict__ cnt, __bf16 *__restrict__ gdbg, int m) {
+  (void)q8;
+  (void)scale;
+  (void)amax;
+  (void)cnt;
+  (void)gdbg;
+  constexpr int MF = 4, NW = 8, MB = 16 * MF, NT = NW * 32, KS = FN_R / 16;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int c0 = ((int)blockIdx.x * NW + wave) * 16, m0 = (int)blockIdx.y * MB;
+  const int row = lane & 15, kh = (lane >> 4) * 8, col8 = c0 + kh;
+  __shared__ __attribute__((aligned(16))) __bf16 s_la[MB * FN_R];
+
+  for (int idx = tid; idx < MB * (FN_R / 8); idx += NT) {
+    const int r = idx >> 5, g = idx & 31;
+    const int gs = g ^ (r & 3);
+    *(uint4 *)(s_la + r * FN_R + gs * 8) =
+        *(const uint4 *)(lora + (long)min(m0 + r, m - 1) * FN_R + g * 8);
+  }
+  __syncthreads();
+
+  float out_acc[MF][8];
+#pragma unroll
+  for (int mf = 0; mf < MF; ++mf)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) out_acc[mf][e] = 0.f;
+
+  const int rsw = row & 3;
+#pragma unroll 1
+  for (int s = 0; s < FN_S; ++s) {
+    FnVec8 nw_cur;
+    nw_cur.u4 = *(const uint4 *)(nw + s * FN_H + col8);
+    FnVec8 hv_pre[MF];
+    float rrs_pre[MF];
+#pragma unroll
+    for (int mf = 0; mf < MF; ++mf) {
+      const int rc = min(m0 + mf * 16 + row, m - 1);
+      hv_pre[mf].u4 = *(const uint4 *)(hid + (long)rc * FN_W + s * FN_H + col8);
+      rrs_pre[mf] = rr[(long)rc * FN_S + s];
+    }
+
+    floatx8 acc[MF];
+#pragma unroll
+    for (int mf = 0; mf < MF; ++mf)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) acc[mf][e] = 0.f;
+
+    const __bf16 *bp = wup + (long)(s * FN_H + c0 + row) * FN_R + kh;
+    bf16x8 w0 = *(const bf16x8 *)(bp);
+#pragma unroll 1
+    for (int ks = 0; ks < KS; ks += 2) {
+      bf16x8 w1 = *(const bf16x8 *)(bp + (ks + 1) * 16);
+      const int g0 = ((ks * 2) + (lane >> 4)) ^ rsw;
+      const int g1 = (((ks + 1) * 2) + (lane >> 4)) ^ rsw;
+#pragma unroll
+      for (int mf = 0; mf < MF; ++mf) {
+        const bf16x8 av = *(const bf16x8 *)(s_la + (mf * 16 + row) * FN_R + g0 * 8);
+        acc[mf] = vg_wmma(w0, av, acc[mf]);
+      }
+      if (ks + 2 < KS) w0 = *(const bf16x8 *)(bp + (ks + 2) * 16);
+#pragma unroll
+      for (int mf = 0; mf < MF; ++mf) {
+        const bf16x8 av = *(const bf16x8 *)(s_la + (mf * 16 + row) * FN_R + g1 * 8);
+        acc[mf] = vg_wmma(w1, av, acc[mf]);
+      }
+    }
+
+#pragma unroll
+    for (int mf = 0; mf < MF; ++mf) {
+      const FnVec8 hv = hv_pre[mf];
+      const float rrs = rrs_pre[mf];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const float gb = bf(acc[mf][e]);
+        const float sg = __builtin_amdgcn_rcpf(1.f + __expf(-gb));
+        const float tt = (float)hv.h[e] * rrs;
+        const float xn = bf(tt + tt * (float)nw_cur.h[e]);
+        out_acc[mf][e] = out_acc[mf][e] + sg * xn;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int mf = 0; mf < MF; ++mf) {
+    const int r = m0 + mf * 16 + row;
+    if (r < m) {
+      FnVec8 y;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) y.h[e] = (__bf16)(out_acc[mf][e] * 0.25f);
+      *(uint4 *)(bi + (long)r * FN_H + col8) = y.u4;
+    }
+  }
+}
+#endif
+
 #define FN_UP2P(CFG, MF, NW, SWAP, TAB)                                                           \
   FN_UP2(fn_hc_up_bf16_v2_##CFG, fn_hc_up2p_body, NW * 32, MF, NW, 0, 0, SWAP, TAB)               \
   FN_UP2(fn_hc_up_q8_v2_##CFG, fn_hc_up2p_body, NW * 32, MF, NW, 1, 0, SWAP, TAB)                 \
@@ -2046,7 +2149,20 @@ __device__ __forceinline__ void fn_hc_up2p_body(
   FN_UP2(fn_hc_up_q8_dbg_v2_##CFG, fn_hc_up2p_body, NW * 32, MF, NW, 1, 1, SWAP, TAB)
 // cfg p<MF><s|t|n>: s = SWAP + table, t = the LDS transpose + table, n = SWAP without the table
 // (the table's control); all 8 waves (grid_x 20).
+#ifdef FN_GEOM_QW4
+extern "C" __global__ __launch_bounds__(256) void fn_hc_up_bf16_v2_p4s(
+    const __bf16 *__restrict__ hid, const float *__restrict__ rr, const __bf16 *__restrict__ nw,
+    const __bf16 *__restrict__ lora, const __bf16 *__restrict__ wup, __bf16 *__restrict__ bi,
+    unsigned char *__restrict__ q8, float *__restrict__ scale, float *__restrict__ amax,
+    int *__restrict__ cnt, __bf16 *__restrict__ gdbg, int m) {
+  fn_hc_up2p_qw4_bf16_body(hid, rr, nw, lora, wup, bi, q8, scale, amax, cnt, gdbg, m);
+}
+FN_UP2(fn_hc_up_q8_v2_p4s, fn_hc_up2p_body, 256, 4, 8, 1, 0, true, true)
+FN_UP2(fn_hc_up_q8t_v2_p4s, fn_hc_up2p_body, 256, 4, 8, 2, 0, true, true)
+FN_UP2(fn_hc_up_q8_dbg_v2_p4s, fn_hc_up2p_body, 256, 4, 8, 1, 1, true, true)
+#else
 FN_UP2P(p4s, 4, 8, true, true)
+#endif
 FN_UP2P(p4t, 4, 8, false, true)
 FN_UP2P(p2n, 2, 8, true, false)
 FN_UP2P(p2s, 2, 8, true, true)

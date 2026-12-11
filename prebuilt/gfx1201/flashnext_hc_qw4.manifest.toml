@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_hc_qw4.hip"
 source_sha256 = "84becb684286d3fcfee1e38902377ba41ace2345422569a2371e0eec683c80e3"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "d6e186d2356cf827585313e1c8a99fc36b1a595e4cf295a36cdfc4426c572b46"
+build_hash = "bca4017127cf8d67527b72a403824137a85bf061c793272cdeeedc5b87fef32c"
 hsaco = "flashnext_hc_qw4.hsaco"
-hsaco_sha256 = "5f2984feec260617a663a7bf9894eb2a0c4abcac19fa61b6409398765d45dcba"
+hsaco_sha256 = "0122b6db49eebe92bee13a38be5fa62a9cfae8d7d0d51f8555c08518cec5d24a"
 
 [[kernel]]
 name = "fn_ar_exact_hcrr_bf16"
@@ -7483,10 +7483,10 @@ name = "fn_hc_up_bf16_v2_p4s"
 symbol = "fn_hc_up_bf16_v2_p4s.kd"
 kernarg_segment_size = 92
 kernarg_segment_align = 8
-group_segment_fixed_size = 29344
+group_segment_fixed_size = 32768
 private_segment_fixed_size = 0
-vgpr_count = 245
-sgpr_count = 46
+vgpr_count = 151
+sgpr_count = 16
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

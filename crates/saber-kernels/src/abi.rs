@@ -373,6 +373,19 @@ pub const SIG_MOE_ROUTE: &[SigArg] = &[
     a("arrive", Buffer),
 ];
 
+/// QW4-W8b parallel MoE route scatter (`moe_route_topk8_place64_e256`).
+pub const SIG_MOE_ROUTE_PLACE: &[SigArg] = &[
+    a("topk_ids", Buffer),
+    a("blk_cnt", Buffer),
+    a("rank", Buffer),
+    a("route_pos", Buffer),
+    a("row_tok", Buffer),
+    a("row_route", Buffer),
+    a("t", I32),
+    a("e_lo", I32),
+    a("e_loc", I32),
+];
+
 /// FN4's weighted combine (`moe_combine_bf16`).
 pub const SIG_MOE_COMBINE: &[SigArg] = &[
     a("y", Buffer),
@@ -897,6 +910,38 @@ pub const SIG_TQD4_EPI: &[SigArg] = &[
     a("e_shared", I32),
 ];
 
+/// Multi-rot_in (`tqd_rot`): phase 1 of TP=2 cross-rank H_512 (`tqd_silu_h512_pre_w8_t256`).
+pub const SIG_TQD_SILU_H512_PRE: &[SigArg] = &[
+    a("g", Buffer),
+    a("xptr", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("meta", Buffer),
+    a("u", Buffer),
+    a("rank", I32),
+    a("e_shared", I32),
+];
+
+/// Multi-rot_in (`tqd_rot`): phase 2 of TP=2 cross-rank H_512 (`tqd_h512_xchg_q8_t256`).
+pub const SIG_TQD_H512_XCHG_Q8: &[SigArg] = &[
+    a("u", Buffer),
+    a("peer_scratch", Buffer),
+    a("my_scratch", Buffer),
+    a("peer_flags", Buffer),
+    a("my_flags", Buffer),
+    a("seq", Buffer),
+    a("meta", Buffer),
+    a("q", Buffer),
+    a("sc", Buffer),
+    a("sa", Buffer),
+    a("pcap", I32),
+    a("stride16", I32),
+    a("rank", I32),
+    a("drain", I32),
+    a("acq", I32),
+];
+
 /// MACFN3: the down input a route row (bf16 silu(g) * u, the expert's own t from `xptr[3e + 2]`, had32,
 /// the iu8 law); `vdbg` (nullable) = the oracle's copy of the pre-transform v.
 pub const SIG_MACFN3_SILU: &[SigArg] = &[
@@ -1155,6 +1200,113 @@ pub const SIG_P27_GDN_TREE_ADVANCE_LAYERS: &[SigArg] = &[
     a("acc", Buffer),
 ];
 
+/// QW4-W4 `qw4_tree_kv_compact`: ordered KV + inline INT8 scale compaction across QSA layers.
+pub const SIG_QW4_TREE_KV_COMPACT: &[SigArg] = &[
+    p("layer_base", 8),
+    p("moves", 4),
+    a("n_moves", I32),
+    a("block_stride", I64),
+    a("head_stride", I64),
+    a("row_bytes", I32),
+    a("block_size", I32),
+    a("is_i8", I32),
+];
+
+/// QW4-W4 `qw4_ple_conv_tree_h2048`: Layer-1 PLE dilated conv over tree ancestor source table.
+pub const SIG_QW4_PLE_CONV_TREE: &[SigArg] = &[
+    p("xc", 2),
+    p("gv", 2),
+    p("xs", 2),
+    p("cw", 2),
+    p("st_in", 2),
+    p("tree_xc", 2),
+    p("ple_src", 4),
+    a("slot", I32),
+    a("hist", I32),
+    p("out", 2),
+    p("ple", 2),
+];
+
+/// QW4-W4 `qw4_ple_conv_tree_commit_h2048`: Layer-1 PLE conv history compaction to canonical state.
+pub const SIG_QW4_PLE_CONV_TREE_COMMIT: &[SigArg] = &[
+    p("tree_xc", 2),
+    p("st_in", 2),
+    p("st_out", 2),
+    p("commit_src", 4),
+    a("slot", I32),
+    a("hist", I32),
+];
+
+/// QW4-W4 `qw4_tree_qsa_commit`: QSA indexer ring + compressed-key commit along accepted tree path.
+pub const SIG_QW4_TREE_QSA_COMMIT: &[SigArg] = &[
+    p("tree_ikey_base", 8),
+    p("ring_base", 8),
+    p("ringp_base", 8),
+    p("comp_base", 8),
+    p("kw_base", 8),
+    p("cos_sin", 2),
+    p("block_table", 4),
+    a("max_blocks", I32),
+    a("slot", I32),
+    a("ring_rows", I32),
+    a("pos0", I64),
+    p("path_rows", 4),
+    a("n_acc", I32),
+    a("sec_h", I32),
+    a("sec_w", I32),
+];
+
+/// QW4-W9 `qw4_tree_idx_q`: QSA indexer Q-head norm+RoPE at tree depth positions (`pos3`).
+pub const SIG_QW4_TREE_IDX_Q: &[SigArg] = &[
+    p("qk", 2),
+    a("qk_stride", I64),
+    p("qw", 2),
+    p("cos_sin", 2),
+    p("pos3", 8),
+    p("q_out", 2),
+    a("m", I32),
+    a("sec_h", I32),
+    a("sec_w", I32),
+];
+
+/// QW4-W9 `fn128_qsa_union_bm_tree`: sparse QSA union with tree ancestor mask on speculative tail.
+pub const SIG_FN128_QSA_UNION_TREE: &[SigArg] = &[
+    p("sel", 4),
+    p("pos", 8),
+    a("m", I32),
+    a("R", I32),
+    a("cps", I32),
+    p("bt", 4),
+    a("max_blocks", I32),
+    p("who", 4),
+    a("wstride", I64),
+    p("kslot", 4),
+    p("kmask", 4),
+    p("kbits", 1),
+    p("nkeys", 4),
+    a("kstride", I64),
+    p("anc", 2),
+];
+
+/// QW4-W9b `qw4_hc_du_{mix,expand,combine,final}_h8`: single-launch 64-WG fused decode HC Down+Up.
+pub const SIG_QW4_HC_DU: &[SigArg] = &[
+    p("src", 2),
+    p("blk", 2),
+    p("inj", 2),
+    p("hid", 2),
+    p("nw", 2),
+    p("wdn", 1),
+    p("wij", 2),
+    p("wup", 1),
+    p("part", 4),
+    p("bar", 4),
+    p("xnorm", 2),
+    p("inj_out", 2),
+    p("bi", 2),
+    a("m", I32),
+    a("eps", F32),
+];
+
 /// `saber_attn_splitkv_combine_ragged_*(const SABERArgs a, int splits, int tile, const int* cu_q)`.
 pub const SIG_SABER_ATTN_COMBINE_RAGGED: &[SigArg] = &[
     a("args", SABER_ARGS),
@@ -1346,6 +1498,46 @@ pub const SIG_P27_TREE_CONV_COMMIT: &[SigArg] = &[
     a("cs_dim", I64),
     a("cs_tok", I64),
     a("dims", I32),
+];
+
+/// QW4-W4: fused GDN tree16 update + gated RMSNorm + had_128 rotation + int8 quant (`SIG_P27_GDN_TREE` + `Nq8Args` + `i8sg`).
+pub const SIG_QW4_GDN_TREE16_NR8B: &[SigArg] = &[
+    a("q", Buffer),
+    a("k", Buffer),
+    a("v", Buffer),
+    a("av", Buffer),
+    a("bv", Buffer),
+    a("ab_stride", I64),
+    a("a_log", Buffer),
+    a("dt_bias", Buffer),
+    a("state", Buffer),
+    a("st_slot", I64),
+    a("st_head", I64),
+    a("slot", Buffer),
+    a("o", Buffer),
+    a("cu", Buffer),
+    p("anc", 2),
+    p("ts_in", 4),
+    p("ts_out", 4),
+    a("ts_seq", I64),
+    a("ts_head", I64),
+    a("acc", Buffer),
+    a("zg", Buffer),
+    a("nw", Buffer),
+    a("neps", F32),
+    a("nact", I32),
+    a("h", I32),
+    a("hg", I32),
+    a("scale", F32),
+    a("sp_thr", F32),
+    a("nz", Buffer),
+    a("nzs", I64),
+    a("nw8", Buffer),
+    a("nout", Buffer),
+    a("nq", Buffer),
+    a("nsc", Buffer),
+    a("neps8", F32),
+    a("i8sg", Buffer),
 ];
 
 /// P27-15b `p27_gdn_conv_tree_*`: [`SIG_SABER_GDN_CONV_UPDATE`] with `naccept` replaced by the
@@ -1553,6 +1745,42 @@ pub const SIG_SABER_AR_SPLIT_PUSH: &[SigArg] = &[
     a("drain", I32),
     a("acq", I32),
     a("flag_val", I32),
+];
+
+/// QW4-W10c `qw4_ar_sdma_wht6_pack`: local WHT6 pack into contiguous `[symbols | bf16_scales]`.
+pub const SIG_QW4_AR_SDMA_WHT6_PACK: &[SigArg] = &[
+    a("in", Buffer),
+    a("loc", Buffer),
+    a("n_groups", I32),
+    a("n_chunks", I32),
+    a("scale_off", I64),
+];
+
+/// QW4-W10c `qw4_ar_sdma_wait_ack` / `qw4_ar_sdma_signal`.
+pub const SIG_QW4_AR_SDMA_FLAG_OP: &[SigArg] = &[
+    a("flag", Buffer),
+    a("seq", I32),
+];
+
+/// QW4-W10c `qw4_ar_sdma_wht6_unpack_add`: per-slice wait + WHT6 unpack/add + last-WG ack.
+pub const SIG_QW4_AR_SDMA_WHT6_UNPACK_ADD: &[SigArg] = &[
+    a("my_scr", Buffer),
+    a("loc", Buffer),
+    a("out", Buffer),
+    a("my_ready", Buffer),
+    a("peer_ack", Buffer),
+    a("arr_cnt", Buffer),
+    a("n_groups", I32),
+    a("n_chunks", I32),
+    a("scale_off", I64),
+    a("seq", I32),
+];
+
+/// QW4-W10c `qw4_ar_sdma_wait_ack_all`: wait for peer to finish all `n_slices` before GP AR.
+pub const SIG_QW4_AR_SDMA_WAIT_ACK_ALL: &[SigArg] = &[
+    a("my_ack_base", Buffer),
+    a("n_slices", I32),
+    a("seq", I32),
 ];
 
 /// P27-1c's FEWER-BLOCKS push (`..._push_nb`): the push's arguments, then `nbv` -- the one-shot's
@@ -2089,6 +2317,20 @@ pub const SIG_FN_ATTN_GATE_Q8: &[SigArg] = &[
     a("n", I32),
     a("hd", I32),
     a("gs", I32),
+];
+
+/// QW4-W2 `fn_attn_gate_r8b_t256(core, gate, out, q, scales, n, hd, gs, sg)`: attention gate +
+/// had_128 sign/FWHT/int8 quantization of its bf16 output for rotated int8 o_proj.
+pub const SIG_FN_ATTN_GATE_R8: &[SigArg] = &[
+    p("core", 2),
+    p("gate", 2),
+    p("out", 2),
+    p("q", 1),
+    p("scales", 4),
+    a("n", I32),
+    a("hd", I32),
+    a("gs", I32),
+    p("sg", 4),
 ];
 
 /// FN86c family 5 `fn86_gdn_fused_update_nq8_fc_*[_rc]`: the fc fused update's thirty-six
@@ -5423,6 +5665,281 @@ pub const SIG_QW4_DF2_GATHER128: &[SigArg] = &[
     a("n", I32),
     a("k", I32),
 ];
+/// QW4-DF2-P1: `qw4_df2_cat5h_c` (`hip/qw4_df2.hip`): compacted bf16 tap gather with pad zeroing.
+pub const SIG_QW4_DF2_CAT5H_C: &[SigArg] = &[
+    a("taps", Buffer),
+    a("plane", I64),
+    a("arow", Buffer),
+    a("aslot", Buffer),
+    a("out", Buffer),
+];
+/// QW4-DF2-P1: `qw4_df2_emb_fill` (`hip/qw4_df2.hip`): on-card anchor + mask residual fill.
+pub const SIG_QW4_DF2_EMB_FILL: &[SigArg] =
+    &[a("anch", Buffer), a("mask", Buffer), a("hres", Buffer)];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_conv_q8` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_CONV_Q8: &[SigArg] = &[
+    a("x", Buffer),
+    a("ldx", I32),
+    a("cf", Buffer),
+    a("base", Buffer),
+    a("qa", Buffer),
+    a("sa", Buffer),
+];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_silu_q8` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_SILU_Q8: &[SigArg] = &[
+    a("gu", Buffer),
+    a("ff_loc", I32),
+    a("qa", Buffer),
+    a("sa", Buffer),
+];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_qkv_hnr` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_QKV_HNR: &[SigArg] = &[
+    a("qkv", Buffer),
+    a("ld", I32),
+    a("hq_loc", I32),
+    a("qn", Buffer),
+    a("kn", Buffer),
+    a("ppos", Buffer),
+    a("div", I32),
+    a("theta", F32),
+    a("eps", F32),
+];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_hnr_ring5_bf16` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_HNR_RING5: &[SigArg] = &[
+    a("kv5", Buffer),
+    a("kn5", Buffer),
+    a("kc_all", Buffer),
+    a("vc_all", Buffer),
+    a("lstride", I64),
+    a("sstride", I64),
+    a("ppos", Buffer),
+    a("div", I32),
+    a("slots", Buffer),
+    a("theta", F32),
+    a("eps", F32),
+];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_ar_f32` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_AR_F32: &[SigArg] = &[
+    a("src", Buffer),
+    a("dst", Buffer),
+    a("peer_mb", Buffer),
+    a("my_mb", Buffer),
+    a("peer_flags", Buffer),
+    a("my_flags", Buffer),
+    a("ctr", Buffer),
+    a("slot_floats", I64),
+    a("n_floats", I32),
+    a("rank", I32),
+];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_top16_bf16` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_TOP16_BF16: &[SigArg] = &[
+    a("lg", Buffer),
+    a("ld", I32),
+    a("n", I32),
+    a("id_offset", I32),
+    a("cand", Buffer),
+    a("unary", Buffer),
+];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_top16_p2p_send` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_TOP16_SEND: &[SigArg] = &[
+    a("cand", Buffer),
+    a("unary", Buffer),
+    a("peer_cand", Buffer),
+    a("peer_unary", Buffer),
+    a("peer_flags", Buffer),
+    a("ctr", Buffer),
+    a("rows", I32),
+    a("slot_rows", I32),
+];
+/// QW4-DF2-P2 (WS-3/WS-4): `qw4_df2_top16_p2p_merge` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_TOP16_MERGE: &[SigArg] = &[
+    a("cand0", Buffer),
+    a("unary0", Buffer),
+    a("peer_cand", Buffer),
+    a("peer_unary", Buffer),
+    a("my_flags", Buffer),
+    a("ctr", Buffer),
+    a("cand_out", Buffer),
+    a("unary_out", Buffer),
+    a("rows", I32),
+    a("slot_rows", I32),
+];
+/// QW4-DF2 Phase 2 (WS-5): `qw4_df2_walk_couple` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_WALK_COUPLE: &[SigArg] = &[
+    a("scores", Buffer),
+    a("cand", Buffer),
+    a("k", I32),
+    a("cap", F32),
+    a("couple", Buffer),
+    a("ptoks", Buffer),
+    a("pstride", I32),
+];
+pub const SIG_QW4_DF2_ATTN_WMMA_SPLIT: &[SigArg] = &[
+    a("q", Buffer),
+    a("ldq", I32),
+    a("kr", Buffer),
+    a("vr", Buffer),
+    a("sstride", I64),
+    a("bk", Buffer),
+    a("bv", Buffer),
+    a("ldb", I32),
+    a("ppos", Buffer),
+    a("slots", Buffer),
+    a("part_o", Buffer),
+    a("part_ml", Buffer),
+    a("splits", I32),
+    a("scale", F32),
+];
+pub const SIG_QW4_DF2_ATTN_WMMA_REDUCE: &[SigArg] = &[
+    a("part_o", Buffer),
+    a("part_ml", Buffer),
+    a("o", Buffer),
+    a("ldo", I32),
+    a("splits", I32),
+];
+pub const SIG_QW4_DF2_ATTN_WMMA_REDUCE_ROT128_Q8: &[SigArg] = &[
+    a("part_o", Buffer),
+    a("part_ml", Buffer),
+    a("splits", I32),
+    a("sig", Buffer),
+    a("qa", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+];
+pub const SIG_QW4_DF2_ROWS_RMS_ROT128_Q8: &[SigArg] = &[
+    a("hres", Buffer),
+    a("k", I32),
+    a("gain", Buffer),
+    a("eps", F32),
+    a("signs", Buffer),
+    a("out", Buffer),
+    a("q", Buffer),
+    a("qs", Buffer),
+];
+/// QW4-DF2 Phase 2b (WS-4c): `qw4_df2_conv_rms` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_CONV_RMS: &[SigArg] = &[
+    a("x", Buffer),
+    a("cf", Buffer),
+    a("base", Buffer),
+    a("hres", Buffer),
+    a("gain", Buffer),
+    a("out", Buffer),
+    a("eps", F32),
+];
+/// Lossless fused BF16 P2P AllReduce + 2-tap conv + optional RMSNorm (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_AR_CONV_RMS: &[SigArg] = &[
+    a("src", Buffer),
+    a("peer_mb", Buffer),
+    a("my_mb", Buffer),
+    a("peer_flags", Buffer),
+    a("my_flags", Buffer),
+    a("ctr", Buffer),
+    a("slot_u32", I64),
+    a("rank", I32),
+    a("cf", Buffer),
+    a("base", Buffer),
+    a("hres", Buffer),
+    a("gain", Buffer),
+    a("out", Buffer),
+    a("eps", F32),
+];
+/// Phase 5 native FITQ `{t4, t6}` drafter quantizers & dense WMMA GEMMs (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_CONV_ROT128_Q8_N: &[SigArg] = &[
+    a("x", Buffer),
+    a("ldx", I32),
+    a("cf", Buffer),
+    a("base", Buffer),
+    a("sig0", Buffer),
+    a("sig1", Buffer),
+    a("sig2", Buffer),
+    a("nbanks", I32),
+    a("qa", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+    a("x_bank_stride", I64),
+    a("s_bank_stride", I32),
+];
+pub const SIG_QW4_DF2_ROT128_Q8: &[SigArg] = &[
+    a("x", Buffer),
+    a("ldx", I32),
+    a("K", I32),
+    a("sig", Buffer),
+    a("qa", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+];
+pub const SIG_QW4_DF2_SILU_ROT128_Q8: &[SigArg] = &[
+    a("gu", Buffer),
+    a("ff_loc", I32),
+    a("sig", Buffer),
+    a("qa", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+];
+pub const SIG_QW4_DF2_CAT5_ROT128_Q8: &[SigArg] = &[
+    a("taps_bf16", Buffer),
+    a("taps_f32", Buffer),
+    a("plane", I64),
+    a("row0", I32),
+    a("sig", Buffer),
+    a("qa", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+];
+pub const SIG_QW4_DF2_TQ_GEMM: &[SigArg] = &[
+    a("X", Buffer),
+    a("sx", Buffer),
+    a("sa", Buffer),
+    a("x_bank_stride", I64),
+    a("s_bank_stride", I32),
+    a("split1", I32),
+    a("split2", I32),
+    a("W", Buffer),
+    a("s_eff", Buffer),
+    a("is_t6", I32),
+    a("Y", Buffer),
+    a("ldc", I32),
+    a("M", I32),
+    a("N", I32),
+    a("K", I32),
+];
+/// Wave 1 hot-vocab top-16 stage 1 & P2P ptoks push/recv (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_TOP16_BF16_HOT: &[SigArg] = &[
+    a("lg", Buffer),
+    a("ld", I32),
+    a("n", I32),
+    a("hot_ids", Buffer),
+    a("cand_s1", Buffer),
+    a("unary_s1", Buffer),
+];
+pub const SIG_QW4_DF2_WALK_COUPLE_P2P: &[SigArg] = &[
+    a("scores", Buffer),
+    a("cand", Buffer),
+    a("nseq", I32),
+    a("k", I32),
+    a("cap", F32),
+    a("couple", Buffer),
+    a("ptoks", Buffer),
+    a("pstride", I32),
+    a("peer_ptoks", Buffer),
+    a("peer_flags", Buffer),
+    a("ctr", Buffer),
+];
+pub const SIG_QW4_DF2_PTOKS_P2P_RECV: &[SigArg] = &[
+    a("my_ptoks", Buffer),
+    a("my_flags", Buffer),
+    a("ctr", Buffer),
+    a("dst_ptoks", Buffer),
+    a("nseq", I32),
+    a("pstride", I32),
+];
+/// QW4-DF2 Phase 2c: `qw4_df2_top16_bf16_s2` (`hip/qw4_df2_tp2.hip`).
+pub const SIG_QW4_DF2_TOP16_S2: &[SigArg] = &[
+    a("cand_s1", Buffer),
+    a("unary_s1", Buffer),
+    a("cand_out", Buffer),
+    a("unary_out", Buffer),
+];
 /// INK20: the multi-sequence verify glue (`hip/ink_mv.hip`): the segmented sconv, the history
 /// entry and the rollback of B sequences x W chained rows at once.
 pub const SIG_INK_MV_SCONV: &[SigArg] = &[
@@ -5821,6 +6338,45 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "qw4_df2_mv_ks" => SIG_QW4_DF2_MV_BF16,
         "qw4_df2_blk8" => SIG_QW4_DF2_BLK8,
         "qw4_df2_gather128" => SIG_QW4_DF2_GATHER128,
+        // QW4-DF2-P1 / P2: compacted tap gather, on-card emb fill, bf16 context KV ring + attn
+        "qw4_df2_cat5h_c" => SIG_QW4_DF2_CAT5H_C,
+        "qw4_df2_emb_fill" => SIG_QW4_DF2_EMB_FILL,
+        "qw4_df2_ring_bf16" => SIG_INK_DF2_RING,
+        "qw4_df2_attn4_bf16" => SIG_INK_DF2_ATTN,
+        // QW4-DF2 Phase 2 (WS-3 + WS-4): TP=2 shared-head + fused TP=2 drafter kernels
+        "qw4_df2_conv_q8" => SIG_QW4_DF2_CONV_Q8,
+        "qw4_df2_silu_q8" => SIG_QW4_DF2_SILU_Q8,
+        "qw4_df2_qkv_hnr" => SIG_QW4_DF2_QKV_HNR,
+        "qw4_df2_attn4_bf16_kvh1" => SIG_INK_DF2_ATTN,
+        "qw4_df2_hnr_ring5_bf16" => SIG_QW4_DF2_HNR_RING5,
+        "qw4_df2_ar_f32" => SIG_QW4_DF2_AR_F32,
+        "qw4_df2_top16_bf16" => SIG_QW4_DF2_TOP16_BF16,
+        "qw4_df2_top16_p2p_send" => SIG_QW4_DF2_TOP16_SEND,
+        "qw4_df2_top16_p2p_merge" => SIG_QW4_DF2_TOP16_MERGE,
+        "qw4_df2_ar_bf16" => SIG_QW4_DF2_AR_F32,
+        "qw4_df2_mv_bf16_m16" => SIG_QW4_DF2_MV_BF16,
+        "qw4_df2_mv_bf16_m32" => SIG_QW4_DF2_MV_BF16,
+        "qw4_df2_walk_couple" => SIG_QW4_DF2_WALK_COUPLE,
+        "qw4_df2_i8_w8_mt2" => SIG_INK_I8_GEMM,
+        "qw4_df2_i8_w8_mt4" => SIG_INK_I8_GEMM,
+        "qw4_df2_conv_rms" => SIG_QW4_DF2_CONV_RMS,
+        "qw4_df2_ar_conv_rms" => SIG_QW4_DF2_AR_CONV_RMS,
+        "qw4_df2_mvp_wmma_m1" => SIG_QW4_DF2_MV_BF16,
+        "qw4_df2_mvp_wmma_m4" => SIG_QW4_DF2_MV_BF16,
+        "qw4_df2_top16_bf16_s1" => SIG_QW4_DF2_TOP16_BF16,
+        "qw4_df2_top16_bf16_s2" => SIG_QW4_DF2_TOP16_S2,
+        "qw4_df2_conv_rot128_q8_n" => SIG_QW4_DF2_CONV_ROT128_Q8_N,
+        "qw4_df2_rot128_q8" => SIG_QW4_DF2_ROT128_Q8,
+        "qw4_df2_silu_rot128_q8" => SIG_QW4_DF2_SILU_ROT128_Q8,
+        "qw4_df2_cat5_rot128_q8" => SIG_QW4_DF2_CAT5_ROT128_Q8,
+        "qw4_df2_tq_mt1" | "qw4_df2_tq_mt2" | "qw4_df2_tq_mt4" => SIG_QW4_DF2_TQ_GEMM,
+        "qw4_df2_top16_bf16_s1_hot" => SIG_QW4_DF2_TOP16_BF16_HOT,
+        "qw4_df2_walk_couple_p2p" => SIG_QW4_DF2_WALK_COUPLE_P2P,
+        "qw4_df2_ptoks_p2p_recv" => SIG_QW4_DF2_PTOKS_P2P_RECV,
+        "qw4_df2_attn_wmma_split" => SIG_QW4_DF2_ATTN_WMMA_SPLIT,
+        "qw4_df2_attn_wmma_reduce" => SIG_QW4_DF2_ATTN_WMMA_REDUCE,
+        "qw4_df2_attn_wmma_reduce_rot128_q8" => SIG_QW4_DF2_ATTN_WMMA_REDUCE_ROT128_Q8,
+        "qw4_df2_rows_rms_rot128_q8" => SIG_QW4_DF2_ROWS_RMS_ROT128_Q8,
         "ink_dr6_argmax_map_p" => SIG_INK_DR6_ARGMAX_MAP_P,
         "ink_dr3_hnr" => SIG_INK_DR3_HNR,
         "ink_dr3_attn" => SIG_INK_DR3_ATTN,
@@ -6030,9 +6586,17 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_HC_SIG_PROBE
     } else if kernel == "fn_gdn_norm_r8_sig_t256" || kernel == "fn_gdn_norm_r8b_sig_t256" {
         SIG_FN_GDN_NORM_R8
-    } else if kernel == "fn111i_t8_p8w8_n64_ldc" {
+    } else if kernel == "fn_attn_gate_r8b_t256" {
+        SIG_FN_ATTN_GATE_R8
+    } else if kernel == "fn111i_t8_p8w8_n64_ldc"
+        || kernel == "fn111i_t8_p8w8_n64_mt2_ldc"
+        || kernel == "fn111i_t8_p8w8_n64_mt4_ldc"
+    {
         SIG_FN111I_P8
-    } else if kernel == "fn164i_far_p8w8_n64_h2048" {
+    } else if kernel == "fn164i_far_p8w8_n64_h2048"
+        || kernel == "fn164i_far_p8w8_n64_mt2_h2048"
+        || kernel == "fn164i_far_p8w8_n64_mt4_h2048"
+    {
         SIG_FN164I_P8_FAR
     } else if kernel == "fn86i_gdn_fused_update_nr8_fc_f16s_w4k128v128_ab1"
         || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1"
@@ -6053,6 +6617,7 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     } else if kernel.starts_with("fn86i_t8_rq8w8_sfx_m")
         || kernel.starts_with("fn86i_t8_rq8bw8_sfx_m")
         || kernel.starts_with("fn86i_t8_rq8gw8_sfx_n128_m")
+        || kernel.starts_with("fn86i_t8_rq8gw8_sfx_n64_m")
     {
         SIG_FN86I_RQ8W8_SFX
     } else if kernel == "fn86i_t8_q8w8_n64_ldc" {
@@ -6066,6 +6631,7 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel == "fn111_t8_a8w8_n64_ldc"
         || kernel == "fn141_t8_a8w8_n64_pf4_ldc"
         || (kernel.starts_with("fn_t8p_a8w8_") && kernel.ends_with("_ldc"))
+        || (kernel.starts_with("fn_t8ip_a8w8_") && kernel.ends_with("_ldc"))
         // the per-token-scale twins (`macaq_w8`) take their parents' signature
         || (kernel.starts_with("macaq_w8pt_") && kernel.ends_with("_ldc"))
     {
@@ -6088,7 +6654,10 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_MACAQ_IU8F_ARNQ
     } else if kernel == "fn_t8r_a8w8_gather_m16n64" {
         SIG_FN_T8R_GATHER
-    } else if kernel == "fn_t8_bgemm_m16_ldc" || kernel == "fn_t8p_bgemm_m64_ldc" {
+    } else if kernel == "fn_t8_bgemm_m16_ldc"
+        || kernel == "fn_t8p_bgemm_m64_ldc"
+        || kernel == "fn_t8ip_bgemm_p4w4n2_ldc"
+    {
         SIG_FN_T8_BGEMM_LDC
     } else if kernel.starts_with("fn_bgemm_sk_") || kernel.starts_with("fn141_bgemm_sk_") {
         SIG_FN_BGEMM_SK
@@ -6197,11 +6766,13 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     } else if kernel == "fn86_draft_argmax_cand_pack" || kernel == "fn86_draft_argmax_cand_pack_rc"
     {
         SIG_FN86_DRAFT_ARGMAX_CAND_PACK
-    } else if kernel == "fn_qsa_score_r32" || kernel.starts_with("fn128_qsa_score_s") {
+    } else if kernel == "fn_qsa_score_r32" || kernel.starts_with("fn128_qsa_score_") {
         SIG_FN_QSA_SCORE
-    } else if kernel == "fn_qsa_topk512" || kernel.starts_with("fn128_qsa_topk512_k") {
+    } else if kernel == "fn_qsa_topk512" || kernel.starts_with("fn128_qsa_topk512_") {
         SIG_FN_QSA_TOPK
-    } else if kernel == "fn_qsa_union" || kernel.starts_with("fn128_qsa_union_s") {
+    } else if kernel == "fn128_qsa_union_bm_tree" {
+        SIG_FN128_QSA_UNION_TREE
+    } else if kernel == "fn_qsa_union" || kernel.starts_with("fn128_qsa_union_") {
         SIG_FN_QSA_UNION
     } else if kernel == "fn_qsa_union_r64" {
         SIG_FN_QSA_UNION_R64
@@ -6211,7 +6782,9 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_QSA_ATTN_PREFILL
     } else if kernel == "fn124_cmp_u32" {
         SIG_FN124_CMP
-    } else if kernel.starts_with("fn_qsa_attn_decode_") {
+    } else if kernel.starts_with("fn_qsa_attn_decode_")
+        || kernel.starts_with("qw4_qsa_attn_decode_")
+    {
         SIG_FN_QSA_ATTN_DECODE
     } else if kernel.starts_with("fn_attn_prefill_") {
         // FN6: the certified saber attention bodies at GQA 12 over bf16 pages, same kernargs.
@@ -6226,11 +6799,11 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_KV_APPEND_RING
     } else if kernel == "fn_attnfuse_front_h256_bf16" {
         SIG_FN_ATTNFUSE_FRONT_BF16
-    } else if kernel == "fn_attnfuse_front_h256_fp8" {
+    } else if kernel == "fn_attnfuse_front_h256_fp8" || kernel == "fn_attnfuse_front_h256_i8" {
         SIG_FN_ATTNFUSE_FRONT_FP8
     } else if kernel == "fn_attnfuse_combine_gate_q8_h256" {
         SIG_FN_ATTNFUSE_COMBINE_GATE_Q8
-    } else if kernel == "fn_kv_append_ring_h256_fp8" {
+    } else if kernel == "fn_kv_append_ring_h256_fp8" || kernel == "fn_kv_append_ring_h256_i8" {
         SIG_FN_KV_APPEND_RING_FP8
     } else if kernel == "fn_idx_q_compress_h128" || kernel == "fn_idx_q_compress_h128_v2" {
         // FN21: the v2 indexer (four rows a workgroup) takes the same kernargs.
@@ -6381,8 +6954,15 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_TQD4_GEMM
     } else if kernel == "tqd4_tok_t256" {
         SIG_TQD4_TOK
-    } else if kernel == "tqd4_silu_t256" || kernel == "tqd4_silu_w8_t256" {
+    } else if kernel == "tqd4_silu_t256"
+        || kernel == "tqd4_silu_w8_t256"
+        || kernel == "tqd_silu_r128_w8_t256"
+    {
         SIG_TQD4_SILU
+    } else if kernel == "tqd_silu_h512_pre_w8_t256" {
+        SIG_TQD_SILU_H512_PRE
+    } else if kernel == "tqd_h512_xchg_q8_t256" {
+        SIG_TQD_H512_XCHG_Q8
     } else if kernel == "tqd4_epi_t256" || kernel == "tqd4_epi_w8_t256" {
         SIG_TQD4_EPI
     } else if kernel == "macfn3_tok_hadi8_t256" {
@@ -6399,10 +6979,13 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel.starts_with("fn163_attr_route_")
         // ---- QW4-WP2a2 (Qwen4 MoE twins, `moe_route_q4` / `moe_route163_q4`): the parents' ABI
         || kernel.starts_with("moe_route_topk8_sort_")
+        || kernel == "moe_route_topk8_cnt64_e256"
         || kernel == "fn111_moe_route_lds_dpp_nt512_e256_topk8"
     // ---- end QW4-WP2a2
     {
         SIG_MOE_ROUTE
+    } else if kernel == "moe_route_topk8_place64_e256" {
+        SIG_MOE_ROUTE_PLACE
     } else if kernel == "moe_combine_bf16" || kernel == "moe_combine_bf16_topk8" {
         SIG_MOE_COMBINE
     } else if kernel.starts_with("add_rms_quant") {
@@ -6417,14 +7000,33 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_SABER_ATTN_DECLC
     } else if kernel.starts_with("p27_attn_decode_anc_")
         || kernel.starts_with("p27_attn_decode_anc16_")
+        || kernel.starts_with("qw4_attn_decode_anc")
     {
         SIG_P27_ATTN_DECODE_ANC
+    } else if kernel == "qw4_gdn_tree16_advance_layers_f16s_k128_v128" {
+        SIG_P27_GDN_TREE_ADVANCE_LAYERS
+    } else if kernel == "qw4_tree_kv_compact" {
+        SIG_QW4_TREE_KV_COMPACT
+    } else if kernel == "qw4_ple_conv_tree_h2048" {
+        SIG_QW4_PLE_CONV_TREE
+    } else if kernel == "qw4_ple_conv_tree_commit_h2048" {
+        SIG_QW4_PLE_CONV_TREE_COMMIT
+    } else if kernel == "qw4_tree_qsa_commit" {
+        SIG_QW4_TREE_QSA_COMMIT
+    } else if kernel.starts_with("qw4_hc_du_") && kernel.ends_with("_h8") {
+        SIG_QW4_HC_DU
+    } else if kernel == "qw4_tree_idx_q" {
+        SIG_QW4_TREE_IDX_Q
     } else if kernel == "p27_tree_kv_compact" {
         SIG_P27_TREE_KV_COMPACT
     } else if kernel == "p27_tree_conv_commit" {
         SIG_P27_TREE_CONV_COMMIT
-    } else if kernel.starts_with("p27_gdn_conv_tree_") {
+    } else if kernel.starts_with("p27_gdn_conv_tree_")
+        || kernel.starts_with("qw4_gdn_conv_tree_")
+    {
         SIG_P27_GDN_CONV_TREE
+    } else if kernel.starts_with("qw4_gdn_tree16_nr8b_") {
+        SIG_QW4_GDN_TREE16_NR8B
     } else if kernel.starts_with("p27_gdn_tree_advance_layers_") {
         SIG_P27_GDN_TREE_ADVANCE_LAYERS
     } else if kernel.starts_with("p27_gdn_tree_advance_")
@@ -6466,6 +7068,14 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_SAR_DW6_WB
     } else if kernel == "sar_dw6_decode_dw" {
         SIG_SAR_DW6_DECODE
+    } else if kernel == "qw4_ar_sdma_wht6_pack" {
+        SIG_QW4_AR_SDMA_WHT6_PACK
+    } else if kernel == "qw4_ar_sdma_wait_ack" || kernel == "qw4_ar_sdma_signal" {
+        SIG_QW4_AR_SDMA_FLAG_OP
+    } else if kernel == "qw4_ar_sdma_wht6_unpack_add" {
+        SIG_QW4_AR_SDMA_WHT6_UNPACK_ADD
+    } else if kernel == "qw4_ar_sdma_wait_ack_all" {
+        SIG_QW4_AR_SDMA_WAIT_ACK_ALL
     } else if kernel.starts_with("saber_ar_split_2rank_wht") && kernel.ends_with("_push_nb") {
         // P27-1d: the split all-reduce (P27-1b's halves + P27-1c's fewer-blocks push). The
         // reduce half takes the one-shot's arguments unchanged.

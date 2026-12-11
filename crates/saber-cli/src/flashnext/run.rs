@@ -245,15 +245,17 @@ impl FnFlags {
                 "--fn-kv-tier on runs in the worker form at TP=2 with --fn-qsa sparse only"
             );
         }
-        if self.kv_dtype() == saber_mem::kv_tier::KvDtype::Bf16 {
+        if self.kv_dtype() != saber_mem::kv_tier::KvDtype::Fp8 {
             ensure!(
                 self.fn_kv_scales.is_none(),
-                "--fn-kv-scales is the fp8 pages' scale law: not with --fn-kv-dtype bf16"
+                "--fn-kv-scales is the fp8 pages' scale law: not with --fn-kv-dtype {}",
+                self.kv_dtype().name()
             );
             ensure!(
                 self.fn_kv_mtp_dtype.as_deref() != Some("fp8"),
-                "--fn-kv-mtp-dtype fp8 under --fn-kv-dtype bf16: the MTP layer at fp8 beside bf16 \
-                 target pages is not a mode"
+                "--fn-kv-mtp-dtype fp8 under --fn-kv-dtype {}: the MTP layer at fp8 beside non-fp8 \
+                 target pages is not a mode",
+                self.kv_dtype().name()
             );
         }
         ensure!(
@@ -499,6 +501,7 @@ impl FnFlags {
             cuts: saber_mem::prefix_tree::CutRule::parse(&self.fn_prefix_tree_cuts)
                 .unwrap_or_default(),
             lambda: crate::xtier_flags::DEFAULT_XTIER_LRFU_LAMBDA,
+            qwen4_chat: false,
         })
     }
 
@@ -599,7 +602,7 @@ impl FnFlags {
                 let can = self.ring_default_ok()
                     && !self.xtier.xtier_defer
                     && self.xtier.xtier_demote == "ram"
-                    && pack.join(super::vision::DIR).join("rank0.pack").exists();
+                    && super::vision::has_vision(pack);
                 if m == VisionMode::Off || can {
                     m
                 } else {
@@ -918,6 +921,11 @@ pub struct FnFlags {
     /// prints the sha256 of its K/V pages in logical order (`fnkvpages` lines), tier or flat.
     #[arg(long)]
     pub fn_kv_pages: bool,
+    /// Wave 1: D-Flash 2 drafter hot-vocab head pruning (`98304` = default [0..98048)+[248000..248256),
+    /// `0`/`off` = full 248,320 target vocab, or path to a `uint32[K]` hot-vocab binary; if the
+    /// drafter `.fitq` embeds a `hot_vocab` record, that record takes precedence unless `0`/`off`).
+    #[arg(long, default_value = "98304")]
+    pub fn_df2_hot_vocab: String,
     /// Flash-Next (FN68): the QSA layers' main K/V pages -- `bf16` (THE DEFAULT, upstream QSA's
     /// only mode, the control) or `fp8` (the ARM: e4m3 bytes at one per-tensor scale 1.0, the
     /// 27B's append law; the attention / gather bodies' fp8kv instantiations upconvert exactly to
@@ -925,7 +933,7 @@ pub struct FnFlags {
     /// the same tokens. The indexer's compressed keys and raw-key ring stay bf16.
     /// FN68b: the default is [`DEFAULT_FN_KV_DTYPE`]; fp8 pages take the scale law
     /// `--fn-kv-scales` (the pack's calibrated `kv_scales.json` by default) and the prompt cache.
-    #[arg(long, default_value = DEFAULT_FN_KV_DTYPE, value_parser = ["bf16", "fp8"])]
+    #[arg(long, default_value = DEFAULT_FN_KV_DTYPE, value_parser = ["bf16", "fp8", "int8"])]
     pub fn_kv_dtype: String,
     /// Flash-Next (FN68d): the MTP layer's (48's) K/V page dtype under `--fn-kv-dtype fp8` --
     /// `bf16` (its own one-layer bf16 tier beside the 12 target layers' fp8 tier: the drafter's
@@ -1313,6 +1321,13 @@ pub struct FnFlags {
     /// `/mnt/nvme/saber-packs/qwen4-dflash2-incoai-w8`); only with `--fn-spec dflash2`.
     #[arg(long = "fn-draft-pack", value_name = "DIR")]
     pub fn_draft_pack: Option<PathBuf>,
+    /// QW4-W4/W6b: b1 tree verification for Qwen4 pure DFlash2 (`ancestor9` = 10-row best-first
+    /// tree, `adaptive` = per-step confidence-adaptive switch between `chain8` and `ancestor9`,
+    /// `best12` = 12-row, `best14` = 14-row, `best16` = 16-row, `off` = chain8 control).
+    /// Automatically falls back to chain verify at `n >= 2` or `ctx + W > 2048` via eager canonical
+    /// state commit.
+    #[arg(long = "fn-spec-tree", value_name = "off|ancestor9|adaptive|best12|best14|best16", default_value = "adaptive", value_parser = ["off", "ancestor9", "adaptive", "best12", "best14", "best16"])]
+    pub fn_spec_tree: String,
     /// The resolved `--fn-mtp` ([`FnFlags::resolved`]; not a flag).
     #[arg(skip)]
     pub fn_mtp: FnMtp,
@@ -2146,9 +2161,9 @@ pub const DEFAULT_FN_ROUTE163: &str = "none";
 
 pub const DEFAULT_FN_HC_DOWN: &str = "split";
 
-/// FN179: `--fn-prefill-hc-down none` IS THE DEFAULT until a served hold flips it; `lean` = the
-/// lean dq down (`flashnext_hc179`).
-pub const DEFAULT_FN_PREFILL_HC_DOWN: &str = "none";
+/// FN179 / QW4-W2: `--fn-prefill-hc-down lean` IS THE DEFAULT (both Flash-Next and Qwen4 ship
+/// zero-spill lean dq downs: `flashnext_hc179` / `flashnext_hc179_qw4`, 2 WGs/WGP); `none` = control.
+pub const DEFAULT_FN_PREFILL_HC_DOWN: &str = "lean";
 
 /// FN179: the prefill dq down of `--fn-prefill-hc-down` (`saber_kernels::flashnext::down179`).
 ///
@@ -2165,7 +2180,7 @@ pub fn down179(f: &FnFlags) -> anyhow::Result<u32> {
 /// holds h6 + h7 (2026-10-14, both orders, pooled vs `hc`: prefill 4k / 8k / 16k / 34k +5.2 / +6.5 /
 /// +5.1 / +4.9 %, API c1 25/25 + seeded 20/20 identical, single tied, conc-8 +1.3 %, update p99
 /// +0.3 ms inside the floor); `hc` = FN122b's form.
-pub const DEFAULT_FN_PREFILL_TILES: &str = "hc,dq";
+pub const DEFAULT_FN_PREFILL_TILES: &str = "hc,dq,dqb,qsa";
 
 /// FN122b: the prefill tiles of `--fn-prefill-tiles` (`saber_kernels::flashnext::prefill122`).
 ///
@@ -3483,6 +3498,36 @@ impl FnFlags {
     #[must_use]
     pub fn with_experts_fmt_of(&self, pack: &Path) -> FnFlags {
         let mut f = self.clone();
+        // Option A native FITQ: when `--pack` is a `.fitq` file or directory without
+        // `manifest.json`, resolve all FitQ-native defaults automatically (zero pack prep).
+        if saber_mem::fitq::is_fitq_source(pack) {
+            f.fn_experts = "tp2".to_string();
+            if f.fn_experts_fmt == "auto" {
+                f.fn_experts_fmt = "tqdmix".to_string();
+            }
+            if f.fn_trunk == "bf16" {
+                f.fn_trunk = "w8i-hc8-head".to_string();
+            }
+            if f.fn_i8r_rot == "had2048" {
+                f.fn_i8r_rot = "had128".to_string();
+            }
+            if f.fn_ple_fmt.is_none() {
+                f.fn_ple_fmt = Some("int8row".to_string());
+            }
+            if f.fn_draft_pack.is_some() && f.fn_spec == super::df2spec::DEFAULT_FN_SPEC {
+                f.fn_spec = super::df2spec::SPEC_DFLASH2.to_string();
+            }
+            if f.fn_mtp_arg.is_none() {
+                f.fn_mtp = FnMtp::Off;
+            }
+            if f.fn_kv_dtype == "fp8"
+                && f.fn_kv_scales.is_none()
+                && !pack.join(super::kvscale::PACK_FILE).is_file()
+            {
+                f.fn_kv_dtype = "int8".to_string();
+            }
+            return f;
+        }
         if f.fn_experts_fmt == "auto" {
             let has = |file: &str| (0..2u32).all(|r| pack.join(format!("rank{r}/{file}")).exists());
             f.fn_experts_fmt = if f.experts_tp2() && has(super::xtp2::XGeom::MACAQ_FILE) {
@@ -3500,20 +3545,58 @@ impl FnFlags {
     /// FN68: the main K/V pages' dtype (`--fn-kv-dtype`).
     #[must_use]
     pub fn kv_dtype(&self) -> saber_mem::kv_tier::KvDtype {
-        if self.fn_kv_dtype == "fp8" {
-            saber_mem::kv_tier::KvDtype::Fp8
-        } else {
-            saber_mem::kv_tier::KvDtype::Bf16
+        match self.fn_kv_dtype.as_str() {
+            "fp8" => saber_mem::kv_tier::KvDtype::Fp8,
+            "int8" => saber_mem::kv_tier::KvDtype::Int8,
+            _ => saber_mem::kv_tier::KvDtype::Bf16,
         }
     }
 
-    /// FN68d: the MTP layer's K/V page dtype (`--fn-kv-mtp-dtype`; the main dtype under bf16
+    /// QW4-W4: resolved tree-verification row count (`0` = off, `10` = ancestor9, `12` = best12,
+    /// `14` = best14, `16` = best16) for Qwen4 pure DFlash2 b1 steps.
+    #[must_use]
+    pub fn spec_tree_rows(&self) -> u32 {
+        if !super::df2spec::on(self)
+            || self.fn_one_process
+            || self.fn_gdn_state_f32
+            || self.fn_mtp_no_rollback
+        {
+            return 0;
+        }
+        match self.fn_spec_tree.as_str() {
+            "best16" => 16,
+            "best14" => 14,
+            "best12" => 12,
+            "ancestor9" | "adaptive" => 10,
+            _ => 0,
+        }
+    }
+
+    /// QW4-W6b: whether b1 tree mode adaptively falls back to `chain8` on high-confidence steps.
+    #[must_use]
+    pub fn spec_tree_adaptive(&self) -> bool {
+        self.fn_spec_tree == "adaptive" && self.spec_tree_rows() > 0
+    }
+
+    /// QW4-W4: GDN conv window length (`3 + pool_w - 1`, bumped to `18` when tree verify is on).
+    #[must_use]
+    pub fn spec_tree_conv_l(&self, pool_w: u32) -> u64 {
+        let base = u64::from(3 + pool_w - 1);
+        let tr = self.spec_tree_rows();
+        if tr > 0 {
+            base.max(u64::from(3 + tr - 1))
+        } else {
+            base
+        }
+    }
+
+    /// FN68d: the MTP layer's K/V page dtype (`--fn-kv-mtp-dtype`; the main dtype under bf16/int8
     /// pages and in the one-process form).
     #[must_use]
     pub fn kv_mtp_dtype(&self) -> saber_mem::kv_tier::KvDtype {
         use saber_mem::kv_tier::KvDtype;
         let main = self.kv_dtype();
-        if main == KvDtype::Bf16 || self.fn_one_process {
+        if main != KvDtype::Fp8 || self.fn_one_process {
             return main;
         }
         match self
@@ -3755,6 +3838,7 @@ impl FnFlags {
             && self.fn_spec == super::df2spec::DEFAULT_FN_SPEC
             && self.fn_spec_df2_k == super::df2spec::DEFAULT_AUTO_K
             && self.fn_draft_pack.is_none()
+            && self.fn_spec_tree == "adaptive"
             && self.fn_malloc == DEFAULT_FN_MALLOC
             && self.fn_shared_expert == super::shx114::DEFAULT_FN_SHARED_EXPERT
             && self.fn_prompts.is_empty()
@@ -4106,7 +4190,7 @@ pub fn ple_source_kind(f: &FnFlags) -> anyhow::Result<PleSourceKind> {
 #[must_use]
 pub fn ple_cache_rows(f: &FnFlags, idx: &PleIndex) -> u32 {
     let rb = match idx.kind {
-        PleSourceKind::FitqInt8Row => idx.row_bytes,
+        PleSourceKind::FitqInt8Row | PleSourceKind::FitqPackedRow => idx.row_bytes,
         _ => geo_ple_row_bytes(),
     };
     ((f.xtier.ple_cache_mib << 20) / rb) as u32
@@ -4213,33 +4297,39 @@ pub fn main(
     };
     let _drive_keepalive = match keep_ms {
         ms if ms > 0 && f.fn_rank == 0 => {
-            let idx = PleIndex::from_json(
-                &std::fs::read_to_string(pack.join("ple/ple_index.json"))?,
-                PleSourceKind::CkptBf16,
-                PleGate::Default,
-                super::paths::ple_root(pack, &ckpt).as_deref(),
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let p = idx.files.first().context("the PLE index names no file")?;
-            let mut ks = Vec::new();
-            if form121.keep {
-                let recs = super::store::PackRecs::open(pack, &ckpt)?;
-                let (emb, _, _) = recs.extent(0, "model.language_model.embed_tokens.weight")?;
-                let mut all: Vec<std::path::PathBuf> = idx.files.clone();
-                all.push(emb);
-                let (devs, line) = super::keepalive::drive_cover(&all)?;
+            if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+                let (k, line) = super::keepalive::start_drive(&fp, ms)?;
                 println!("{line}");
-                for d in devs {
-                    let (k, line) = super::keepalive::start_drive(&d, ms)?;
+                Some(vec![k])
+            } else {
+                let idx = PleIndex::from_json(
+                    &std::fs::read_to_string(pack.join("ple/ple_index.json"))?,
+                    PleSourceKind::CkptBf16,
+                    PleGate::Default,
+                    super::paths::ple_root(pack, &ckpt).as_deref(),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let p = idx.files.first().context("the PLE index names no file")?;
+                let mut ks = Vec::new();
+                if form121.keep {
+                    let recs = super::store::PackRecs::open(pack, &ckpt)?;
+                    let (emb, _, _) = recs.extent(0, "model.language_model.embed_tokens.weight")?;
+                    let mut all: Vec<std::path::PathBuf> = idx.files.clone();
+                    all.push(emb);
+                    let (devs, line) = super::keepalive::drive_cover(&all)?;
+                    println!("{line}");
+                    for d in devs {
+                        let (k, line) = super::keepalive::start_drive(&d, ms)?;
+                        println!("{line}");
+                        ks.push(k);
+                    }
+                } else {
+                    let (k, line) = super::keepalive::start_drive(p, ms)?;
                     println!("{line}");
                     ks.push(k);
                 }
-            } else {
-                let (k, line) = super::keepalive::start_drive(p, ms)?;
-                println!("{line}");
-                ks.push(k);
+                Some(ks)
             }
-            Some(ks)
         }
         _ => None,
     };
@@ -4908,6 +4998,8 @@ fn gate_a(
     em.glue_v1 = f.fn_glue_control;
     em.kv8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Fp8;
     em.kv8_mtp = em.kv8;
+    em.kv_i8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Int8;
+    em.kv_i8_mtp = em.kv_i8;
     ensure!(
         !kv_desc_on(f),
         "--fn-kv-dtype fp8's scale law (FN68b) runs in the worker form at TP=2; pass \
@@ -5393,6 +5485,9 @@ pub(super) fn boot_pool_reader(
     x: &XtierFlags,
     rank: usize,
 ) -> anyhow::Result<Option<saber_hsa::NvmeVram>> {
+    if xt.is_fitq() {
+        return Ok(None);
+    }
     let (try_pool, must) = x.boot_fill_pool();
     if !try_pool && !x.nvme_p2p() {
         return Ok(None);
@@ -5858,7 +5953,7 @@ pub fn exact_runtime(
         f.fn_gdn_state_f32,
         super::worker::pools_rows(f, pool_w)?,
         super::worker::pools_rows(f, pool_w)? < pool_w,
-        u64::from(3 + pool_w - 1),
+        f.spec_tree_conv_l(pool_w),
         kv.is_some(),
         kv.map_or(0, |g| g.ix_pages()),
         f.kv_dtype(),
@@ -6283,6 +6378,93 @@ pub fn mq3_tqd4_offset(f: &FnFlags) -> u64 {
         * 256
 }
 
+/// Option A native FITQ: synthesize the per-rank VRAM weight classes directly from `QwGeom`
+/// without needing an on-disk `plan.json` (zero MTP classes since FitQ releases omit MTP).
+fn fitq_plan_weights(
+    g: &saber_model::qwen4_exp::QwGeom,
+    r: u32,
+) -> Vec<saber_mem::flashnext_budget::Class> {
+    use saber_mem::flashnext_budget::Class;
+    let nl = u64::from(g.layers);
+    let qsa = nl / u64::from(g.full_attention_interval);
+    let gdn = nl - qsa;
+    let h = u64::from(g.hidden);
+    let w = u64::from(g.hc_width());
+    let lr = u64::from(g.hc_lowrank);
+    let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
+    let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
+    let q_n = u64::from(g.attn_heads * g.head_dim) * 2; // Q + gate
+    let kv_n = u64::from(g.attn_kv_heads * g.head_dim);
+    let o_k = u64::from(g.attn_heads * g.head_dim) / 2;
+    let v_h = u64::from(g.gdn_v_heads) / 2;
+    let conv_c = kd + vd / 2;
+    let gdn_rank_b = gdn
+        * ((kd + vd) * h * 2
+            + h * (vd / 2) * 2
+            + 2 * v_h * h * 2
+            + conv_c * u64::from(g.gdn_conv_kernel) * 2
+            + 2 * v_h * 4);
+    let qsa_qo_b = qsa * ((q_n / 2) * h * 2 + h * o_k * 2);
+    let qsa_kv_b = qsa * (2 * (kv_n / 2) * h * 2);
+    let embed_b = u64::from(g.vocab / 2) * h * 2;
+    let hc_b = (2 * nl + 1) * (w * 2 + 2 * lr * w * 2) + 2 * nl * (u64::from(g.hc_count) * w * 2);
+    let router_b = nl * ((u64::from(g.experts) + 1) * h * 2);
+    let idx_b = qsa * (640 * h * 2 + 2 * u64::from(g.head_dim) * 2 + 2 * 128 * 2);
+    let ple_b = (w * h + h * h + 3 * w + w * u64::from(g.ple_conv_kernel)) * 2 + 280;
+    let sh_whole = nl * saber_mem::xtier::record_layout(h, u64::from(g.shared_inter)).1;
+    let cls = |name: String, bytes: u64| Class { name, bytes };
+    vec![
+        cls(format!("fn.w.rank{r}.gdn"), gdn_rank_b),
+        cls(format!("fn.w.rank{r}.attn.qo"), qsa_qo_b),
+        cls(format!("fn.w.rank{r}.attn.kv"), qsa_kv_b),
+        cls(format!("fn.w.rank{r}.embed"), embed_b),
+        cls(format!("fn.w.rank{r}.lm_head"), embed_b),
+        cls("fn.w.shared.gdn".into(), gdn * u64::from(g.gdn_v_dim) * 2),
+        cls("fn.w.shared.indexer".into(), idx_b),
+        cls("fn.w.shared.hc".into(), hc_b),
+        cls("fn.w.shared.router".into(), router_b),
+        cls("fn.w.shared.shared_expert".into(), sh_whole),
+        cls("fn.w.shared.ple.dense".into(), ple_b),
+    ]
+}
+
+fn fitq_trunk8_rank_bytes(g: &saber_model::qwen4_exp::QwGeom, head: bool) -> u64 {
+    let nl = u64::from(g.layers);
+    let qsa = nl / u64::from(g.full_attention_interval);
+    let gdn = nl - qsa;
+    let h = u64::from(g.hidden);
+    let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
+    let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
+    let q_n = u64::from(g.attn_heads * g.head_dim) * 2;
+    let kv_n = u64::from(g.attn_kv_heads * g.head_dim);
+    let o_k = u64::from(g.attn_heads * g.head_dim) / 2;
+    let gdn_b = gdn * ((kd + vd) * (h + 4) + h * (vd / 2 + 4) + (h + vd / 2) * 4);
+    let qsa_b = qsa * ((q_n / 2 + kv_n) * (h + 4) + h * (o_k + 4) + (h + o_k) * 4);
+    let head_b = if head {
+        u64::from(g.vocab / 2) * (h + 4) + h * 4
+    } else {
+        0
+    };
+    gdn_b + qsa_b + head_b
+}
+
+fn fitq_trunk8_dropped_bf16(g: &saber_model::qwen4_exp::QwGeom) -> Vec<(String, u64)> {
+    let nl = u64::from(g.layers);
+    let qsa = nl / u64::from(g.full_attention_interval);
+    let gdn = nl - qsa;
+    let h = u64::from(g.hidden);
+    let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
+    let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
+    let q_n = u64::from(g.attn_heads * g.head_dim) * 2;
+    let kv_n = u64::from(g.attn_kv_heads * g.head_dim);
+    let o_k = u64::from(g.attn_heads * g.head_dim) / 2;
+    vec![
+        ("gdn".into(), gdn * ((kd + vd) * h * 2 + h * (vd / 2) * 2)),
+        ("attn.qo".into(), qsa * ((q_n / 2) * h * 2 + h * o_k * 2)),
+        ("attn.kv".into(), qsa * (2 * (kv_n / 2) * h * 2)),
+    ]
+}
+
 pub fn plan_boot(
     pack: &Path,
     prebuilt: &Path,
@@ -6452,7 +6634,13 @@ pub fn plan_boot_at(
         "--fn-arena-borrow on runs in the worker form without the poison arms (they write the \
          whole arena, the lent tail included)"
     );
-    let pj = std::fs::read_to_string(pack.join("plan.json"))?;
+    let is_fitq = saber_mem::fitq::is_fitq_source(pack);
+    let pj = if is_fitq {
+        String::new()
+    } else {
+        std::fs::read_to_string(pack.join("plan.json"))?
+    };
+    let boot_g = super::pack_geom(pack)?;
     // FN19: the ledger's KV class is the pools' (8 slots x the pools' context) whenever that is
     // more than the budget's default 131,072 tokens: a longer context is paid in expert slots
     // QW4-WP1: the runtime classes at the pack's geometry (Flash-Next's = the old consts)
@@ -6461,7 +6649,7 @@ pub fn plan_boot_at(
         kv_tokens: RuntimeParams::default()
             .kv_tokens
             .max(u64::from(super::worker::MAX_SEQS) * u64::from(pctx)),
-        geom: ledger_geom(&super::pack_geom(pack)?)?,
+        geom: ledger_geom(&boot_g)?,
         ..RuntimeParams::default()
     };
     let exact = f.ledger_exact();
@@ -6545,9 +6733,13 @@ pub fn plan_boot_at(
                 bytes: w + a,
             });
         }
-        let mut weights = weights_from_plan(&pj, r)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .0;
+        let mut weights = if is_fitq {
+            fitq_plan_weights(&boot_g, r)
+        } else {
+            weights_from_plan(&pj, r)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .0
+        };
         // FN99: `--fn-embed-placement ram` -- the embedding half leaves the VRAM ledger (its bytes
         // become expert slots) and is billed in the host's pinned law (`fnhost`, below)
         if f.embed_in_ram() {
@@ -6573,7 +6765,7 @@ pub fn plan_boot_at(
         }
         // FN50: the fp8 arm's `mtp.experts` class is the additional file's bytes (the bf16
         // records are not uploaded)
-        if f.mtp_experts() == "fp8" {
+        if !is_fitq && f.mtp_experts() == "fp8" {
             let key = format!("fn.w.rank{r}.mtp.experts");
             let c = weights
                 .iter_mut()
@@ -6590,7 +6782,7 @@ pub fn plan_boot_at(
         // FN110: the slab4 arm's `mtp.experts` class is the MXFP4 file's bytes (the MTP layer's
         // grouped tables are EP's 257 entries; FN134: under `--fn-experts tp2` too -- the MTP
         // layer runs at `Dims::mtp_form`, the EP split + whole shape, whatever the target's form)
-        if f.mtp_experts() == "slab4" {
+        if !is_fitq && f.mtp_experts() == "slab4" {
             let key = format!("fn.w.rank{r}.mtp.experts");
             let c = weights
                 .iter_mut()
@@ -6630,7 +6822,11 @@ pub fn plan_boot_at(
                 "--fn-trunk {} runs in the worker form (the -trunk8 pack's rank halves)",
                 f.fn_trunk
             );
-            let b8 = super::trunk8::rank_bytes(pack, r, f.trunk8_head())?;
+            let b8 = if is_fitq {
+                fitq_trunk8_rank_bytes(&boot_g, f.trunk8_head())
+            } else {
+                super::trunk8::rank_bytes(pack, r, f.trunk8_head())?
+            };
             println!(
                 "fnbudget rank{r}: trunk8 (FN61c, --fn-trunk {}) {:.3} GiB added",
                 f.fn_trunk,
@@ -6642,8 +6838,13 @@ pub fn plan_boot_at(
             });
             // FN61e: the dropped bf16 records leave their plan classes (gdn / attn.qo / attn.kv)
             if f.trunk8_prefill() {
+                let dropped: Vec<(String, u64)> = if is_fitq {
+                    fitq_trunk8_dropped_bf16(&boot_g)
+                } else {
+                    super::trunk8::dropped_bf16(pack, r)?
+                };
                 let mut tot = 0u64;
-                for (class, b) in super::trunk8::dropped_bf16(pack, r)? {
+                for (class, b) in dropped {
                     let key = format!("fn.w.rank{r}.{class}");
                     let c = weights
                         .iter_mut()
@@ -6690,7 +6891,14 @@ pub fn plan_boot_at(
             }
             // FN61g: `w8-head` never uploads the bf16 head (its class leaves the ledger)
             if f.trunk8_head() {
-                let (class, b) = super::trunk8::head_bf16(pack, r)?;
+                let (class, b) = if is_fitq {
+                    (
+                        "lm_head".to_string(),
+                        u64::from(boot_g.vocab / 2) * u64::from(boot_g.hidden) * 2,
+                    )
+                } else {
+                    super::trunk8::head_bf16(pack, r)?
+                };
                 let key = format!("fn.w.rank{r}.{class}");
                 let c = weights
                     .iter_mut()
@@ -7224,6 +7432,10 @@ fn engine_tp2(
         mix: mixer_ar_push(f),
         calls_mix: 0,
         mix_stood_down: 0,
+        sdma_seq: 0,
+        sdma_slot_active: [(0, 0); 2],
+        sdma_dirty: false,
+        calls_sdma: 0,
     };
     let t_w = Instant::now();
     let mut owned = [Owned::new(), Owned::new()];
@@ -7477,6 +7689,8 @@ fn engine_tp2(
         e.glue_v1 = f.fn_glue_control;
         e.kv8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Fp8;
         e.kv8_mtp = e.kv8;
+        e.kv_i8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Int8;
+        e.kv_i8_mtp = e.kv_i8;
         ensure!(
             !kv_desc_on(f),
             "--fn-kv-dtype fp8's scale law (FN68b) runs in the worker form; the one-process \
@@ -8858,7 +9072,29 @@ mod tests {
             assert!(w + MIX_PAYLOAD <= mb, "mb {mb}: inside the slot");
             // control: FN137's window is not clear of itself
             assert!(!clear(far_scratch_off(mb), far_scratch_off(mb) + 1, &win));
+            // Multi-rot_in (`tqd_rot`): H512 P2P window + 32 flags/seq clear of every channel
+            let h512_w = super::super::dev::h512_scratch_off(mb);
+            let mut win2 = win.to_vec();
+            win2.push((w, w + MIX_PAYLOAD));
+            assert!(
+                clear(h512_w, h512_w + super::super::dev::H512_CHUNK_BYTES, &win2),
+                "mb {mb}: H512 window overlaps another channel"
+            );
+            assert!(
+                h512_w + super::super::dev::H512_CHUNK_BYTES <= mb,
+                "mb {mb}: H512 window past slot end"
+            );
         }
+        assert!(clear(
+            super::super::dev::H512_FLAG0,
+            super::super::dev::H512_FLAG0 + super::super::dev::H512_BLOCKS,
+            &flags
+        ));
+        assert!(clear(
+            super::super::dev::H512_FLAG0,
+            super::super::dev::H512_FLAG0 + super::super::dev::H512_BLOCKS,
+            &seqs
+        ));
         let man = saber_kernels::manifest::Manifest::load(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../prebuilt/gfx1201/flashnext_t8far.manifest.toml"),
@@ -8922,7 +9158,7 @@ mod tests {
     #[test]
     fn fn179_prefill_hc_down_none_is_the_default_and_lean_the_arm() {
         use saber_kernels::flashnext::down179 as d179;
-        assert_eq!(down179(&fnx(&[])).unwrap(), 0);
+        assert_eq!(down179(&fnx(&[])).unwrap(), d179::LEAN);
         assert_eq!(
             down179(&fnx(&["--fn-prefill-hc-down", "lean"])).unwrap(),
             d179::LEAN
@@ -9029,9 +9265,9 @@ mod tests {
             tiles111::T1 | tiles111::T3
         );
         assert!(tiles111(&fnx(&["--fn-tiles", "t9"])).is_err());
-        // FN122b: `--fn-prefill-tiles hc` is the default, `default` = the shipped cells (control)
+        // FN122b / QW4-W1: `--fn-prefill-tiles hc,dq,dqb,qsa` (= `ALL`) is the default, `default` = the shipped cells (control)
         use saber_kernels::flashnext::prefill122 as p122;
-        assert_eq!(prefill122(&fnx(&[])).unwrap(), p122::HC | p122::DQ);
+        assert_eq!(prefill122(&fnx(&[])).unwrap(), p122::ALL);
         assert_eq!(p122::dq_min_rows(p122::HC | p122::DQ), 1024);
         assert_eq!(p122::dq_min_rows(p122::ALL), 513);
         assert_eq!(

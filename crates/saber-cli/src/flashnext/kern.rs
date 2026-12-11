@@ -15,7 +15,7 @@ use saber_kernels::manifest::{KernelDecl, Manifest};
 use saber_model::qwen4_exp::layer_graph::Group;
 
 /// The code objects the Flash-Next prefill forward launches (FN4-FN6, FN9b, FN11, the 27B's AR).
-pub const PLUGINS: [&str; 70] = [
+pub const PLUGINS: [&str; 73] = [
     "flashnext_hc",
     "flashnext_glue",
     "flashnext_attn",
@@ -69,6 +69,9 @@ pub const PLUGINS: [&str; 70] = [
     "flashnext_glue_kv8",
     "flashnext_attn_kv8",
     "flashnext_qsa_attn_kv8",
+    // Calibration-free online per-64-dim INT8 KV append & front fusion (`--fn-kv-dtype int8`)
+    "flashnext_glue_kvi8",
+    "flashnext_attnfuse_kvi8",
     // FN124: the fp8-KV QSA gather prefill with the masked sub-tile skip (`--fn-prefill-tiles qsa`)
     "flashnext_qsa124",
     // FN128: the QSA selection at the decode / verify forms (`--fn-sel128`)
@@ -77,8 +80,9 @@ pub const PLUGINS: [&str; 70] = [
     "flashnext_attnfuse",
     // FN61g: the drafter's exact rerank on the W8 head (`--fn-trunk w8-head`)
     "flashnext_trunk8r",
-    // I8-TRUNK-B2: the rotated int8 trunk (`--fn-trunk w8i-hc8-head`)
+    // I8-TRUNK-B2 / QW4-W2: the rotated int8 trunk + multi-row prefill tiles (`--fn-trunk w8i-hc8-head`)
     "flashnext_trunk8i",
+    "flashnext_trunk8ip",
     // I8-TRUNK-B4: family 1's GDN-half twin writing the rotated int8 row
     "flashnext_trunk8i_f1",
     // I8-TRUNK-B5: family 7's twin writing the rotated int8 o_proj row (out of `flashnext_attnfuse`)
@@ -171,6 +175,16 @@ pub fn plugins_for(g: &saber_model::qwen4_exp::QwGeom) -> anyhow::Result<Vec<&'s
     v.push(saber_kernels::moe::PLUGIN_TQD4);
     // TQD-D: the tqd4 fused back half (the fused train on a tag-4 pack)
     v.push(saber_kernels::moe::PLUGIN_TQD4_BACK);
+    // Multi-rot_in FITQ expert glue (rot_in in {128, 512} cross-rank H512 butterfly)
+    v.push(saber_kernels::moe::PLUGIN_TQD_ROT);
+    // Calibration-free online per-64-dim INT8 KV attention at GQA-8 (`--fn-kv-dtype int8`)
+    v.push("flashnext_attn_g8_kvi8");
+    // QW4-W4: Qwen4 tree-verify attention, GDN tree conv/update, and eager commit kernels
+    v.push("p27_tree_conv");
+    v.push("p27_tree_gdn16");
+    v.push("p27_tree_flush");
+    v.push("flashnext_attn_g8_tree");
+    v.push("qw4_tree_commit");
     Ok(v)
 }
 
@@ -180,16 +194,36 @@ pub fn plugins() -> anyhow::Result<Vec<&'static str>> {
 }
 
 /// FITQ-I2: [`plugins`] for a boot of expert format `fmt`: a tag-5 (FITQ import) boot loads the generic-by-code
-/// `tqdmix` / `tqdmix_back` objects IN PLACE of `tqd4` / `tqd4_back` (the same symbols, the same ABI; never both:
-/// symbols resolve by name across the loaded objects); every other format's list is [`plugins`]' byte for byte.
+/// `tqdmix` / `tqdmix_back` objects (or specialized `tqd46` / `tqd46_back` when `t46` is true) IN PLACE of
+/// `tqd4` / `tqd4_back` (the same symbols, the same ABI; never both: symbols resolve by name across the loaded
+/// objects); every other format's list is [`plugins`]' byte for byte.
 pub fn plugins_fmt(fmt: saber_mem::xtier::XtierFormat) -> anyhow::Result<Vec<&'static str>> {
+    plugins_fmt_t46(fmt, false)
+}
+
+/// Same as [`plugins_fmt`] with optional `{t4, t6}` specialization (`tqd46` / `tqd46_back`).
+pub fn plugins_fmt_t46(
+    fmt: saber_mem::xtier::XtierFormat,
+    t46: bool,
+) -> anyhow::Result<Vec<&'static str>> {
     let mut v = plugins()?;
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
+        let (front, back) = if t46 {
+            (
+                saber_kernels::moe::PLUGIN_TQD46,
+                saber_kernels::moe::PLUGIN_TQD46_BACK,
+            )
+        } else {
+            (
+                saber_kernels::moe::PLUGIN_TQDMIX,
+                saber_kernels::moe::PLUGIN_TQDMIX_BACK,
+            )
+        };
         for p in v.iter_mut() {
             if *p == saber_kernels::moe::PLUGIN_TQD4 {
-                *p = saber_kernels::moe::PLUGIN_TQDMIX;
+                *p = front;
             } else if *p == saber_kernels::moe::PLUGIN_TQD4_BACK {
-                *p = saber_kernels::moe::PLUGIN_TQDMIX_BACK;
+                *p = back;
             }
         }
     }
@@ -197,22 +231,44 @@ pub fn plugins_fmt(fmt: saber_mem::xtier::XtierFormat) -> anyhow::Result<Vec<&'s
 }
 
 /// FITQ-I2: the [`saber_exec::PluginSet::functions_as`] aliases of a boot of expert format `fmt`: the `tqdmix`
-/// twins answer the route's `tqd4` / `tqd4_back` lookups; every other format none.
+/// (or `tqd46`) twins answer the route's `tqd4` / `tqd4_back` lookups; every other format none.
 #[must_use]
 pub fn plugin_aliases(
     fmt: saber_mem::xtier::XtierFormat,
 ) -> &'static [(&'static str, &'static str)] {
+    plugin_aliases_t46(fmt, false)
+}
+
+/// Same as [`plugin_aliases`] with optional `{t4, t6}` specialization (`tqd46` / `tqd46_back`).
+#[must_use]
+pub fn plugin_aliases_t46(
+    fmt: saber_mem::xtier::XtierFormat,
+    t46: bool,
+) -> &'static [(&'static str, &'static str)] {
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
-        &[
-            (
-                saber_kernels::moe::PLUGIN_TQDMIX,
-                saber_kernels::moe::PLUGIN_TQD4,
-            ),
-            (
-                saber_kernels::moe::PLUGIN_TQDMIX_BACK,
-                saber_kernels::moe::PLUGIN_TQD4_BACK,
-            ),
-        ]
+        if t46 {
+            &[
+                (
+                    saber_kernels::moe::PLUGIN_TQD46,
+                    saber_kernels::moe::PLUGIN_TQD4,
+                ),
+                (
+                    saber_kernels::moe::PLUGIN_TQD46_BACK,
+                    saber_kernels::moe::PLUGIN_TQD4_BACK,
+                ),
+            ]
+        } else {
+            &[
+                (
+                    saber_kernels::moe::PLUGIN_TQDMIX,
+                    saber_kernels::moe::PLUGIN_TQD4,
+                ),
+                (
+                    saber_kernels::moe::PLUGIN_TQDMIX_BACK,
+                    saber_kernels::moe::PLUGIN_TQD4_BACK,
+                ),
+            ]
+        }
     } else {
         &[]
     }
@@ -266,6 +322,23 @@ impl Decls {
             }
         }
         Ok(Decls { by_sym })
+    }
+
+    /// Overlay `src_plugin`'s manifest onto `self`, registering its symbols under `alias_plugin`
+    /// (matching [`saber_exec::PluginSet::functions_as`] aliasing for specialized objects such as
+    /// `tqd46_back` -> `tqd4_back`).
+    pub fn overlay_manifest(
+        &mut self,
+        prebuilt: &Path,
+        src_plugin: &'static str,
+        alias_plugin: &'static str,
+    ) -> anyhow::Result<()> {
+        let m = Manifest::load(prebuilt.join(format!("{src_plugin}.manifest.toml")))
+            .with_context(|| format!("{src_plugin}.manifest.toml"))?;
+        for k in m.kernel {
+            self.by_sym.insert(k.name.clone(), (alias_plugin, k));
+        }
+        Ok(())
     }
 
     /// Every (symbol, object) pair.
@@ -322,6 +395,21 @@ impl Decls {
     }
 }
 
+/// Side-stream / hardware SDMA auxiliary operation carried inline inside `Emitter::recs`
+/// (QW4-W10c: zero-CU prefill AllReduce overlap on `RankDev::ar_stream`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecAux {
+    /// Launch this `Rec`'s kernel on `RankDev::ar_stream` instead of `RankDev::stream`.
+    OnArStream,
+    /// Record an event (`idx < 8` = `ev_pack[idx]`, `idx == 255` = `ev_push_done`) on
+    /// `ar_stream` (`on_ar = true`) or `stream` (`on_ar = false`).
+    RecordEv { on_ar: bool, idx: u8 },
+    /// Make `ar_stream` (`on_ar = true`) or `stream` (`on_ar = false`) wait on event `idx`.
+    WaitEv { on_ar: bool, idx: u8 },
+    /// Zero-CU hardware SDMA copy (`hipMemcpyDeviceToDeviceNoCU`) on `ar_stream`.
+    SdmaCopy { dst: u64, src: u64, bytes: u64 },
+}
+
 /// One launch, ready to run.
 #[derive(Debug, Clone)]
 pub struct Rec {
@@ -337,6 +425,8 @@ pub struct Rec {
     pub capture: bool,
     /// Dynamic LDS bytes (the split-KV combine: 4 x splits).
     pub shared: u32,
+    /// QW4-W10c: optional side-stream / SDMA auxiliary op (`None` = normal compute-stream launch).
+    pub aux: Option<RecAux>,
 }
 
 /// A bump region of a device allocation (addresses only; the allocation is the caller's).

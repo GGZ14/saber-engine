@@ -158,7 +158,11 @@ pub fn dequant_bf16(rec: &[u8], n: usize, k: usize) -> anyhow::Result<Vec<u8>> {
 }
 
 /// The bytes of `shared/hc8.pack` (the ledger's added class under `--fn-trunk w8-hc8[-head]`).
+/// For a native FITQ container (no on-disk `shared/hc8.json`), derives exact bytes from boot_geom.
 pub fn shared_bytes(pack: &Path) -> anyhow::Result<u64> {
+    if saber_mem::fitq::is_fitq_source(pack) {
+        return Ok(shared_bytes_geom());
+    }
     let p = pack.join(format!("shared/{STEM}.json"));
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| {
@@ -178,9 +182,34 @@ pub fn shared_bytes(pack: &Path) -> anyhow::Result<u64> {
     v["bytes"].as_u64().context("bytes")
 }
 
+/// Exact hc8 bytes for all target HC mixers derived from `boot_geom()` (Option A native FITQ).
+#[must_use]
+pub fn shared_bytes_geom() -> u64 {
+    let g = super::boot_geom();
+    let w = g.hc_width() as usize;
+    let lr = g.hc_lowrank as usize;
+    let down = lr * w + 4 * lr * (w / group(w));
+    let up = w * lr + 4 * w * (lr / group(lr));
+    let pairs = (2 * g.layers + 1) as u64;
+    pairs * (down as u64 + up as u64)
+}
+
+/// Exact bf16 bytes of all target HC mixers derived from `boot_geom()` (Option A native FITQ).
+#[must_use]
+pub fn dropped_bf16_geom() -> u64 {
+    let g = super::boot_geom();
+    let w = u64::from(g.hc_width());
+    let lr = u64::from(g.hc_lowrank);
+    let pairs = u64::from(2 * g.layers + 1);
+    pairs * 2 * (lr * w * 2)
+}
+
 /// The bf16 target mixing matrices' bytes in `shared/dense.json` (class [`BF16_CLASS`]) -- NOT
 /// uploaded under `--fn-trunk w8-hc8[-head]`.
 pub fn dropped_bf16(pack: &Path) -> anyhow::Result<u64> {
+    if saber_mem::fitq::is_fitq_source(pack) {
+        return Ok(dropped_bf16_geom());
+    }
     let mut tot = 0u64;
     let mut n = 0usize;
     for r in source_records(pack, "shared")? {

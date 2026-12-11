@@ -1084,6 +1084,9 @@ pub struct Pack {
     pub ckpt: PathBuf,
     pub cfg: Inkling2Config,
     pub plan_sha256: String,
+    /// Native `.fitq` backing when opened directly from an Inkling 2 `.fitq` container (zero disk
+    /// repack). `None` for legacy `ink1-pack/1` / `ink6-pack/1` packs.
+    pub fitq: Option<Arc<saber_mem::fitq::FitqFile>>,
 }
 
 /// HF3: the directory a downloaded pack ships its checkpoint subset in (the dense records'
@@ -1115,7 +1118,72 @@ pub fn resolve_ckpt(pack: &Path, recorded: &Path) -> anyhow::Result<(PathBuf, &'
 }
 
 /// Read the pack's manifest + its checkpoint's config; re-derive the plan and check its sha256.
+/// When `dir` is a native `.fitq` file or `.fitq` model directory (no `manifest.json`), opens
+/// directly from the `.fitq` container with zero disk repack (supporting both TP=1 and TP=2).
 pub fn open_pack(dir: &Path, tp: u32) -> anyhow::Result<Pack> {
+    if let Some((fp, root)) = saber_mem::fitq::resolve_fitq_target(dir) {
+        ensure!(
+            tp == 1 || tp == 2,
+            "--tp {tp}: native .fitq Inkling 2 supports TP=1 or TP=2"
+        );
+        let fq = Arc::new(
+            saber_mem::fitq::FitqFile::open(&fp)
+                .with_context(|| format!("opening Inkling 2 fitq {}", fp.display()))?,
+        );
+        let cj = root.join("config.json");
+        let cfg = Inkling2Config::from_config_json(
+            &std::fs::read_to_string(&cj).with_context(|| cj.display().to_string())?,
+        )
+        .map_err(|e| anyhow::anyhow!("{}: {e}", cj.display()))?;
+        let layers: Vec<u32> = (0..cfg.num_hidden_layers).collect();
+        let lay = saber_model::inkling2::mxfp8_layout(
+            u64::from(cfg.hidden_size),
+            u64::from(cfg.intermediate_size),
+        );
+        let per = u64::from(cfg.n_routed_experts) / u64::from(tp);
+        let mut expert_kinds = serde_json::Map::new();
+        for &l in &layers {
+            expert_kinds.insert(l.to_string(), json!("mxfp8"));
+        }
+        let manifest = json!({
+            "model": "inkling2_loop",
+            "format": NATIVE_PACK_FORMAT,
+            "tp": tp,
+            "ep": tp,
+            "experts_per_rank": per,
+            "layers": layers,
+            "expert_kinds": expert_kinds,
+            "records": {
+                "mxfp8": {
+                    "stride": lay.stride,
+                    "gate_up_w": [lay.gate_up_w.0, lay.gate_up_w.1],
+                    "gate_up_ws": [lay.gate_up_ws.0, lay.gate_up_ws.1],
+                    "gate_up_wref": [lay.gate_up_wref.0, lay.gate_up_wref.1],
+                    "down_w": [lay.down_w.0, lay.down_w.1],
+                    "down_ws": [lay.down_ws.0, lay.down_ws.1],
+                    "down_wref": [lay.down_wref.0, lay.down_wref.1],
+                }
+            },
+        });
+        let text =
+            PackPlan::new(&cfg, ExpertForm::Native).plan_text(&cfg, &root.display().to_string());
+        let plan_sha256 = hex::encode(Sha256::digest(text.as_bytes()));
+        println!(
+            "inkpaths: native .fitq {} (TP={tp}, {} layers, MXFP8 experts on the fly)",
+            fp.display(),
+            cfg.num_hidden_layers
+        );
+        return Ok(Pack {
+            dir: root.clone(),
+            blobs: root.clone(),
+            view: tp == 1,
+            manifest,
+            ckpt: root,
+            cfg,
+            plan_sha256,
+            fitq: Some(fq),
+        });
+    }
     let mp = dir.join("manifest.json");
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(&mp).with_context(|| mp.display().to_string())?,
@@ -1245,6 +1313,7 @@ pub fn open_pack(dir: &Path, tp: u32) -> anyhow::Result<Pack> {
         ckpt,
         cfg,
         plan_sha256: got,
+        fitq: None,
     })
 }
 
@@ -1386,106 +1455,170 @@ pub fn bill_rank(
         p.cfg.max_context
     );
     let mut classes: Vec<(String, u64, String)> = Vec::new();
-    // experts: this rank's tier, every record VRAM-resident (no expert tier on the step path)
-    let per = p.manifest["experts_per_rank"].as_u64().unwrap_or(0);
-    let t = &p.manifest["tiers"][rank.to_string()];
-    // an INK2 pack: one tier ({file, bytes, records}, the manifest's `record`); an INK6 native pack:
-    // one tier a format ({kind: {file, bytes, records, layers}}, `records[kind]`)
-    let tiers: Vec<(&Value, u64)> = if p.manifest["format"] == NATIVE_PACK_FORMAT {
-        t.as_object()
-            .map(|o| {
-                o.iter()
-                    .map(|(k, v)| (v, p.manifest["records"][k]["stride"].as_u64().unwrap_or(0)))
-                    .collect()
-            })
-            .unwrap_or_default()
+    // Native .fitq billing: derive expert + dense byte bills directly from the model plan & `.fitq`
+    // shapes (no `rank*/dense.json` or `experts*.xtier` files on disk).
+    if p.fitq.is_some() {
+        let per = p.manifest["experts_per_rank"].as_u64().unwrap_or(64);
+        let stride = p.manifest["records"]["mxfp8"]["stride"]
+            .as_u64()
+            .unwrap_or(0);
+        let ex_records = u64::from(p.cfg.num_hidden_layers) * per;
+        let ex_bytes = ex_records * stride;
+        classes.push((
+            "ink.w.experts".into(),
+            ex_bytes,
+            format!(
+                "{ex_records} records ({} layers x {per}) x {stride} B (native .fitq -> MXFP8)",
+                p.cfg.num_hidden_layers
+            ),
+        ));
+        let pp = PackPlan::new(&p.cfg, ExpertForm::Native);
+        let (mut d_rank, mut n_rank) = (0u64, 0usize);
+        let (mut emb, mut rest, mut n_rest) = (0u64, 0u64, 0usize);
+        for dr in &pp.dense {
+            let b = if tp == 1 {
+                let es = if dr.dtype == "F32" { 4 } else { 2 };
+                dr.shape.iter().product::<u64>() * es
+            } else {
+                dr.rank_bytes()
+            };
+            if dr.tensor.ends_with("embed_tokens.weight") {
+                emb += b;
+            } else if matches!(
+                dr.split,
+                saber_model::inkling2::pack_plan::Split::Half { .. }
+            ) && tp == 2
+            {
+                d_rank += b;
+                n_rank += 1;
+            } else {
+                rest += b;
+                n_rest += 1;
+            }
+        }
+        classes.push((
+            "ink.w.dense.split".into(),
+            d_rank,
+            format!("{n_rank} rank records (native .fitq)"),
+        ));
+        classes.push((
+            "ink.w.embed".into(),
+            emb,
+            "embed_tokens, whole on each card".into(),
+        ));
+        classes.push((
+            "ink.w.dense.shared".into(),
+            rest,
+            format!("{n_rest} replicated records (native .fitq)"),
+        ));
+        classes.push((
+            "ink.w.vision".into(),
+            0,
+            "0 records (text-only native .fitq)".into(),
+        ));
     } else {
-        vec![(t, p.manifest["record"]["stride"].as_u64().unwrap_or(0))]
-    };
-    let mut ex_bytes = 0u64;
-    let mut ex_records = 0u64;
-    let mut strides = Vec::new();
-    for (t, stride) in tiers {
-        let tier = p.dir.join(t["file"].as_str().unwrap_or(""));
-        let tier_len = std::fs::metadata(&tier)
-            .with_context(|| format!("rank {rank}'s expert tier {}", tier.display()))?
-            .len();
-        ensure!(
-            Some(tier_len) == t["bytes"].as_u64(),
-            "{}: {tier_len} B, the manifest says {}",
-            tier.display(),
-            t["bytes"]
-        );
-        let records = t["records"].as_u64().unwrap_or(0);
-        ensure!(
-            records * stride <= tier_len && records % per.max(1) == 0,
-            "{}: {records} records x {stride} B do not fit the tier ({tier_len} B)",
-            tier.display()
-        );
-        ex_bytes += records * stride;
-        ex_records += records;
-        strides.push(stride.to_string());
-    }
-    ensure!(
-        ex_records == u64::from(p.cfg.num_hidden_layers) * per,
-        "rank {rank}: {ex_records} expert records, the model has {} layers x {per}",
-        p.cfg.num_hidden_layers
-    );
-    classes.push((
-        "ink.w.experts".into(),
-        ex_bytes,
-        format!(
-            "{ex_records} records ({} layers x {per}) x {} B, VRAM-resident",
-            p.cfg.num_hidden_layers,
-            strides.join(" / ")
-        ),
-    ));
-    // dense: this rank's split records, then the shared ones (embedding + vision named apart)
-    let mine = dense_bytes(p, &p.dir.join(format!("rank{rank}/dense.json")))?;
-    let shared = dense_bytes(p, &p.dir.join("shared/dense.json"))?;
-    let want = |k: &str| p.manifest["dense"][k].as_u64().unwrap_or(u64::MAX);
-    ensure!(
-        mine.len() as u64 == want(&format!("rank{rank}")) && shared.len() as u64 == want("shared"),
-        "dense record counts {} / {} differ from the manifest's {}",
-        mine.len(),
-        shared.len(),
-        p.manifest["dense"]
-    );
-    let sum = |v: &[(String, u64)], pred: &dyn Fn(&str) -> bool| -> (u64, usize) {
-        let s: Vec<_> = v.iter().filter(|(n, _)| pred(n)).collect();
-        (s.iter().map(|x| x.1).sum(), s.len())
-    };
-    let (d_rank, n_rank) = sum(&mine, &|_| true);
-    classes.push((
-        "ink.w.dense.split".into(),
-        d_rank,
-        format!("{n_rank} rank records (q/gate/r/sink/k/v/o halves, lm_head half)"),
-    ));
-    let is_vis =
-        |n: &str| n.starts_with("vision") || n.contains(".vision") || n.contains("adapter");
-    let is_emb = |n: &str| n.ends_with("embed_tokens.weight");
-    let (emb, _) = sum(&shared, &|n| is_emb(n));
-    let (vis, n_vis) = sum(&shared, &|n| is_vis(n));
-    let (rest, n_rest) = sum(&shared, &|n| !is_emb(n) && !is_vis(n));
-    classes.push((
-        "ink.w.embed".into(),
-        emb,
-        "embed_tokens, whole on each card".into(),
-    ));
-    classes.push((
-        "ink.w.dense.shared".into(),
-        rest,
-        format!("{n_rest} replicated records (norms, queries, convs, router, gates)"),
-    ));
-    classes.push((
-        "ink.w.vision".into(),
-        vis,
-        if n_vis == 0 {
-            "0 records: this pack carries no tower (INK7 adds it, ~0.54 GB)".to_string()
+        // experts: this rank's tier, every record VRAM-resident (no expert tier on the step path)
+        let per = p.manifest["experts_per_rank"].as_u64().unwrap_or(0);
+        let t = &p.manifest["tiers"][rank.to_string()];
+        // an INK2 pack: one tier ({file, bytes, records}, the manifest's `record`); an INK6 native pack:
+        // one tier a format ({kind: {file, bytes, records, layers}}, `records[kind]`)
+        let tiers: Vec<(&Value, u64)> = if p.manifest["format"] == NATIVE_PACK_FORMAT {
+            t.as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| (v, p.manifest["records"][k]["stride"].as_u64().unwrap_or(0)))
+                        .collect()
+                })
+                .unwrap_or_default()
         } else {
-            format!("{n_vis} vision tower + adapter records")
-        },
-    ));
+            vec![(t, p.manifest["record"]["stride"].as_u64().unwrap_or(0))]
+        };
+        let mut ex_bytes = 0u64;
+        let mut ex_records = 0u64;
+        let mut strides = Vec::new();
+        for (t, stride) in tiers {
+            let tier = p.dir.join(t["file"].as_str().unwrap_or(""));
+            let tier_len = std::fs::metadata(&tier)
+                .with_context(|| format!("rank {rank}'s expert tier {}", tier.display()))?
+                .len();
+            ensure!(
+                Some(tier_len) == t["bytes"].as_u64(),
+                "{}: {tier_len} B, the manifest says {}",
+                tier.display(),
+                t["bytes"]
+            );
+            let records = t["records"].as_u64().unwrap_or(0);
+            ensure!(
+                records * stride <= tier_len && records % per.max(1) == 0,
+                "{}: {records} records x {stride} B do not fit the tier ({tier_len} B)",
+                tier.display()
+            );
+            ex_bytes += records * stride;
+            ex_records += records;
+            strides.push(stride.to_string());
+        }
+        ensure!(
+            ex_records == u64::from(p.cfg.num_hidden_layers) * per,
+            "rank {rank}: {ex_records} expert records, the model has {} layers x {per}",
+            p.cfg.num_hidden_layers
+        );
+        classes.push((
+            "ink.w.experts".into(),
+            ex_bytes,
+            format!(
+                "{ex_records} records ({} layers x {per}) x {} B, VRAM-resident",
+                p.cfg.num_hidden_layers,
+                strides.join(" / ")
+            ),
+        ));
+        // dense: this rank's split records, then the shared ones (embedding + vision named apart)
+        let mine = dense_bytes(p, &p.dir.join(format!("rank{rank}/dense.json")))?;
+        let shared = dense_bytes(p, &p.dir.join("shared/dense.json"))?;
+        let want = |k: &str| p.manifest["dense"][k].as_u64().unwrap_or(u64::MAX);
+        ensure!(
+            mine.len() as u64 == want(&format!("rank{rank}"))
+                && shared.len() as u64 == want("shared"),
+            "dense record counts {} / {} differ from the manifest's {}",
+            mine.len(),
+            shared.len(),
+            p.manifest["dense"]
+        );
+        let sum = |v: &[(String, u64)], pred: &dyn Fn(&str) -> bool| -> (u64, usize) {
+            let s: Vec<_> = v.iter().filter(|(n, _)| pred(n)).collect();
+            (s.iter().map(|x| x.1).sum(), s.len())
+        };
+        let (d_rank, n_rank) = sum(&mine, &|_| true);
+        classes.push((
+            "ink.w.dense.split".into(),
+            d_rank,
+            format!("{n_rank} rank records (q/gate/r/sink/k/v/o halves, lm_head half)"),
+        ));
+        let is_vis =
+            |n: &str| n.starts_with("vision") || n.contains(".vision") || n.contains("adapter");
+        let is_emb = |n: &str| n.ends_with("embed_tokens.weight");
+        let (emb, _) = sum(&shared, &|n| is_emb(n));
+        let (vis, n_vis) = sum(&shared, &|n| is_vis(n));
+        let (rest, n_rest) = sum(&shared, &|n| !is_emb(n) && !is_vis(n));
+        classes.push((
+            "ink.w.embed".into(),
+            emb,
+            "embed_tokens, whole on each card".into(),
+        ));
+        classes.push((
+            "ink.w.dense.shared".into(),
+            rest,
+            format!("{n_rest} replicated records (norms, queries, convs, router, gates)"),
+        ));
+        classes.push((
+            "ink.w.vision".into(),
+            vis,
+            if n_vis == 0 {
+                "0 records: this pack carries no tower (INK7 adds it, ~0.54 GB)".to_string()
+            } else {
+                format!("{n_vis} vision tower + adapter records")
+            },
+        ));
+    }
     // the runtime classes
     let plan = RankPlan::new(&p.cfg, geom);
     for c in &plan.classes {

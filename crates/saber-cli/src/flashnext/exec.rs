@@ -79,7 +79,21 @@ pub fn wmax_of(g: &saber_model::qwen4_exp::QwGeom) -> u32 {
 /// QW4-DFP-A4b: the indexer ring rows at the boot's widest verify (`4 ceil((4 + spec) / 4)`,
 /// spec = wmax - 1): Flash-Next 8 = [`RING`], Qwen4 12.
 pub fn ring() -> u64 {
-    4 * (4 + u64::from(wmax()) - 1).div_ceil(4)
+    ring_of(super::boot_geom())
+}
+/// QW4-DF2-P1: [`ring`] at geometry `g`.
+pub fn ring_of(g: &saber_model::qwen4_exp::QwGeom) -> u64 {
+    4 * (4 + u64::from(wmax_of(g)) - 1).div_ceil(4)
+}
+/// QW4-DF2-P1: Family 6 (ATTN-OPT-3 QSA front fusion) widest verify width at geometry `g` -- the
+/// ring's disjointness bound `ring - 3` (Flash-Next 8 - 3 = 5 = `fuse86::F6_MAX_W`; Qwen4 12 - 3
+/// = 9 >= `wmax_of(Qwen4)` = 8, recovering 20 fused launches/step on `w = 6..=8` verify).
+pub fn f6_max_w_of(g: &saber_model::qwen4_exp::QwGeom) -> u32 {
+    ring_of(g).saturating_sub(3) as u32
+}
+/// QW4-DF2-P1: [`f6_max_w_of`] at the boot geometry.
+pub fn f6_max_w() -> u32 {
+    f6_max_w_of(super::boot_geom())
 }
 /// QW4-DFP-A4b: the PLE conv history rows (`9 + spec`): Flash-Next 13 = [`PLE_HIST`], Qwen4 16.
 pub fn ple_hist() -> u64 {
@@ -462,6 +476,9 @@ pub const I8R_GEMM_N64: &str = "fn111i_t8_a8w8_n64_ldc";
 /// the out / o GEMM, its FN164 mixer-out push twin and the merged in-projection with the bf16
 /// suffix, each at MR 1 / 4 / 8 / 16 staged rows (the LDS a variant takes). <= 16 rows, K 2,048.
 pub const I8R_FUSE_MAX_ROWS: u64 = 16;
+/// Multi-M-tile plain-int8 out / o projection + FN164 mixer-out push (`mt2` for 17..=32, `mt4` for
+/// 33..=64) removes standalone AR + rot launches and halves/quarters W8 weight reads at `b8`.
+pub const I8R_P_MAX_ROWS: u64 = 64;
 /// I8-TRUNK-B4: families 5 / 7's producer twins write the out / o input's rotated int8 row (codes +
 /// 1 x 128 scales, the last arriving workgroup of the row: `i8r_rot.h`) and the out / o GEMM reads it
 /// with no rotation (`fn111i_t8_p8w8_n64_ldc` / FN164's push twin `fn164i_far_p8w8_n64_h2048`).
@@ -475,6 +492,7 @@ pub const I8R_ROT_Q8_B128: &str = "fn_i8r_rot_q8_b128";
 pub const I8R_F5_NR8_B128: &str = "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1";
 pub const I8R_F7_R8_B128: &str = "fn_attnfuse_combine_gate_r8b_h256";
 pub const I8R_F1_R8_B128: &str = "fn_gdn_norm_r8b_sig_t256";
+pub const I8R_F1_QSA_B128: &str = "fn_attn_gate_r8b_t256";
 /// I8-TRUNK-B4: the producers' self-resetting arrival counters inside the decode grid barrier's
 /// 256-byte region (zero at rest; the barrier is its first i32): family 5's one i32 at byte 64,
 /// family 7's one a token at bytes 128.. (<= 16 tokens).
@@ -558,6 +576,36 @@ pub struct LayerState {
     pub comp: u64,
     /// PLE conv history ping-pong `[1, 13, W]` bf16.
     pub ple_st: [u64; 2],
+}
+
+/// QW4-W4: b1 tree-verify step bindings attached to [`ChunkConsts`].
+#[derive(Clone, Copy, Debug)]
+pub struct TreeExec {
+    /// Verify rows (`10` for `ancestor9`, `16` for `best16`).
+    pub rows: u32,
+    /// Ancestor bitmask words `[rows]` u16.
+    pub anc: u64,
+    /// GDN conv committed history source indices `[4]` i32.
+    pub hsrc: u64,
+    /// GDN conv per-row tap source indices `[rows][4]` i32.
+    pub tsrc: u64,
+    /// Layer-1 PLE dilated conv source indices `[rows][4]` i32.
+    pub ple_src: u64,
+    /// Single-element `[1]` i32 holding the committed GDN recurrent state slot index.
+    pub slot_in: u64,
+    /// Saved Layer-1 PLE `xc` `[rows, geo_w]` bf16 (consumed by eager commit).
+    pub tree_xc: u64,
+    /// Per-GDN-layer tree16 record buffer base (`gdn_l * gdn_ts_stride`).
+    pub gdn_ts_base: u64,
+    pub gdn_ts_stride: u64,
+    /// Per-QSA-layer captured `ikey` buffer base (`qsa_l * qsa_ikey_stride`, `[rows, 128]` bf16).
+    pub qsa_ikey_base: u64,
+    pub qsa_ikey_stride: u64,
+    /// Per-QSA-layer captured `ikey_pos` scratch (`qsa_l * qsa_ikey_pos_stride`, `[rows, 3]` i64).
+    pub qsa_ikey_pos_base: u64,
+    pub qsa_ikey_pos_stride: u64,
+    /// Sequential `[0..rows]` i64 `rslot` table for `fn_kv_append_ring_h256_*`.
+    pub rslot_seq: u64,
 }
 
 /// The per-step constant tables (uploaded once per chunk / decode step, shared by every layer).
@@ -652,6 +700,9 @@ pub struct ChunkConsts {
     pub kslot: u64,
     pub kbtr: u64,
     pub kv_row0: u64,
+    /// QW4-W4: `Some` on a b1 tree-verify step (routes PLE conv, GDN, and QSA through the tree
+    /// kernels; `None` on every chain / prefill step).
+    pub tree: Option<TreeExec>,
 }
 
 pub(super) fn put_table(
@@ -1060,6 +1111,7 @@ impl ChunkConsts {
             kslot: get("kslot").unwrap_or(0),
             kbtr: get("kbtr").unwrap_or(0),
             kv_row0: 0,
+            tree: None,
         }
     }
 }
@@ -1257,6 +1309,21 @@ impl MtpX {
     }
 }
 
+/// QW4-W10c: in-flight zero-CU hardware SDMA WHT6 prefill AllReduce state handed from
+/// `Reduce::sdma_wht6_pack_push` to the next HC Combine mix (`Emitter::mix_sdma`).
+#[derive(Debug, Clone, Copy)]
+pub struct SdmaPend {
+    pub seq: u32,
+    pub slices: u32,
+    pub sm: u64,
+    pub my_scr_slot: u64,
+    pub loc_base: u64,
+    pub my_ready: u64,
+    pub peer_ack: u64,
+    pub arr_cnt: u64,
+    pub out_base: u64,
+}
+
 /// The pending triple a layer hands the next: (stream, MoE output, injection logits).
 #[derive(Debug, Clone, Copy)]
 pub struct Pending {
@@ -1268,6 +1335,9 @@ pub struct Pending {
     /// FN85 (`--fn-ar-prologue norm`): `mo` is THIS rank's MoE partial, not yet reduced -- the next
     /// layer's attention-side combine down reduces it in its prologue (`_rp`).
     pub rp: bool,
+    /// QW4-W10c: in-flight SDMA WHT6 prefill AllReduce to unpack+overlap inside the next layer's
+    /// attention-side HC Combine mix (`mix_sdma`).
+    pub sdma: Option<SdmaPend>,
 }
 
 /// FN85: one rank's exchange channel for a reduce run INSIDE its consumer's prologue (the `_rp`
@@ -1332,6 +1402,20 @@ impl FarChan {
 pub struct RpIn {
     pub ch: RpChan,
     pub out: u64,
+}
+
+/// Multi-rot_in (`tqd_rot`): one rank's fine-grained P2P channel for the exact TP=2 cross-rank
+/// Hadamard-512 butterfly (`tqd_h512_xchg_q8_t256`, 32 blocks, 1 MiB/slot chunked window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H512Chan {
+    pub peer_scr: u64,
+    pub my_scr: u64,
+    pub peer_flags: u64,
+    pub my_flags: u64,
+    pub seq: u64,
+    pub stride16: u64,
+    pub drain: i32,
+    pub acq: i32,
 }
 
 /// FN37 (the producer-rr law): what the block output's producer wrote for the NEXT mix -- the
@@ -1509,6 +1593,27 @@ pub trait Reduce {
 
     /// FN164: the arm asked for a fused mixer reduce at a form that cannot carry it (counted).
     fn mix_stood_down(&mut self) {}
+
+    /// Multi-rot_in (`tqd_rot`): per-emitter fine-grained P2P channel for the exact TP=2 cross-rank
+    /// Hadamard-512 butterfly (`down.rot_in == 512`), or `None` when unavailable.
+    fn h512_channel(&mut self, ems: &[Emitter<'_>]) -> Option<Vec<H512Chan>> {
+        let _ = ems;
+        None
+    }
+
+    /// QW4-W10c: pack `ins[r]` into local WHT6 slices and launch zero-CU hardware SDMA P2P pushes
+    /// on `RankDev::ar_stream`, returning per-rank `SdmaPend` handles for `Emitter::mix_sdma`.
+    /// Returns `Ok(None)` when ineligible (decode, small `m`, cap/tap, TP=1, or disabled).
+    fn sdma_wht6_pack_push(
+        &mut self,
+        ems: &mut [Emitter<'_>],
+        ins: &[u64],
+        m: u64,
+        carry: bool,
+    ) -> anyhow::Result<Option<Vec<SdmaPend>>> {
+        let _ = (ems, ins, m, carry);
+        Ok(None)
+    }
 }
 
 /// Control arms that must move the bytes (gate A's negative control).
@@ -1533,6 +1638,9 @@ pub struct Emitter<'d> {
     /// target's post reads when the last layer emitted ran W8 (`t8_post`).
     pub t8_cur: Option<T8W>,
     pub t8_head: Option<(u64, u64)>,
+    /// WS-7: when `Some(sg)`, `t8_head` is rotated int8 (`plain8`, `model::trunk8i_head`) with
+    /// `signs.head.in` at `sg` (dispatched via `i8r_gemm` instead of FP8 `w8_gemm`).
+    pub t8_head_sg: Option<u64>,
     pub t8_post: bool,
     /// FN61e: PREFILL forms read the W8 records too (`--fn-trunk w8` / `w8-head`; false under
     /// FN61d's `w8-decode`, whose prefill keeps the resident bf16 records).
@@ -1545,6 +1653,10 @@ pub struct Emitter<'d> {
     /// pages for the MTP layer alone (its own one-layer tier / pool; the bf16 append + attention
     /// symbols at layer 48, every target layer unchanged). Equal to `kv8` = one dtype.
     pub kv8_mtp: bool,
+    /// Calibration-free online per-64-dim symmetric INT8 KV pages (`--fn-kv-dtype int8`,
+    /// 8,704 B/page = 8,192 B int8 K|V + 256 B f16 scales + 256 B O_DIRECT pad).
+    pub kv_i8: bool,
+    pub kv_i8_mtp: bool,
     /// FN68d: the MTP layer's twin tier's device page table (`[1, 9, nbs]` i32; 0 = layer 48
     /// reads the main tier's table at its tier layer 12).
     pub kv_mtp_table: u64,
@@ -1698,6 +1810,11 @@ pub struct Emitter<'d> {
     /// FN137: the channel the NEXT fused back half reduces its MoE output over (taken by
     /// [`Self::moe_back`], which then returns the SUM in the layer's carry).
     pub far_next: Option<FarChan>,
+    /// Multi-rot_in (`tqd_rot`): routed expert `down` input rotation block size (`256` default,
+    /// `128` local wave-H128, `512` TP=2 cross-rank H512 butterfly).
+    pub tqd_down_rot_in: u32,
+    /// Multi-rot_in (`tqd_rot`): P2P channel for the NEXT `moe_experts_tqd4` with `rot_in == 512`.
+    pub h512_next: Option<H512Chan>,
     /// FN137 which-path counter (`fnar137`): back halves that carried the MoE-out reduce.
     pub ar_far: u64,
     /// FN137: the reduce launches the arm removed from the layer being emitted.
@@ -1728,6 +1845,16 @@ pub struct Emitter<'d> {
     /// FN86b: the launches the fusion arm removed from the layer being emitted (the declared
     /// law's count minus these is what the layer emits).
     pub fuse86_saved: u32,
+    /// QW4-W9b: launches saved by single-launch 64-WG fused decode HC Down+Up (`qw4_hc_du_*_h8`).
+    pub hc_du_saved: u32,
+    /// QW4-W10b: static zeroed-once 8-byte barrier region (bytes 128..136 of `rk.bar`, self-resetting
+    /// to 0 after each launch) for `qw4_hc_du_*_h8`. Avoids allocating 81 `self.z(8)` seeds and
+    /// prevents FN120b `glue` spills.
+    pub hc_bar: u64,
+    /// QW4-W10c: enable zero-CU hardware SDMA WHT6 prefill AllReduce overlap behind HC Combine.
+    pub pf_ar_pipe: bool,
+    /// QW4-W10c: net extra kernel launches emitted by SDMA sliced AllReduce overlap this layer.
+    pub sdma_added: i32,
     /// I8-TRUNK-B3: the launches the rotation-in-the-consumer cells removed from the layer (vs the
     /// declared unfused W8 chain: 1 at an out / o site off family 1, 2 at a merged projection).
     pub i8r_saved: u32,
@@ -2262,10 +2389,13 @@ impl<'d> Emitter<'d> {
         Emitter {
             t8_cur: None,
             t8_head: None,
+            t8_head_sg: None,
             t8_post: false,
             t8_prefill: false,
             kv8: false,
             kv8_mtp: false,
+            kv_i8: false,
+            kv_i8_mtp: false,
             kv_mtp_table: 0,
             kv_scale: Vec::new(),
             kv_desc: 0,
@@ -2323,6 +2453,8 @@ impl<'d> Emitter<'d> {
             ar_prologue: rules.hc.ar_prologue,
             rp_next: None,
             far_next: None,
+            tqd_down_rot_in: 256,
+            h512_next: None,
             ar_far: 0,
             ar_far_saved: 0,
             mix_next: None,
@@ -2334,6 +2466,10 @@ impl<'d> Emitter<'d> {
             fuse86: rules.hc.fuse86,
             fuse86_n: [[0; 2]; 10],
             fuse86_saved: 0,
+            hc_du_saved: 0,
+            hc_bar: 0,
+            pf_ar_pipe: false,
+            sdma_added: 0,
             i8r_saved: 0,
             f7_pending: None,
             tiles111: rules.hc.tiles111,
@@ -2391,7 +2527,9 @@ impl<'d> Emitter<'d> {
     /// under `--fn-kv-dtype fp8`; the twin is named, never a fallback: a missing one refuses).
     #[must_use]
     pub fn kv_sym(&self, sym: &str) -> String {
-        if self.kv8_here() {
+        if self.kv_i8_here() {
+            sym.replace("_bf16kv", "_i8kv").replace("_fp8kv", "_i8kv")
+        } else if self.kv8_here() {
             sym.replace("_bf16kv", "_fp8kv")
         } else {
             sym.to_string()
@@ -2440,13 +2578,44 @@ impl<'d> Emitter<'d> {
         }
     }
 
+    /// Online per-64-dim symmetric INT8 pages at the layer being emitted.
+    #[must_use]
+    pub fn kv_i8_here(&self) -> bool {
+        if self.layer == super::plan::geo_layers() as i32 {
+            self.kv_i8_mtp
+        } else {
+            self.kv_i8
+        }
+    }
+
     /// FN68: bytes of one K/V element at this emitter's page dtype.
     #[must_use]
     pub fn kv_eb(&self) -> u64 {
-        if self.kv8_here() {
+        if self.kv8_here() || self.kv_i8_here() {
             1
         } else {
             2
+        }
+    }
+
+    /// Distance in page elements between two KV heads (and between physical pages per head):
+    /// 8,192 elements for bf16/fp8, 8,704 bytes for inline-scaled INT8 (`17 x 512 B`).
+    #[must_use]
+    pub fn kv_head_stride_elems(&self) -> u64 {
+        if self.kv_i8_here() {
+            8704
+        } else {
+            16 * 512
+        }
+    }
+
+    /// Bytes of one 16-token KV page of one head at this layer's dtype.
+    #[must_use]
+    pub fn kv_page_bytes(&self) -> u64 {
+        if self.kv_i8_here() {
+            8704
+        } else {
+            16 * 512 * self.kv_eb()
         }
     }
 
@@ -2524,6 +2693,7 @@ impl<'d> Emitter<'d> {
             layer: self.layer,
             capture: self.capture,
             shared: std::mem::take(&mut self.next_shared),
+            aux: None,
         });
         if !self.capture {
             self.emitted += 1;
@@ -2882,28 +3052,77 @@ impl<'d> Emitter<'d> {
             ],
             g,
         )?;
+        self.i8r_gemm_q(q, s, w, ws, c, m, n, k, ldc, g)
+    }
+
+    /// QW4-W2: rotated int8 trunk GEMM on pre-rotated/quantized int8 activations `(q, s)`.
+    /// Routes multi-row decode (17..=64) and prefill (> 64) to `flashnext_trunk8ip` multi-row tiles
+    /// (`BM=64, BN=128`, 8 waves, rows-fastest for L2 weight reuse) — bit-exact to `fn_t8i_a8w8_bs128_ldc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i8r_gemm_q(
+        &mut self,
+        q: u64,
+        s: u64,
+        w: u64,
+        ws: u64,
+        c: u64,
+        m: u64,
+        n: u64,
+        k: u64,
+        ldc: u64,
+        g: Group,
+    ) -> anyhow::Result<()> {
+        let mi = |x: u64| Arg::I(x as i32);
+        let args = vec![
+            Arg::P(q),
+            Arg::P(w),
+            Arg::P(s),
+            Arg::P(ws),
+            Arg::P(c),
+            mi(m),
+            mi(n),
+            mi(k),
+            mi(ldc),
+        ];
+        if m > 64 {
+            if n % 256 == 0 {
+                return self.run(
+                    "fn_t8ip_a8w8_p4w8n2_ldc",
+                    [cdiv(m, 64), n / 256, 1],
+                    256,
+                    args,
+                    g,
+                );
+            }
+            if n % 128 == 0 {
+                return self.run(
+                    "fn_t8ip_a8w8_p4w8_ldc",
+                    [cdiv(m, 64), n / 128, 1],
+                    256,
+                    args,
+                    g,
+                );
+            }
+            return self.run(
+                "fn_t8ip_a8w8_p4w4_ldc",
+                [cdiv(m, 64), n / 64, 1],
+                128,
+                args,
+                g,
+            );
+        }
+        if m > 32 {
+            return self.run("fn_t8ip_a8w8_d4w4_ldc", [n / 64, 1, 1], 128, args, g);
+        }
+        if m > 16 {
+            return self.run("fn_t8ip_a8w8_d2w4_ldc", [n / 64, 1, 1], 128, args, g);
+        }
         let (sym, bn) = if n <= 2048 || n % 128 != 0 {
             (I8R_GEMM_N64, 64)
         } else {
             (I8R_GEMM_N128, 128)
         };
-        self.run(
-            sym,
-            [n / bn, cdiv(m, 16), 1],
-            128,
-            vec![
-                Arg::P(q),
-                Arg::P(w),
-                Arg::P(s),
-                Arg::P(ws),
-                Arg::P(c),
-                mi(m),
-                mi(n),
-                mi(k),
-                mi(ldc),
-            ],
-            g,
-        )
+        self.run(sym, [n / bn, cdiv(m, 16), 1], 128, args, g)
     }
 
     /// I8-TRUNK-B6: the rq8 cells' rotation token (`rq8w8` had_2048, `rq8bw8` had_128 block).
@@ -2932,11 +3151,17 @@ impl<'d> Emitter<'d> {
         (1..=I8R_FUSE_MAX_ROWS).contains(&m) && k == 2048 && n % 64 == 0
     }
 
-    /// I8-TRUNK-B3: family 1 / 5 / 7's producer sites run under i8r only where the out / o GEMM
-    /// takes the producer's bf16 row in one launch (<= 16 rows); past that B2's unfused chain.
+    /// Plain rotated-int8 out / o projection (`p8w8_n64` / `mt2` / `mt4`) supports up to 64 rows.
+    #[must_use]
+    pub fn i8r_p_fuses(m: u64, n: u64, k: u64) -> bool {
+        (1..=I8R_P_MAX_ROWS).contains(&m) && k == 2048 && n % 64 == 0
+    }
+
+    /// I8-TRUNK-B3/B6 / QW4-W2: family 1 / 5 / 7's producer sites run under i8r for ANY row count
+    /// under `had128` (`i8r_b128`, counter-free per-128 block rotation) and up to 16 rows for `had2048`.
     #[must_use]
     pub fn i8r_f1_ok(&self, m: u64) -> bool {
-        !self.rules.hc.i8r || m <= I8R_FUSE_MAX_ROWS
+        !self.rules.hc.i8r || self.rules.hc.i8r_b128 || m <= I8R_FUSE_MAX_ROWS
     }
 
     /// I8-TRUNK-B3: the rotated int8 out / o projection of the UNROTATED bf16 row `a` -- at <= 16
@@ -2957,6 +3182,25 @@ impl<'d> Emitter<'d> {
     ) -> anyhow::Result<()> {
         let geo_h = self.dims.h;
         if !Self::i8r_fuses(m, n, k) {
+            if Self::i8r_p_fuses(m, n, k) && n == geo_h && self.mix_next.is_some() {
+                let (q, s) = (self.s(m * k)?, self.s(m * (k / 128) * 4)?);
+                let mi = |x: u64| Arg::I(x as i32);
+                self.run(
+                    self.i8r_sym(I8R_ROT_Q8, I8R_ROT_Q8_B128),
+                    [k / 2048, m, 1],
+                    256,
+                    vec![
+                        Arg::P(a),
+                        Arg::P(t.sgo),
+                        Arg::P(q),
+                        Arg::P(s),
+                        Arg::P(0),
+                        mi(k),
+                    ],
+                    Group::Proj,
+                )?;
+                return self.i8r_out_p(q, s, t, c, m, n, k);
+            }
             ensure!(
                 self.mix_next.is_none(),
                 "I8-TRUNK-B3: the mixer-out push at {m} x {n} x {k} has no rotated twin"
@@ -3013,7 +3257,7 @@ impl<'d> Emitter<'d> {
     ) -> anyhow::Result<()> {
         let geo_h = self.dims.h;
         ensure!(
-            Self::i8r_fuses(m, n, k),
+            Self::i8r_p_fuses(m, n, k),
             "I8-TRUNK-B4: the plain int8 out / o cell at {m} x {n} x {k}"
         );
         let mi = |x: u64| Arg::I(x as i32);
@@ -3028,7 +3272,8 @@ impl<'d> Emitter<'d> {
             mi(k),
             mi(n),
         ];
-        let sym = if n == geo_h && self.mix_next.is_some() {
+        let far = n == geo_h && self.mix_next.is_some();
+        if far {
             ensure!(
                 geo_h == 2048,
                 "I8-TRUNK-B4: the push twin is built at H 2,048"
@@ -3038,11 +3283,16 @@ impl<'d> Emitter<'d> {
             args.push(Arg::Blob(ch.blob(red)));
             self.mix_red = Some(red);
             self.ar_mix += 1;
-            "fn164i_far_p8w8_n64_h2048"
-        } else {
-            "fn111i_t8_p8w8_n64_ldc"
+        }
+        let sym = match (m, far) {
+            (1..=16, true) => "fn164i_far_p8w8_n64_h2048",
+            (1..=16, false) => "fn111i_t8_p8w8_n64_ldc",
+            (17..=32, true) => "fn164i_far_p8w8_n64_mt2_h2048",
+            (17..=32, false) => "fn111i_t8_p8w8_n64_mt2_ldc",
+            (_, true) => "fn164i_far_p8w8_n64_mt4_h2048",
+            (_, false) => "fn111i_t8_p8w8_n64_mt4_ldc",
         };
-        self.run(sym, [n / 64, cdiv(m, 16), 1], 128, args, Group::Proj)
+        self.run(sym, [n / 64, 1, 1], 128, args, Group::Proj)
     }
 
     /// FN86b: the W8 GEMM of [`Self::w8_gemm`] on an activation a fused producer already
@@ -3145,21 +3395,25 @@ impl<'d> Emitter<'d> {
         g: Group,
     ) -> anyhow::Result<()> {
         let mi = |x: u64| Arg::I(x as i32);
-        self.run(
-            T8_BGEMM_LDC,
-            [cdiv(n, 64), cdiv(m, 16), 1],
-            128,
-            vec![
-                Arg::P(a),
-                Arg::P(w),
-                Arg::P(c),
-                mi(m),
-                mi(n),
-                mi(k),
-                mi(ldc),
-            ],
-            g,
-        )
+        let args = vec![
+            Arg::P(a),
+            Arg::P(w),
+            Arg::P(c),
+            mi(m),
+            mi(n),
+            mi(k),
+            mi(ldc),
+        ];
+        if self.rules.hc.i8r && m >= 512 && n >= 128 && k % 64 == 0 {
+            return self.run(
+                "fn_t8ip_bgemm_p4w4n2_ldc",
+                [cdiv(m, 64), cdiv(n, 128), 1],
+                128,
+                args,
+                g,
+            );
+        }
+        self.run(T8_BGEMM_LDC, [cdiv(n, 64), cdiv(m, 16), 1], 128, args, g)
     }
 
     /// FN86b: one site of a launch-fusion family -- whether it runs fused (the family is on), and
@@ -3212,7 +3466,7 @@ impl<'d> Emitter<'d> {
         // I8-TRUNK-B3: the rotated iu8 out / o GEMM's push twin (`fn164i_far_rq8w8_n64_m*_h2048`)
         // at <= 16 rows and H 2,048; past them the standalone reduce (B2's chain)
         if self.rules.hc.i8r {
-            return (1..=I8R_FUSE_MAX_ROWS).contains(&m) && geo_h == 2048;
+            return (1..=I8R_P_MAX_ROWS).contains(&m) && geo_h == 2048;
         }
         match m {
             0 => false,
@@ -3265,14 +3519,15 @@ impl<'d> Emitter<'d> {
             // family 4's bf16 suffix on the UNROTATED row (2 launches under the declared 3)
             let mi = |x: u64| Arg::I(x as i32);
             self.i8r_saved += 2;
-            // I8-TRUNK-B7: under had128 the in-staging BN-128 cell (same bytes as B6's rq8bw8 cell)
-            let (sym, bn) = if self.rules.hc.i8r_s128 && n8 % 128 == 0 {
-                (format!("fn86i_t8_rq8gw8_sfx_n128_m{}_ldc", i8r_mr(m)), 128)
+            // I8-TRUNK-B7 + QW4-W8c: under had128, use 4.5 KiB-LDS BN=64 NT ring for MR=16 (4x
+            // occupancy & 64 blocks on N8=4096, bit-exact), else BN=128 in-staging cell.
+            let mr = i8r_mr(m);
+            let (sym, bn) = if self.rules.hc.i8r_s128 && mr == 16 && n8 % 64 == 0 {
+                ("fn86i_t8_rq8gw8_sfx_n64_m16_ldc".to_string(), 64)
+            } else if self.rules.hc.i8r_s128 && n8 % 128 == 0 {
+                (format!("fn86i_t8_rq8gw8_sfx_n128_m{mr}_ldc"), 128)
             } else {
-                (
-                    format!("fn86i_t8_{}_sfx_m{}_ldc", self.i8r_rq(), i8r_mr(m)),
-                    64,
-                )
+                (format!("fn86i_t8_{}_sfx_m{mr}_ldc", self.i8r_rq()), 64)
             };
             return self.run(
                 &sym,
@@ -3452,7 +3707,7 @@ impl<'d> Emitter<'d> {
                     let blocks = (m as u32).div_ceil(16 * d179::MF);
                     p.down.symbol = new;
                     p.down.grid = [p.down.grid[0], blocks, 1];
-                    p.down.threads = 32 * d179::WAVES;
+                    p.down.threads = 32 * d179::waves_for(self.rules.model.lowrank);
                     p.down_counters = blocks;
                 }
             }
@@ -3569,6 +3824,86 @@ impl<'d> Emitter<'d> {
             }
             (None, false) => (self.s(m * geo_w * 2)?, self.s(m * 4 * 2)?),
         };
+        // QW4-W9b + W10b: Single-launch 64-WG fused decode HC Down+Up (`qw4_hc_du_*_h8` for
+        // m in 1..=16 and `qw4_hc_du_m32_*_h8` MF=2 for m in 17..=32) for Qwen4 FP8 HC weights,
+        // `MixOut::Bf16`, no RP/RR prologue. Eliminates 81 launches/step at b=1, b=2, b=4, b=8!
+        let use_hc_du = geo_h == 2048
+            && geo_w == 8192
+            && self.dims.hc_r == 256
+            && hc.w8
+            && !dq_down
+            && !dq_up
+            && out == MixOut::Bf16
+            && (1..=32).contains(&m)
+            && rp.is_none()
+            && pre.is_none()
+            && self.route_form != moe::RouteForm::Shipped
+            && (self.rules.hc.down131 & saber_kernels::flashnext::down131::SPLIT != 0)
+            && (self.rules.hc.k141 & saber_kernels::flashnext::k141::UP != 0)
+            && std::env::var("SABER_QW4_HC_DU").as_deref() != Ok("0");
+        if use_hc_du {
+            let fus_sym = if m <= 16 {
+                match mode {
+                    MixMode::Mix => "qw4_hc_du_mix_h8",
+                    MixMode::Expand => "qw4_hc_du_expand_h8",
+                    MixMode::Combine => "qw4_hc_du_combine_h8",
+                    MixMode::Final => "qw4_hc_du_final_h8",
+                }
+            } else {
+                match mode {
+                    MixMode::Mix => "qw4_hc_du_m32_mix_h8",
+                    MixMode::Expand => "qw4_hc_du_m32_expand_h8",
+                    MixMode::Combine => "qw4_hc_du_m32_combine_h8",
+                    MixMode::Final => "qw4_hc_du_m32_final_h8",
+                }
+            };
+            if self.d.get(fus_sym).is_ok() {
+                let xnorm_rows = if m <= 16 { 16u64 } else { 32u64 };
+                let part_f = self.s(4 * m * 272 * 4)?;
+                let bar_f = if self.hc_bar != 0 {
+                    self.hc_bar
+                } else {
+                    self.z(8)?
+                };
+                let xnorm_f = self.s(4 * xnorm_rows * geo_h * 2)?;
+                let bi_f = self.s(m * geo_h * 2)?;
+                self.down131_n[0] += 1;
+                let _ = self.k141_site(saber_kernels::flashnext::k141::UP);
+                self.hc_du_saved += 1;
+                let fin = mode == MixMode::Final;
+                self.run(
+                    fus_sym,
+                    [64, 1, 1],
+                    256,
+                    vec![
+                        Arg::P(src),
+                        Arg::P(blk.unwrap_or(src)),
+                        Arg::P(inj.unwrap_or(injo)),
+                        Arg::P(hid),
+                        Arg::P(hc.w),
+                        Arg::P(hc.wdown),
+                        Arg::P(if fin { 0 } else { hc.winj }),
+                        Arg::P(hc.wup),
+                        Arg::P(part_f),
+                        Arg::P(bar_f),
+                        Arg::P(xnorm_f),
+                        Arg::P(injo),
+                        Arg::P(bi_f),
+                        Arg::I(m as i32),
+                        Arg::F(EPS),
+                    ],
+                    Group::Hc,
+                )?;
+                let hid = if mode == MixMode::Mix { src } else { hid };
+                return Ok(MixOutBufs {
+                    hid,
+                    injo,
+                    bi: bi_f,
+                    q8: 0,
+                    scale: 0,
+                });
+            }
+        }
         let part = self.s(p.part_bytes)?;
         let rr = match pre {
             Some(x) => x.rr,
@@ -3714,6 +4049,218 @@ impl<'d> Emitter<'d> {
         })
     }
 
+    /// QW4-W10c: sliced prefill HC Combine mix overlapped with zero-CU hardware SDMA WHT6
+    /// AllReduce (`sdma`). Dequantizes `wdown` and `wup` once, then for each slice `k` runs
+    /// `qw4_ar_sdma_wht6_unpack_add(k)` + `fn179_down(k)` + `p4s_up(k)` while `ar_stream` pushes
+    /// subsequent slices across PCIe 5.0 via hardware SDMA (`27 GB/s/dir`, 0 CUs) and keeps
+    /// per-slice `hid`/`lora`/`rr` hot inside the 64 MiB Infinity Cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_sdma(
+        &mut self,
+        hc: &HcW,
+        mode: MixMode,
+        out: MixOut,
+        m: u64,
+        src: u64,
+        inj: Option<u64>,
+        carry: bool,
+        sdma: SdmaPend,
+    ) -> anyhow::Result<MixOutBufs> {
+        let (geo_h, geo_w) = (self.dims.h, self.dims.w);
+        let k_slices = u64::from(sdma.slices);
+        let sm = sdma.sm;
+        let sm_max = sm.max(m - (k_slices - 1) * sm);
+        let mut p = self
+            .rules
+            .mix_plan_at(mode, out, self.rm(m) as u32, m as u32)?;
+        if self.route_form == moe::RouteForm::Shipped {
+            p.down.symbol = hc_dpp_control(&p.down.symbol);
+            p.up.symbol = hc_dpp_control(&p.up.symbol);
+        }
+        let (dq_down, dq_up) = if hc.w8 {
+            self.hc8_dequant_route(&mut p, m, true)
+        } else {
+            (false, false)
+        };
+        // Fast sliced path requires dq_down + dq_up (fn179_down + p4s_up) with 64-row y-blocks.
+        let m_blocks = (m as u32).div_ceil(64);
+        let can_slice = mode == MixMode::Combine
+            && hc.w8
+            && dq_down
+            && dq_up
+            && sm % 64 == 0
+            && sm > 0
+            && p.down.grid[1] == m_blocks
+            && p.up.grid[1] == m_blocks;
+        if !can_slice {
+            // Safe fallback: unpack all slices first, then run standard `mix`.
+            self.sdma_added += k_slices as i32;
+            for k in 0..k_slices {
+                let row0 = k * sm;
+                let sm_k = if k + 1 == k_slices { m - row0 } else { sm };
+                let byte_off_k = row0 * 1600;
+                self.run(
+                    "qw4_ar_sdma_wht6_unpack_add",
+                    [sm_k.min(64), 1, 1],
+                    256,
+                    vec![
+                        Arg::P(sdma.my_scr_slot + byte_off_k),
+                        Arg::P(sdma.loc_base + byte_off_k),
+                        Arg::P(sdma.out_base + row0 * geo_h * 2),
+                        Arg::P(sdma.my_ready + k * 4),
+                        Arg::P(sdma.peer_ack + k * 4),
+                        Arg::P(sdma.arr_cnt + k * 4),
+                        Arg::I((sm_k * 32) as i32),
+                        Arg::I(sm_k as i32),
+                        Arg::L((sm_k * 1536) as i64),
+                        Arg::I(sdma.seq as i32),
+                    ],
+                    Group::Ar,
+                )?;
+            }
+            return self.mix(
+                hc,
+                mode,
+                out,
+                m,
+                src,
+                Some(sdma.out_base),
+                inj,
+                carry,
+                None,
+            );
+        }
+        let (hid, injo) = if carry {
+            let slot = (self.layer.max(0) as usize) % 2;
+            (
+                self.arena.carry[slot].take(m * geo_w * 2)?,
+                self.arena.carry[slot].take(m * 4 * 2)?,
+            )
+        } else {
+            (self.s(m * geo_w * 2)?, self.s(m * 4 * 2)?)
+        };
+        let bi = self.s(m * geo_h * 2)?;
+        let (q8, scale, amax, cntb) = if out == MixOut::Bf16 {
+            (0, 0, 0, 0)
+        } else {
+            (
+                self.s(p.q8_bytes)?,
+                self.s(m * 4)?,
+                self.s(p.amax_bytes)?,
+                self.z(u64::from(p.up_counters) * 4)?,
+            )
+        };
+        // Per-slice scratch reused across slices (stays hot inside 64 MiB Infinity Cache!).
+        // Both `cnta` (fn179_down line 491) and `cntb` (p4s_up line 708) self-reset to 0 after
+        // every launch, so allocating each ONCE matches `mix()`'s exact `arena.zero` budget!
+        let part = self.s(p.part_bytes)?;
+        let rr = self.s(sm_max * 4 * 4)?;
+        let cnta = self.z(u64::from(p.down_counters) * 4)?;
+        let lora = self.s(sm_max * self.dims.hc_r * 2)?;
+        // Dequantize wdown and wup ONCE while slice 0 is in flight over SDMA!
+        let r_dim = self.dims.hc_r as usize;
+        let wdown = self.hc8_dequant(
+            hc.wdown,
+            r_dim as u32,
+            geo_w as u32,
+            super::hc8::group(geo_w as usize) as u32,
+        )?;
+        let wup = self.hc8_dequant(
+            hc.wup,
+            geo_w as u32,
+            r_dim as u32,
+            super::hc8::group(r_dim) as u32,
+        )?;
+        let dsym = p.down.symbol.clone();
+        let usym = p.up.symbol.clone();
+        self.sdma_added += 3 * k_slices as i32 - 2;
+        let inj_base = inj.unwrap_or(injo);
+        for k in 0..k_slices {
+            let row0 = k * sm;
+            let sm_k = if k + 1 == k_slices { m - row0 } else { sm };
+            let byte_off_k = row0 * 1600;
+            let blk_k = sdma.out_base + row0 * geo_h * 2;
+            self.run(
+                "qw4_ar_sdma_wht6_unpack_add",
+                [sm_k.min(64), 1, 1],
+                256,
+                vec![
+                    Arg::P(sdma.my_scr_slot + byte_off_k),
+                    Arg::P(sdma.loc_base + byte_off_k),
+                    Arg::P(blk_k),
+                    Arg::P(sdma.my_ready + k * 4),
+                    Arg::P(sdma.peer_ack + k * 4),
+                    Arg::P(sdma.arr_cnt + k * 4),
+                    Arg::I((sm_k * 32) as i32),
+                    Arg::I(sm_k as i32),
+                    Arg::L((sm_k * 1536) as i64),
+                    Arg::I(sdma.seq as i32),
+                ],
+                Group::Ar,
+            )?;
+            let blocks_k = (sm_k as u32).div_ceil(64);
+            let hid_k = hid + row0 * geo_w * 2;
+            self.run(
+                &dsym,
+                [
+                    u64::from(p.down.grid[0]),
+                    u64::from(blocks_k),
+                    u64::from(p.down.grid[2]),
+                ],
+                u64::from(p.down.threads),
+                vec![
+                    Arg::P(src + row0 * geo_w * 2),
+                    Arg::P(blk_k),
+                    Arg::P(inj_base + row0 * 4 * 2),
+                    Arg::P(hid_k),
+                    Arg::P(hc.w),
+                    Arg::P(wdown),
+                    Arg::P(hc.winj),
+                    Arg::P(part),
+                    Arg::P(rr),
+                    Arg::P(cnta),
+                    Arg::P(lora),
+                    Arg::P(injo + row0 * 4 * 2),
+                    Arg::I(sm_k as i32),
+                    Arg::I(p.sps as i32),
+                    Arg::F(EPS),
+                ],
+                Group::Hc,
+            )?;
+            self.run(
+                &usym,
+                [
+                    u64::from(p.up.grid[0]),
+                    u64::from(blocks_k),
+                    u64::from(p.up.grid[2]),
+                ],
+                u64::from(p.up.threads),
+                vec![
+                    Arg::P(hid_k),
+                    Arg::P(rr),
+                    Arg::P(hc.w),
+                    Arg::P(lora),
+                    Arg::P(wup),
+                    Arg::P(bi + row0 * geo_h * 2),
+                    Arg::P(if out == MixOut::Bf16 { 0 } else { q8 + row0 * geo_h }),
+                    Arg::P(if out == MixOut::Bf16 { 0 } else { scale + row0 * 4 }),
+                    Arg::P(amax),
+                    Arg::P(cntb),
+                    Arg::P(0),
+                    Arg::I(sm_k as i32),
+                ],
+                Group::Hc,
+            )?;
+        }
+        Ok(MixOutBufs {
+            hid,
+            injo,
+            bi,
+            q8,
+            scale,
+        })
+    }
+
     /// The materialized residual (capture only): `bf16(res + blk * 2 sigmoid(inj / 4))`.
     pub fn materialize(&mut self, p: &Pending, m: u64, out: u64) -> anyhow::Result<()> {
         let geo_w = self.dims.w;
@@ -3804,6 +4351,7 @@ impl<'d> Emitter<'d> {
             gn
         };
         let f5 = cc.decode
+            && cc.tree.is_none()
             && self.t8_cur.is_some()
             && self.rules.kernels.gdn_norm_bf16_sigmoid
                 == saber_kernels::flashnext::fuse86::GDN_NORM
@@ -3813,10 +4361,21 @@ impl<'d> Emitter<'d> {
             // I8-TRUNK-B4: only the FUSED update has the rotated-int8 twin; past FUSED_MAX_ITEMS
             // (the recurrent body) the arm leaves the row to family 1's twin
             && !(self.rules.hc.i8r
-                && Self::i8r_fuses(m, geo_h, dm.zn)
+                && Self::i8r_p_fuses(m, geo_h, dm.zn)
                 && self.rm(m) * hv > FUSED_MAX_ITEMS)
             && self.fuse86_site(saber_kernels::flashnext::fuse86::F5);
-        let f5bufs = if f5 {
+        let tree_nr8b = cc.decode
+            && cc.tree.is_some()
+            && self.t8_cur.is_some()
+            && self.rules.hc.i8r
+            && self.rules.hc.i8r_b128
+            && Self::i8r_p_fuses(m, geo_h, dm.zn)
+            && self.rules.kernels.gdn_norm_bf16_sigmoid
+                == saber_kernels::flashnext::fuse86::GDN_NORM
+            && self.fuse86 & saber_kernels::flashnext::fuse86::F1 != 0
+            && self.i8r_f1_ok(m)
+            && self.fuse86_site(saber_kernels::flashnext::fuse86::F5);
+        let f5bufs = if f5 || tree_nr8b {
             ensure!(
                 dm.zn == hv * 128,
                 "family 5: the norm's N {} is the update's {hv} heads x 128",
@@ -3905,19 +4464,30 @@ impl<'d> Emitter<'d> {
             )?;
             let h0 = st.h[(cc.chunk % 2) as usize];
             let ht = st.h[((cc.chunk + 1) % 2) as usize];
+            let (scan_sym, scan_bv) = if self.ctl == Ctl::CertifiedScan {
+                ensure!(
+                    !self.state_f32,
+                    "the certified-scan control runs the f16 state"
+                );
+                ("saber_gdn_chunk_scan_f16s_k128_v128_c64", 2)
+            } else if hv <= 16 {
+                // QW4-W2: 32-wide V quarters -> 4 * hv = 64 WGs on 64-CU gfx1201 (100% CU util, bit-exact).
+                (
+                    if self.state_f32 {
+                        "fn_gdn_chunk_scan_xg_k128_v32_c64"
+                    } else {
+                        "fn_gdn_chunk_scan_xg_f16s_k128_v32_c64"
+                    },
+                    4,
+                )
+            } else if self.state_f32 {
+                ("fn_gdn_chunk_scan_xg_k128_v128_c64", 2)
+            } else {
+                ("fn_gdn_chunk_scan_xg_f16s_k128_v128_c64", 2)
+            };
             self.run(
-                if self.ctl == Ctl::CertifiedScan {
-                    ensure!(
-                        !self.state_f32,
-                        "the certified-scan control runs the f16 state"
-                    );
-                    "saber_gdn_chunk_scan_f16s_k128_v128_c64"
-                } else if self.state_f32 {
-                    "fn_gdn_chunk_scan_xg_k128_v128_c64"
-                } else {
-                    "fn_gdn_chunk_scan_xg_f16s_k128_v128_c64"
-                },
-                [2, hv, 1],
+                scan_sym,
+                [scan_bv, hv, 1],
                 256,
                 vec![
                     Arg::P(q),
@@ -3971,12 +4541,14 @@ impl<'d> Emitter<'d> {
                     "family 1: the norm's N {} in 128 groups of <= 5 x 256 lanes",
                     dm.zn
                 );
-                let f1_r8 = self.rules.hc.i8r && Self::i8r_fuses(m, geo_h, dm.zn);
+                let f1_r8 = self.rules.hc.i8r
+                    && (Self::i8r_p_fuses(m, geo_h, dm.zn)
+                        || (self.rules.hc.i8r_b128 && dm.zn == 2048));
                 let (out, q8, s8) = match f5bufs {
                     // FN86c family 5: the update's tail wrote nrm, q8, s8
                     Some((_, out, q8, s8)) => (out, q8, s8),
                     None if f1_r8 => {
-                        // I8-TRUNK-B4: family 1's twin writes the rotated int8 row into q8 / s8
+                        // I8-TRUNK-B4 / QW4-W2: family 1's twin writes the rotated int8 row into q8 / s8
                         let out = self.s(m * geo_h * 2)?;
                         let (q8, s8) = (self.s(m * dm.zn)?, self.s(m * (dm.zn / 128) * 4)?);
                         self.run(
@@ -4023,8 +4595,13 @@ impl<'d> Emitter<'d> {
                     }
                 };
                 if f1_r8 {
-                    // I8-TRUNK-B4: family 5's / family 1's twin wrote the rotated int8 row into q8 / s8
-                    self.i8r_out_p(q8, s8, &t, out, m, geo_h, dm.zn)?;
+                    if Self::i8r_p_fuses(m, geo_h, dm.zn) {
+                        // I8-TRUNK-B4: family 5's / family 1's twin wrote the rotated int8 row into q8 / s8
+                        self.i8r_out_p(q8, s8, &t, out, m, geo_h, dm.zn)?;
+                    } else {
+                        // QW4-W2: prefill m > 64 -> multi-row iu8 GEMM directly on q8 / s8 (zero extra rot!)
+                        self.i8r_gemm_q(q8, s8, t.wo, t.so, out, m, geo_h, dm.zn, geo_h, Group::Proj)?;
+                    }
                 } else if self.rules.hc.i8r {
                     // I8-TRUNK-B3: the producer's bf16 row, rotated in the GEMM's prologue
                     let _ = (q8, s8);
@@ -4134,6 +4711,105 @@ impl<'d> Emitter<'d> {
         // FN16: the snapshot table's stride (every snapshot of a sequence; == w when pw == w)
         let sstride = u64::from(cc.pw.max(cc.w).max(1));
         ensure!(stl <= csl, "a width-{w} window over a conv state of {csl}");
+        if let Some(tr) = cc.tree {
+            ensure!(
+                nseq == 1 && w == u64::from(tr.rows),
+                "tree GDN decode: nseq {nseq} w {w} rows {}",
+                tr.rows
+            );
+            let gdn_l = (0..self.layer as u32)
+                .filter(|&x| super::plan::kind(x) != saber_model::qwen4_exp::LayerKind::Qsa)
+                .count() as u64;
+            // QW4-W4b: parallel-row tree conv (4 waves/unit x 32 WGs = 8x higher CU util).
+            self.run(
+                "qw4_gdn_conv_tree_w4_h128_p4",
+                [1, 2 * hk + hv, 1],
+                128,
+                vec![
+                    Arg::P(o),
+                    l(gn),
+                    Arg::P(conv),
+                    Arg::P(0),
+                    Arg::P(st.cst),
+                    l(self.conv_slot * dm.conv),
+                    l(csl),
+                    l(1),
+                    i(stl),
+                    Arg::P(cc.cidx),
+                    l(1),
+                    Arg::P(tr.hsrc),
+                    Arg::P(tr.tsrc),
+                    Arg::P(q),
+                    Arg::P(k),
+                    Arg::P(v),
+                    Arg::P(cc.cu),
+                    i(hv),
+                    i(hk),
+                    i(w),
+                ],
+                Group::Core,
+            )?;
+            let ts_head = saber_engine::spec_tree::tree_record_bytes(16) / 4;
+            let ts_seq = hv * ts_head;
+            let ts_out = tr.gdn_ts_base + gdn_l * tr.gdn_ts_stride;
+            let mut args = vec![
+                Arg::P(q),
+                Arg::P(k),
+                Arg::P(v),
+                Arg::P(o + 2 * a_off),
+                Arg::P(o + 2 * b_off),
+                l(gn),
+                Arg::P(alog),
+                Arg::P(dtb),
+                Arg::P(st.h[0]),
+                l(hv * 128 * 128),
+                l(128 * 128),
+                Arg::P(tr.slot_in),
+                Arg::P(core),
+                Arg::P(cc.cu),
+                Arg::P(tr.anc),
+                Arg::P(0),
+                Arg::P(ts_out),
+                l(ts_seq),
+                l(ts_head),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::F(EPS),
+                Arg::I(0),
+                i(hv),
+                i(hk),
+                Arg::F(scale),
+                Arg::F(20.0),
+            ];
+            if let Some(t) = nq {
+                let (sg, _) = t.i8.context("tree16_nr8b needs i8sg")?;
+                args.extend([
+                    Arg::P(t.z),
+                    l(t.zs),
+                    Arg::P(t.nw),
+                    Arg::P(t.nrm),
+                    Arg::P(t.q8),
+                    Arg::P(t.s8),
+                    Arg::F(EPS),
+                    Arg::P(sg),
+                ]);
+                return self.run(
+                    "qw4_gdn_tree16_nr8b_f16s_k128_v128_ab1_vs1_adv0",
+                    [1, hv, 1],
+                    256,
+                    args,
+                    Group::Core,
+                );
+            }
+            return self.run(
+                "p27_gdn_tree16_f16s_k128_v128_ab1_norm0_vs1_adv0",
+                [1, hv, 1],
+                256,
+                args,
+                Group::Core,
+            );
+        }
         // FN24: the decode FORM is the class rows' (SPEC 0's `nseq` in a width-1-class verify: the
         // fused update at b1 -- it work-loops sequences x heads and runs any window, as the pair
         // does), and a width-1-class window carries the state at f16 between its rows (the `fc`
@@ -4360,23 +5036,27 @@ impl<'d> Emitter<'d> {
         let l = |x: u64| Arg::L(x as i64);
         // ATTN-OPT-3 family 6: at a TARGET decode / verify step the norm + rope, the indexer and the
         // KV / ring append as ONE launch (byte-equal to the three below); prefill chunks, the drafter
-        // and verify widths past F6_MAX_W keep the chain
+        // and verify widths past `f6_max_w()` (`ring() - 3`: Flash-Next 5, Qwen4 9) keep the chain
         {
             use saber_kernels::flashnext::fuse86 as f86;
             if cc.decode
+                && cc.tree.is_none()
                 && self.t8_cur.is_some()
                 && !self.glue_v1
-                && cc.w.max(1) <= f86::F6_MAX_W
+                && cc.w.max(1) <= f6_max_w()
                 && self.fuse86_site_n(f86::F6, f86::F6_SAVED)
             {
                 let q_out = self.s(m * 4 * 128 * 2)?;
                 let (kv_bt, kv_slot, _, _) = self.kv_binds(cc, m)?;
-                let (sym, ks, vs) = if self.kv8_here() {
+                let (sym, ks, vs) = if self.kv_i8_here() {
+                    (f86::F6_FRONT_I8, 1.0, 1.0)
+                } else if self.kv8_here() {
                     let (ks, vs) = self.kv_append_scales();
                     (f86::F6_FRONT_FP8, ks, vs)
                 } else {
                     (f86::F6_FRONT_BF16, 1.0, 1.0)
                 };
+                let kv_hs = self.kv_head_stride_elems();
                 self.run(
                     sym,
                     [
@@ -4421,9 +5101,9 @@ impl<'d> Emitter<'d> {
                         l(qn),
                         Arg::P(st.kv),
                         Arg::P(kv_slot),
-                        l(nkv * 16 * 512),
+                        l(nkv * kv_hs),
                         l(512),
-                        l(16 * 512),
+                        l(kv_hs),
                         Arg::P(qk + 2 * (dm.idx_off + 512)),
                         l(qn),
                         Arg::P(cc.rslot),
@@ -4464,48 +5144,92 @@ impl<'d> Emitter<'d> {
             ],
             Group::Core,
         )?;
-        let q_out = self.s(m * 4 * 128 * 2)?;
-        // FN21 (switched by FN24): byte-identical to `fn_idx_q_compress_h128`, same kernargs, four
-        // rows a 256-thread workgroup
-        let (isym, igrid, ithr) = if self.glue_v1 {
-            ("fn_idx_q_compress_h128", m, 160)
+        let q_out = if cc.tree.is_some() {
+            if self.qsa_sparse(cc) {
+                // QW4-W9: sparse-QSA tree verify computes indexer Q at each tree node's true depth
+                // position (`pos3`) without mutating `ring`/`comp` (`qw4_tree_qsa_commit` commits
+                // the accepted path after verification).
+                let q_out = self.s(m * 4 * 128 * 2)?;
+                self.run(
+                    "qw4_tree_idx_q",
+                    [m, 1, 1],
+                    128,
+                    vec![
+                        Arg::P(qk + 2 * dm.idx_off),
+                        l(qn),
+                        Arg::P(iqw),
+                        Arg::P(cc.cs),
+                        Arg::P(cc.pos3),
+                        Arg::P(q_out),
+                        i(m),
+                        Arg::I(11),
+                        Arg::I(10),
+                    ],
+                    Group::Core,
+                )?;
+                q_out
+            } else {
+                // QW4-W4: dense band (`ctx + W <= 2048`), indexer query unused.
+                0
+            }
         } else {
-            (
-                saber_kernels::fn6::IDX_Q_COMPRESS_V2,
-                cdiv(m, u64::from(saber_kernels::fn6::IDX_Q_COMPRESS_V2_ROWS)),
-                256,
-            )
+            let q_out = self.s(m * 4 * 128 * 2)?;
+            // FN21 (switched by FN24): byte-identical to `fn_idx_q_compress_h128`, same kernargs, four
+            // rows a 256-thread workgroup
+            let (isym, igrid, ithr) = if self.glue_v1 {
+                ("fn_idx_q_compress_h128", m, 160)
+            } else {
+                (
+                    saber_kernels::fn6::IDX_Q_COMPRESS_V2,
+                    cdiv(m, u64::from(saber_kernels::fn6::IDX_Q_COMPRESS_V2_ROWS)),
+                    256,
+                )
+            };
+            self.run(
+                isym,
+                [igrid, 1, 1],
+                ithr,
+                vec![
+                    Arg::P(qk + 2 * dm.idx_off),
+                    l(qn),
+                    Arg::P(iqw),
+                    Arg::P(ikw),
+                    Arg::P(cc.cs),
+                    Arg::P(cc.pos3),
+                    Arg::P(cc.zeros),
+                    Arg::P(cc.pos),
+                    Arg::P(cc.seq_row0),
+                    Arg::P(cc.p0v),
+                    Arg::P(cc.ring_row0),
+                    Arg::P(st.ring),
+                    Arg::P(st.ringp),
+                    i(ring()),
+                    Arg::P(cc.bt),
+                    i(u64::from(cc.bt_nb)),
+                    Arg::P(q_out),
+                    Arg::P(st.comp),
+                    i(m),
+                    Arg::I(11),
+                    Arg::I(10),
+                ],
+                Group::Core,
+            )?;
+            q_out
         };
-        self.run(
-            isym,
-            [igrid, 1, 1],
-            ithr,
-            vec![
-                Arg::P(qk + 2 * dm.idx_off),
-                l(qn),
-                Arg::P(iqw),
-                Arg::P(ikw),
-                Arg::P(cc.cs),
-                Arg::P(cc.pos3),
-                Arg::P(cc.zeros),
-                Arg::P(cc.pos),
-                Arg::P(cc.seq_row0),
-                Arg::P(cc.p0v),
-                Arg::P(cc.ring_row0),
-                Arg::P(st.ring),
-                Arg::P(st.ringp),
-                i(ring()),
-                Arg::P(cc.bt),
-                i(u64::from(cc.bt_nb)),
-                Arg::P(q_out),
-                Arg::P(st.comp),
-                i(m),
-                Arg::I(11),
-                Arg::I(10),
-            ],
-            Group::Core,
-        )?;
         let (kv_bt, kv_slot, _, _) = self.kv_binds(cc, m)?;
+        let kv_hs = self.kv_head_stride_elems();
+        let (ring_dst, ringp_dst, rslot_dst) = if let Some(tr) = cc.tree {
+            let qsa_l = (0..self.layer as u32)
+                .filter(|&x| super::plan::kind(x) == saber_model::qwen4_exp::LayerKind::Qsa)
+                .count() as u64;
+            (
+                tr.qsa_ikey_base + qsa_l * tr.qsa_ikey_stride,
+                tr.qsa_ikey_pos_base + qsa_l * tr.qsa_ikey_pos_stride,
+                tr.rslot_seq,
+            )
+        } else {
+            (st.ring, st.ringp, cc.rslot)
+        };
         let mut app = vec![
             Arg::P(ko),
             l(nkv * HD),
@@ -4513,21 +5237,25 @@ impl<'d> Emitter<'d> {
             l(qn),
             Arg::P(st.kv),
             Arg::P(kv_slot),
-            l(nkv * 16 * 512),
+            l(nkv * kv_hs),
             l(512),
-            l(16 * 512),
+            l(kv_hs),
             Arg::P(qk + 2 * (dm.idx_off + 512)),
             l(qn),
-            Arg::P(st.ring),
-            Arg::P(st.ringp),
-            Arg::P(cc.rslot),
+            Arg::P(ring_dst),
+            Arg::P(ringp_dst),
+            Arg::P(rslot_dst),
             Arg::P(cc.pos3),
             i(m),
         ];
         // FN68: the e4m3 append at one per-tensor scale for K and for V; FN68b: the layer's
         // calibrated (K, V) scale of this rank's head (1.0 = FN68's law, `--fn-kv-scales unit`),
-        // the attention reading it back through the descale pointers (`kv_desc_ptrs`)
-        let asym = if self.kv8_here() {
+        // the attention reading it back through the descale pointers (`kv_desc_ptrs`); INT8 computes
+        // online per-64-dim scales in-kernel and stores them inline in the 8,704 B page.
+        let asym = if self.kv_i8_here() {
+            app.extend([Arg::F(1.0), Arg::F(1.0)]);
+            "fn_kv_append_ring_h256_i8"
+        } else if self.kv8_here() {
             // FN68b: the layer's calibrated scales (1.0 under `--fn-kv-scales unit`)
             let (ks, vs) = self.kv_append_scales();
             app.extend([Arg::F(ks), Arg::F(vs)]);
@@ -4572,8 +5300,9 @@ impl<'d> Emitter<'d> {
                 blob.extend_from_slice(&(v as i32).to_le_bytes());
             }
             blob.extend_from_slice(&[0u8; 4]);
-            blob.extend_from_slice(&((nkv * 16 * 512) as i64).to_le_bytes());
-            blob.extend_from_slice(&((16 * 512) as i64).to_le_bytes());
+            let kv_hs = self.kv_head_stride_elems();
+            blob.extend_from_slice(&((nkv * kv_hs) as i64).to_le_bytes());
+            blob.extend_from_slice(&(kv_hs as i64).to_le_bytes());
             blob.extend_from_slice(&(1.0f32 / 16.0).to_le_bytes());
             blob.extend_from_slice(&0i32.to_le_bytes());
             blob.extend_from_slice(&(ctx as i32).to_le_bytes());
@@ -4597,9 +5326,12 @@ impl<'d> Emitter<'d> {
         let gated = self.s(m * nq * HD * 2)?;
         // FN86b family 1 (the QSA half): the gate + the W8 o_proj's act quant as ONE launch (the
         // gated core still stored; the arena takes gated, out, q, s in the chain's order)
+        let qsa_f1_ok = !self.rules.hc.i8r
+            || m <= I8R_FUSE_MAX_ROWS
+            || self.rules.hc.i8r_b128;
         let fused_out = match self.t8_cur.filter(|_| {
             self.rules.kernels.attn_gate_bf16 == saber_kernels::flashnext::fuse86::ATTN_GATE
-                && self.i8r_f1_ok(m)
+                && qsa_f1_ok
         }) {
             Some(t) if self.fuse86_site(saber_kernels::flashnext::fuse86::F1) => {
                 let n = nq * HD;
@@ -4610,10 +5342,11 @@ impl<'d> Emitter<'d> {
                 let out = self.s(m * geo_h * 2)?;
                 let (q8, s8) = (self.s(m * n)?, self.s(m * (n / 128) * 4)?);
                 let mut f7_r8 = false;
+                let mut f1_qsa_r8b = false;
                 if let Some((blob, sp)) = self.f7_pending.take() {
                     // ATTN-OPT-3 family 7: the decode attention's combine + this gate + quant
                     // (I8-TRUNK-B4: the twin writing the o_proj's rotated int8 row instead)
-                    f7_r8 = self.rules.hc.i8r && Self::i8r_fuses(m, geo_h, n);
+                    f7_r8 = self.rules.hc.i8r && Self::i8r_p_fuses(m, geo_h, n);
                     self.next_shared = (sp * 4) as u32;
                     let mut args = vec![
                         Arg::Blob(blob),
@@ -4641,6 +5374,26 @@ impl<'d> Emitter<'d> {
                         args,
                         Group::Core,
                     )?;
+                } else if self.rules.hc.i8r && self.rules.hc.i8r_b128 {
+                    // QW4-W2: fused attention gate + had_128 sign/FWHT/int8 quant for arbitrary m
+                    f1_qsa_r8b = true;
+                    self.run(
+                        I8R_F1_QSA_B128,
+                        [m, 1, 1],
+                        256,
+                        vec![
+                            Arg::P(core),
+                            Arg::P(qk),
+                            Arg::P(gated),
+                            Arg::P(q8),
+                            Arg::P(s8),
+                            i(n),
+                            i(HD),
+                            i(qn),
+                            Arg::P(t.sgo),
+                        ],
+                        Group::Core,
+                    )?;
                 } else {
                     self.run(
                         saber_kernels::flashnext::fuse86::ATTN_GATE_Q8,
@@ -4659,9 +5412,14 @@ impl<'d> Emitter<'d> {
                         Group::Core,
                     )?;
                 }
-                if f7_r8 {
-                    // I8-TRUNK-B4: family 7's twin wrote the rotated int8 row into q8 / s8
-                    self.i8r_out_p(q8, s8, &t, out, m, geo_h, n)?;
+                if f7_r8 || f1_qsa_r8b {
+                    if Self::i8r_p_fuses(m, geo_h, n) {
+                        // I8-TRUNK-B4: family 7 / family 1 twin wrote the rotated int8 row into q8 / s8
+                        self.i8r_out_p(q8, s8, &t, out, m, geo_h, n)?;
+                    } else {
+                        // QW4-W2: prefill m > 64 -> multi-row iu8 GEMM directly on q8 / s8
+                        self.i8r_gemm_q(q8, s8, t.wo, t.so, out, m, geo_h, n, geo_h, Group::Proj)?;
+                    }
                 } else if self.rules.hc.i8r {
                     // I8-TRUNK-B3: the gate's bf16 row, rotated in the GEMM's prologue
                     let _ = (q8, s8);
@@ -4732,7 +5490,7 @@ impl<'d> Emitter<'d> {
                 ("qk", qk, m * qn * 2),
                 ("qo", qo, m * nq * HD * 2),
                 ("ko", ko, m * nkv * HD * 2),
-                ("kv", st.kv, nb * nkv * 16 * 512 * self.kv_eb()),
+                ("kv", st.kv, nb * nkv * self.kv_page_bytes()),
                 ("core", core, m * nq * HD * 2),
                 ("gated", gated, m * nq * HD * 2),
                 ("out", out, m * geo_h * 2),
@@ -4812,25 +5570,31 @@ impl<'d> Emitter<'d> {
         // QW4-WP1c: a CTA past 32 rows (GQA 8's 48) runs the 64-row union: `who` / `kmask` u64
         // row masks and the 64-row kbits plane (`qw4::kbits_rows`) -- 8 bytes where 32 rows take 4
         let mw = u64::from(saber_kernels::qw4::kbits_rows(rcta as u32)) / 8;
-        let who = self.z(ncta * ws * mw)?;
-        let kslot = self.s(ncta * ks * 4)?;
-        let kmask = self.s(ncta * ks * mw)?;
-        let kbits = self.s(ncta * ks * mw)?;
-        let nkeys = self.s(ncta * 4)?;
-        let (kv_bt, _, _, _) = self.kv_binds(cc, m)?;
         // FN128 (`--fn-sel128`): a decode-form step whose CTAs hold <= 8 rows runs the added
-        // `flashnext_qsa128` symbols (each byte-equal to its parent by the card-1 oracle); prefill
-        // and wider CTAs keep the parents
+        // `flashnext_qsa128` symbols (each byte-equal to its parent by the card-1 oracle);
+        // QW4-W8a: decode CTAs up to 16 rows and ctx <= 65536 (ss <= 16384) run the bit-exact LDS
+        // bitmap union `fn128_qsa_union_bm` (2.6x-7.9x faster, no `who` memset), and decode score
+        // uses `fn128_qsa_score_wmma_r32_g128` (beats both scalar and g512 on single-row-tile decode).
         use saber_kernels::flashnext::sel128 as s128;
         let small = cc.decode && rcta <= u64::from(s128::MAX_ROWS) && rt <= 8;
         let on = |bit: u32| small && self.rules.hc.sel128 & bit != 0;
-        let (score_sym, score_thr) = if on(s128::SCORE) {
-            (s128::SCORE_SYMBOL, u64::from(s128::SCORE_THREADS))
+        let (score_sym, score_thr, score_gspan) = if on(s128::SCORE) {
+            (
+                s128::SCORE_SYMBOL,
+                u64::from(s128::SCORE_THREADS),
+                u64::from(q19::SCORE_TILE_GROUPS),
+            )
+        } else if self.rules.hc.sel128 != 0 {
+            if !cc.decode && ss > 1024 {
+                ("fn128_qsa_score_wmma_r32_g512", 256, 512)
+            } else {
+                ("fn128_qsa_score_wmma_r32_g128", 256, 128)
+            }
         } else {
-            (q19::SCORE_SYMBOL, 256)
+            (q19::SCORE_SYMBOL, 256, u64::from(q19::SCORE_TILE_GROUPS))
         };
-        let topk_new = if on(s128::TOPK) {
-            s128::topk_cell(ss)
+        let topk_new = if self.rules.hc.sel128 & s128::TOPK != 0 {
+            s128::topk_cell_h8(ss)
         } else {
             None
         };
@@ -4838,7 +5602,13 @@ impl<'d> Emitter<'d> {
             Some((s, nt)) => (s, u64::from(nt)),
             None => (q19::TOPK_SYMBOL, 256),
         };
-        let (union_sym, union_thr) = if on(s128::UNION) {
+        let (union_sym, union_thr) = if cc.decode
+            && rcta <= u64::from(s128::UNION_BM_MAX_ROWS)
+            && ss <= s128::UNION_BM_MAX_GROUPS
+            && self.rules.hc.sel128 & s128::UNION != 0
+        {
+            (s128::UNION_BM_SYMBOL, u64::from(s128::UNION_BM_THREADS))
+        } else if on(s128::UNION) {
             (s128::UNION_SYMBOL, u64::from(s128::UNION_THREADS))
         } else if rcta > u64::from(q19::PREFILL_CTA_ROWS) {
             // QW4-WP1c: the 64-row union (`qw4::union_symbol`; its parent has no shape token)
@@ -4850,6 +5620,12 @@ impl<'d> Emitter<'d> {
         } else {
             (q19::UNION_SYMBOL, 256)
         };
+        let who = self.z(ncta * ws * mw)?;
+        let kslot = self.s(ncta * ks * 4)?;
+        let kmask = self.s(ncta * ks * mw)?;
+        let kbits = self.s(ncta * ks * mw)?;
+        let nkeys = self.s(ncta * 4)?;
+        let (kv_bt, _, _, _) = self.kv_binds(cc, m)?;
         if cc.decode {
             self.sel128_n[0][usize::from(score_sym == q19::SCORE_SYMBOL)] += 1;
             self.sel128_n[1][usize::from(topk_new.is_none())] += 1;
@@ -4860,7 +5636,7 @@ impl<'d> Emitter<'d> {
             let rows = (m - r0).min(u64::from(q19::SEL_ROWS));
             self.run(
                 score_sym,
-                [ss / u64::from(q19::SCORE_TILE_GROUPS), cdiv(rows, rt), 1],
+                [cdiv(ss, score_gspan), cdiv(rows, rt), 1],
                 score_thr,
                 vec![
                     Arg::P(iq + r0 * 4 * 128 * 2),
@@ -4891,28 +5667,56 @@ impl<'d> Emitter<'d> {
             )?;
             r0 += rows;
         }
-        self.run(
-            union_sym,
-            [ncta, 1, 1],
-            union_thr,
-            vec![
-                Arg::P(sel),
-                Arg::P(cc.pos),
-                i(m),
-                i(rcta),
-                i(cps),
-                Arg::P(kv_bt),
-                i(nb),
-                Arg::P(who),
-                l(ws),
-                Arg::P(kslot),
-                Arg::P(kmask),
-                Arg::P(kbits),
-                Arg::P(nkeys),
-                l(ks),
-            ],
-            Group::Core,
-        )?;
+        if let Some(tr) = cc.tree {
+            // QW4-W9: sparse-QSA tree union uses `cc.pos3` (`pos3[0] == pos0`) and masks the
+            // speculative tree tail `[pos0 .. pos0 + nr - 1]` by the tree ancestor bitmask `tr.anc`.
+            self.run(
+                "fn128_qsa_union_bm_tree",
+                [ncta, 1, 1],
+                512,
+                vec![
+                    Arg::P(sel),
+                    Arg::P(cc.pos3),
+                    i(m),
+                    i(rcta),
+                    i(cps),
+                    Arg::P(kv_bt),
+                    i(nb),
+                    Arg::P(who),
+                    l(ws),
+                    Arg::P(kslot),
+                    Arg::P(kmask),
+                    Arg::P(kbits),
+                    Arg::P(nkeys),
+                    l(ks),
+                    Arg::P(tr.anc),
+                ],
+                Group::Core,
+            )?;
+        } else {
+            self.run(
+                union_sym,
+                [ncta, 1, 1],
+                union_thr,
+                vec![
+                    Arg::P(sel),
+                    Arg::P(cc.pos),
+                    i(m),
+                    i(rcta),
+                    i(cps),
+                    Arg::P(kv_bt),
+                    i(nb),
+                    Arg::P(who),
+                    l(ws),
+                    Arg::P(kslot),
+                    Arg::P(kmask),
+                    Arg::P(kbits),
+                    Arg::P(nkeys),
+                    l(ks),
+                ],
+                Group::Core,
+            )?;
+        }
         self.qsa_sel = Some((sel, iq, m));
         let mut qa = Vec::with_capacity(q19::QSA_KEYS_BYTES);
         for v in [kslot, kbits, nkeys, ks] {
@@ -4921,6 +5725,7 @@ impl<'d> Emitter<'d> {
         if !cc.decode {
             let ctx = u64::from(cc.p0) + m;
             let (kd, vd) = self.kv_desc_ptrs(nkv)?;
+            let kv_hs = self.kv_head_stride_elems();
             let blob = |out: u64| -> anyhow::Result<Vec<u8>> {
                 let mut blob = Vec::with_capacity(136);
                 for v in [qo, st.kv, kv_bt, cc.ctx, out, kd, vd, 0, 0] {
@@ -4930,8 +5735,8 @@ impl<'d> Emitter<'d> {
                     blob.extend_from_slice(&(v as i32).to_le_bytes());
                 }
                 blob.extend_from_slice(&[0u8; 4]);
-                blob.extend_from_slice(&((nkv * 16 * 512) as i64).to_le_bytes());
-                blob.extend_from_slice(&((16 * 512) as i64).to_le_bytes());
+                blob.extend_from_slice(&((nkv * kv_hs) as i64).to_le_bytes());
+                blob.extend_from_slice(&(kv_hs as i64).to_le_bytes());
                 blob.extend_from_slice(&(1.0f32 / 16.0).to_le_bytes());
                 blob.extend_from_slice(&0i32.to_le_bytes());
                 blob.extend_from_slice(&(ctx as i32).to_le_bytes());
@@ -4939,16 +5744,16 @@ impl<'d> Emitter<'d> {
                 ensure!(blob.len() == 136, "SABERArgs is 136 bytes");
                 Ok(blob)
             };
-            // FN124 (`--fn-prefill-tiles qsa`): the fp8-KV gather on flashnext_qsa124's body (the
+            // FN124 (`--fn-prefill-tiles qsa`): the fp8/i8-KV gather on flashnext_qsa124's body (the
             // masked sub-tile skip, byte-equal); `qsatwin` runs a qsa124 body BESIDE the shipped
             // symbol into scratch and counts the differing words (the in-situ twin)
             use saber_kernels::flashnext::prefill122 as p122;
             let pf = self.rules.hc.prefill122;
-            let fp8 = self.kv8_here();
-            let lever = fp8 && pf & p122::QSA != 0 && pf & p122::QSATWIN == 0;
+            let q8 = self.kv8_here() || self.kv_i8_here();
+            let lever = q8 && pf & p122::QSA != 0 && pf & p122::QSATWIN == 0;
             self.pf124_n[usize::from(!lever)] += 1;
             let sym = if lever {
-                p122::QSA_SYMBOL.to_string()
+                self.kv_sym(p122::QSA_SYMBOL)
             } else {
                 self.kv_sym(q19::PREFILL_SYMBOL)
             };
@@ -4959,7 +5764,7 @@ impl<'d> Emitter<'d> {
                 vec![Arg::Blob(blob(core)?), Arg::Blob(qa.clone())],
                 Group::Core,
             )?;
-            if fp8 && pf & p122::QSATWIN != 0 {
+            if q8 && pf & p122::QSATWIN != 0 {
                 // a dry run (the boot's arena sizing) has no region: its records never launch
                 let ctr = self.pf124_twin.unwrap_or(0);
                 let bytes = m * nq * HD * 2;
@@ -4967,12 +5772,12 @@ impl<'d> Emitter<'d> {
                 // `qsatwin` with `qsa` = the lever beside the shipped symbol (0 words must
                 // differ); `qsatwin` alone = the CONTROL beside it (must differ)
                 let twin = if pf & p122::QSA != 0 {
-                    p122::QSA_SYMBOL
+                    self.kv_sym(p122::QSA_SYMBOL)
                 } else {
-                    p122::QSA_CONTROL
+                    self.kv_sym(p122::QSA_CONTROL)
                 };
                 self.run(
-                    twin,
+                    &twin,
                     [ncta, nkv, 1],
                     768,
                     vec![Arg::Blob(blob(core2)?), Arg::Blob(qa)],
@@ -5001,7 +5806,7 @@ impl<'d> Emitter<'d> {
         let w = u64::from(cc.w.max(1));
         let nseq = m / w;
         let rt_ = super::attn_rules()?
-            .decode_route(w as u32, cc.max_ctx, nseq as u32)
+            .decode_route(w.min(8) as u32, cc.max_ctx, nseq as u32)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let sp = u64::from(rt_.splits);
         let scr = self.s(m * nq * sp * (HD * 2 + 8))?;
@@ -5015,20 +5820,44 @@ impl<'d> Emitter<'d> {
             blob.extend_from_slice(&(v as i32).to_le_bytes());
         }
         blob.extend_from_slice(&[0u8; 4]);
-        blob.extend_from_slice(&((nkv * 16 * 512) as i64).to_le_bytes());
-        blob.extend_from_slice(&((16 * 512) as i64).to_le_bytes());
+        let kv_hs = self.kv_head_stride_elems();
+        blob.extend_from_slice(&((nkv * kv_hs) as i64).to_le_bytes());
+        blob.extend_from_slice(&(kv_hs as i64).to_le_bytes());
         blob.extend_from_slice(&(1.0f32 / 16.0).to_le_bytes());
         blob.extend_from_slice(&0i32.to_le_bytes());
         blob.extend_from_slice(&(cc.max_ctx as i32).to_le_bytes());
         blob.extend_from_slice(&[0u8; 4]);
         ensure!(blob.len() == 136, "SABERArgs is 136 bytes");
-        self.run(
-            &self.kv_sym(q19::DECODE_SYMBOL),
-            [sp, 1, nseq],
-            128,
-            vec![Arg::Blob(blob.clone()), Arg::I(sp as i32), Arg::Blob(qa)],
-            Group::Core,
-        )?;
+        if let Some(tr) = cc.tree {
+            let (nw_tag, block) = if tr.rows <= 10 {
+                ("nw5", 160u64)
+            } else {
+                ("nw8", 256u64)
+            };
+            let kv_tag = if self.kv_i8_here() {
+                "i8kv"
+            } else if self.kv8_here() {
+                "fp8kv"
+            } else {
+                "bf16kv"
+            };
+            let dsym = format!("qw4_qsa_attn_decode_h256_gqa8_{kv_tag}_{nw_tag}");
+            self.run(
+                &dsym,
+                [sp, nkv, nseq],
+                block,
+                vec![Arg::Blob(blob.clone()), Arg::I(sp as i32), Arg::Blob(qa)],
+                Group::Core,
+            )?;
+        } else {
+            self.run(
+                &self.kv_sym(q19::DECODE_SYMBOL),
+                [sp, 1, nseq],
+                128,
+                vec![Arg::Blob(blob.clone()), Arg::I(sp as i32), Arg::Blob(qa)],
+                Group::Core,
+            )?;
+        }
         // ATTN-OPT-3 family 7: the combine runs inside the gate's launch (qsa_core's family-1 site)
         if self.f7_site(cc) {
             ensure!(
@@ -5075,6 +5904,76 @@ impl<'d> Emitter<'d> {
         // rows only: its stride is `KBTR`, every such row sits at <= 2,050)
         let (kv_bt, _, kv_btr, kv_btr_nb) = self.kv_binds(cc, m)?;
         let mut nb = u64::from(cc.nb);
+        if let Some(tr) = cc.tree {
+            ensure!(
+                nseq == 1 && w == u64::from(tr.rows),
+                "tree attn_decode: nseq {nseq} w {w} rows {}",
+                tr.rows
+            );
+            let rt = super::attn_rules()?
+                .decode_route(w.min(8) as u32, cc.max_ctx, 1)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let sp = u64::from(rt.splits);
+            let scr = self.s(m * nq * sp * (HD * 2 + 8))?;
+            let (anc_tag, nw_tag, block) = if tr.rows <= 10 {
+                ("anc10", "nw5", 160u64)
+            } else {
+                ("anc16", "nw8", 256u64)
+            };
+            let kv_tag = if self.kv_i8_here() {
+                "i8kv"
+            } else if self.kv8_here() {
+                "fp8kv"
+            } else {
+                "bf16kv"
+            };
+            let dsym = format!("qw4_attn_decode_{anc_tag}_h256_gqa8_{kv_tag}_{nw_tag}");
+            let mut blob = Vec::with_capacity(136);
+            let (kd, vd) = self.kv_desc_ptrs(nkv)?;
+            for v in [qo, st.kv, kv_bt, cc.ctx, core, kd, vd, 0, scr] {
+                blob.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [1u64, w, nq, nkv, HD, 16, nb] {
+                blob.extend_from_slice(&(v as i32).to_le_bytes());
+            }
+            blob.extend_from_slice(&[0u8; 4]);
+            let kv_hs = self.kv_head_stride_elems();
+            blob.extend_from_slice(&((nkv * kv_hs) as i64).to_le_bytes());
+            blob.extend_from_slice(&(kv_hs as i64).to_le_bytes());
+            blob.extend_from_slice(&(1.0f32 / 16.0).to_le_bytes());
+            blob.extend_from_slice(&0i32.to_le_bytes());
+            blob.extend_from_slice(&(cc.max_ctx as i32).to_le_bytes());
+            blob.extend_from_slice(&[0u8; 4]);
+            ensure!(blob.len() == 136, "SABERArgs is 136 bytes");
+            self.run(
+                &dsym,
+                [sp, nkv, 1],
+                block,
+                vec![
+                    Arg::Blob(blob.clone()),
+                    Arg::I(sp as i32),
+                    Arg::P(cc.cu),
+                    Arg::P(tr.anc),
+                ],
+                Group::Core,
+            )?;
+            if self.f7_site(cc) {
+                ensure!(
+                    self.f7_pending.is_none(),
+                    "family 7: a combine already pending"
+                );
+                self.f7_pending = Some((blob, sp));
+                return Ok(());
+            }
+            self.next_shared = (sp * 4) as u32;
+            return self.run(
+                saber_kernels::fn6::COMBINE_SYMBOL,
+                [m * nq, 1, 1],
+                256,
+                vec![Arg::Blob(blob), Arg::I(sp as i32), Arg::I(16)],
+                Group::Core,
+            );
+        }
         let (lseq, lq, lctx, lbt) = if per_row {
             if self.kv_table != 0 {
                 ensure!(
@@ -5113,8 +6012,9 @@ impl<'d> Emitter<'d> {
             blob.extend_from_slice(&(v as i32).to_le_bytes());
         }
         blob.extend_from_slice(&[0u8; 4]);
-        blob.extend_from_slice(&((nkv * 16 * 512) as i64).to_le_bytes());
-        blob.extend_from_slice(&((16 * 512) as i64).to_le_bytes());
+        let kv_hs = self.kv_head_stride_elems();
+        blob.extend_from_slice(&((nkv * kv_hs) as i64).to_le_bytes());
+        blob.extend_from_slice(&(kv_hs as i64).to_le_bytes());
         blob.extend_from_slice(&(1.0f32 / 16.0).to_le_bytes());
         blob.extend_from_slice(&0i32.to_le_bytes());
         blob.extend_from_slice(&(cc.max_ctx as i32).to_le_bytes());
@@ -5212,7 +6112,22 @@ impl<'d> Emitter<'d> {
             gu_c.tm == dn_c.tm,
             "the route's tile_blocks is both GEMMs' tm"
         );
-        let tm = tm_force.unwrap_or(u64::from(gu_c.tm));
+        let tm = tm_force.unwrap_or_else(|| {
+            if self.dims.xtq && self.tqd4_pf_i {
+                let r = self.rm(m);
+                if r >= 4096 {
+                    16
+                } else if r >= 2048 {
+                    8
+                } else if r >= 256 {
+                    4
+                } else {
+                    u64::from(gu_c.tm)
+                }
+            } else {
+                u64::from(gu_c.tm)
+            }
+        });
         let (gu_ks, dn_ks) = if tm_force.is_some() {
             let (a, b) = super::attn_rules()?
                 .mtp_expert_splits(saber_kernels::fn6::MtpExperts::Bf16, m as u32)
@@ -5371,33 +6286,81 @@ impl<'d> Emitter<'d> {
                 rthr = r163::ROUTE_THREADS;
             }
         }
-        self.run(
-            rsym,
-            [cdiv(m, 32), 1, 1],
-            rthr,
-            vec![
-                Arg::P(logits),
-                i(m),
-                i(u64::from(e_lo)),
-                i(eloc),
-                i(tm),
-                i(u64::from(shared)),
-                Arg::P(ids),
-                Arg::P(wts),
-                Arg::P(pos),
-                Arg::P(row_tok),
-                Arg::P(row_route),
-                Arg::P(te),
-                Arg::P(t0),
-                Arg::P(tr),
-                Arg::P(ecnt),
-                Arg::P(meta),
-                Arg::P(blk),
-                Arg::P(rank),
-                Arg::P(arrive),
-            ],
-            Group::Moe,
-        )?;
+        if !fused && dm.experts == 256 && dm.topk == 8 && m > 256 && self.d.get("moe_route_topk8_cnt64_e256").is_ok() {
+            self.run(
+                "moe_route_topk8_cnt64_e256",
+                [cdiv(m, 64), 1, 1],
+                256,
+                vec![
+                    Arg::P(logits),
+                    i(m),
+                    i(u64::from(e_lo)),
+                    i(eloc),
+                    i(tm),
+                    i(u64::from(shared)),
+                    Arg::P(ids),
+                    Arg::P(wts),
+                    Arg::P(pos),
+                    Arg::P(row_tok),
+                    Arg::P(row_route),
+                    Arg::P(te),
+                    Arg::P(t0),
+                    Arg::P(tr),
+                    Arg::P(ecnt),
+                    Arg::P(meta),
+                    Arg::P(blk),
+                    Arg::P(rank),
+                    Arg::P(arrive),
+                ],
+                Group::Moe,
+            )?;
+            self.run(
+                "moe_route_topk8_place64_e256",
+                [cdiv(r, 256), 1, 1],
+                256,
+                vec![
+                    Arg::P(ids),
+                    Arg::P(blk),
+                    Arg::P(rank),
+                    Arg::P(pos),
+                    Arg::P(row_tok),
+                    Arg::P(row_route),
+                    i(m),
+                    i(u64::from(e_lo)),
+                    i(eloc),
+                ],
+                Group::Moe,
+            )?;
+            self.mq3_added += 1;
+        } else {
+            self.run(
+                rsym,
+                [cdiv(m, 32), 1, 1],
+                rthr,
+                vec![
+                    Arg::P(logits),
+                    i(m),
+                    i(u64::from(e_lo)),
+                    i(eloc),
+                    i(tm),
+                    i(u64::from(shared)),
+                    Arg::P(ids),
+                    Arg::P(wts),
+                    Arg::P(pos),
+                    Arg::P(row_tok),
+                    Arg::P(row_route),
+                    Arg::P(te),
+                    Arg::P(t0),
+                    Arg::P(tr),
+                    Arg::P(ecnt),
+                    Arg::P(meta),
+                    Arg::P(blk),
+                    Arg::P(rank),
+                    Arg::P(arrive),
+                ],
+                Group::Moe,
+            )?;
+        }
         Ok(MoeRoute {
             logits,
             sg,
@@ -5620,7 +6583,8 @@ impl<'d> Emitter<'d> {
             "--fn-experts-fmt macaq: a MoE block of {m} rows past the region's {} rows",
             mq.rows
         );
-        let sh_tiles = m.div_ceil(16).div_ceil(tm);
+        let sh_tm = if self.dims.xtq { tm.min(4) } else { tm };
+        let sh_tiles = m.div_ceil(16).div_ceil(sh_tm);
         ensure!(
             sh_tiles <= mq.tiles,
             "--fn-experts-fmt macaq: {sh_tiles} shared tiles past the region's {}",
@@ -5920,7 +6884,8 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        // the shared expert: MACFN5's int4 cell over the shared-only tables
+        // the shared expert: MACFN5's int4 cell over the shared-only tables (capped at tm=4 = 64 rows/tile)
+        let sh_tm = tm.min(4);
         let shared = |em: &mut Self,
                       g: MoeGemm,
                       a: u64,
@@ -5930,12 +6895,12 @@ impl<'d> Emitter<'d> {
                       n: u64,
                       k: u64|
          -> anyhow::Result<()> {
-            let sym = if em.macaq_prefill_go && tm == 4 {
+            let sym = if em.macaq_prefill_go && sh_tm == 4 {
                 moe::mqflat_prefill_symbol(shape, g, 4)
-            } else if em.macaq_prefill_wc && tm == 4 {
+            } else if em.macaq_prefill_wc && sh_tm == 4 {
                 moe::macfn9_prefill_symbol(shape, g, 4)
             } else {
-                moe::macfn5_symbol(shape, g, tm as u32)
+                moe::macfn5_symbol(shape, g, sh_tm as u32)
             }
             .map_err(|e| anyhow::anyhow!("{e}"))?;
             em.run(
@@ -5974,7 +6939,7 @@ impl<'d> Emitter<'d> {
             // TQD-H (`--fn-tqd4-prefill tqdh`): the tm 4 band's gate_up on the latency-fixed body (byte-equal)
             // TQD-I (`tqdi`): at tm 4 (items <= 64 rows) the 2-n-tile twin (byte-equal)
             let (sym, thr, cols) = match moe::tqd4h_pf_symbol(g) {
-                Some(_) if em.tqd4_pf_i && tm == 4 => (
+                Some(_) if em.tqd4_pf_i && tm >= 4 => (
                     moe::TQD4I_GU_SYMBOL.to_string(),
                     moe::TQD4H_THREADS,
                     moe::TQD4I_GU_COLS,
@@ -6012,6 +6977,7 @@ impl<'d> Emitter<'d> {
         )?;
         let q = self.s(pcap * inter)?;
         let sc = self.s(pcap * 4)?;
+        let y = self.s(pcap * geo_h * 2)?;
         self.run(
             moe::MACFN3_SILU_SYMBOL,
             [sh_tiles, 1, 1],
@@ -6030,38 +6996,124 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        self.run(
-            if self.tqd4_pf_w8 {
-                moe::TQD4_SILU_W8_SYMBOL
-            } else {
-                moe::TQD4_SILU_SYMBOL
-            },
-            [tc, 1, 1],
-            256,
-            vec![
-                Arg::P(gu),
-                Arg::P(xdn),
-                Arg::P(te),
-                Arg::P(t0),
-                Arg::P(tr),
-                Arg::P(meta),
-                Arg::P(q),
-                Arg::P(sc),
-                Arg::P(tq4.sad),
-                i(u64::from(self.dims.rank)),
-                i(e_sh),
-            ],
-            Group::Moe,
-        )?;
-        let y = self.s(pcap * geo_h * 2)?;
+        match self.tqd_down_rot_in {
+            256 => {
+                self.run(
+                    if self.tqd4_pf_w8 {
+                        moe::TQD4_SILU_W8_SYMBOL
+                    } else {
+                        moe::TQD4_SILU_SYMBOL
+                    },
+                    [tc, 1, 1],
+                    256,
+                    vec![
+                        Arg::P(gu),
+                        Arg::P(xdn),
+                        Arg::P(te),
+                        Arg::P(t0),
+                        Arg::P(tr),
+                        Arg::P(meta),
+                        Arg::P(q),
+                        Arg::P(sc),
+                        Arg::P(tq4.sad),
+                        i(u64::from(self.dims.rank)),
+                        i(e_sh),
+                    ],
+                    Group::Moe,
+                )?;
+            }
+            128 => {
+                self.run(
+                    moe::TQD_SILU_R128_SYMBOL,
+                    [tc, 1, 1],
+                    256,
+                    vec![
+                        Arg::P(gu),
+                        Arg::P(xdn),
+                        Arg::P(te),
+                        Arg::P(t0),
+                        Arg::P(tr),
+                        Arg::P(meta),
+                        Arg::P(q),
+                        Arg::P(sc),
+                        Arg::P(tq4.sad),
+                        i(u64::from(self.dims.rank)),
+                        i(e_sh),
+                    ],
+                    Group::Moe,
+                )?;
+            }
+            512 => {
+                // Reuse `y` ([pcap, 2048] bf16) as temporary `u` ([pcap, 256] bf16) before Down
+                // runs: zero extra scratch arena bytes (preserves exact dry_run / borrow sizing).
+                let u = y;
+                self.run(
+                    moe::TQD_SILU_H512_PRE_SYMBOL,
+                    [tc, 1, 1],
+                    256,
+                    vec![
+                        Arg::P(gu),
+                        Arg::P(xdn),
+                        Arg::P(te),
+                        Arg::P(t0),
+                        Arg::P(tr),
+                        Arg::P(meta),
+                        Arg::P(u),
+                        i(u64::from(self.dims.rank)),
+                        i(e_sh),
+                    ],
+                    Group::Moe,
+                )?;
+                let h512 = self
+                    .h512_next
+                    .take()
+                    .context("rot_in=512: missing TP=2 H512 P2P channel")?;
+                self.run(
+                    moe::TQD_H512_XCHG_Q8_SYMBOL,
+                    [u64::from(moe::TQD_H512_XCHG_BLOCKS), 1, 1],
+                    256,
+                    vec![
+                        Arg::P(u),
+                        Arg::P(h512.peer_scr),
+                        Arg::P(h512.my_scr),
+                        Arg::P(h512.peer_flags),
+                        Arg::P(h512.my_flags),
+                        Arg::P(h512.seq),
+                        Arg::P(meta),
+                        Arg::P(q),
+                        Arg::P(sc),
+                        Arg::P(tq4.sad),
+                        i(pcap),
+                        i(h512.stride16),
+                        i(u64::from(self.dims.rank)),
+                        Arg::I(h512.drain),
+                        Arg::I(h512.acq),
+                    ],
+                    Group::Moe,
+                )?;
+            }
+            other => {
+                anyhow::bail!(
+                    "--fn-experts-fmt tqdmix: unsupported down rot_in {other} (supported: 128, 256, 512)"
+                );
+            }
+        }
         shared(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter)?;
-        // TQD-I (`--fn-tqd4-prefill tqdi`): the tm 4 band's down with the epi pass folded (byte-equal)
-        let fold = self.tqd4_pf_i && tm == 4;
+        // TQD-I / QW4-W2: the tm >= 4 prefill band's down with the epi pass folded (byte-equal)
+        let fold = self.tqd4_pf_i && tm >= 4;
         if fold {
+            let (dn_sym, dn_thr) = if self.d.get(moe::TQD4I_DN_EPI_W4N2_SYMBOL).is_ok() {
+                (
+                    moe::TQD4I_DN_EPI_W4N2_SYMBOL,
+                    u64::from(moe::TQD4I_DN_EPI_W4N2_THREADS),
+                )
+            } else {
+                (moe::TQD4I_DN_EPI_SYMBOL, u64::from(moe::TQD4H_THREADS))
+            };
             self.run(
-                moe::TQD4I_DN_EPI_SYMBOL,
+                dn_sym,
                 [geo_h / 128, tc, 1],
-                u64::from(moe::TQD4H_THREADS),
+                dn_thr,
                 vec![
                     Arg::P(xgu),
                     Arg::P(tq4.tab),
@@ -6127,7 +7179,7 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        self.mq3_added += if fold { 5 } else { 6 };
+        self.mq3_added += (if fold { 5 } else { 6 }) + u32::from(self.tqd_down_rot_in == 512);
         Ok(out)
     }
 
@@ -7231,29 +8283,51 @@ impl<'d> Emitter<'d> {
         let po = self.s(m * geo_w * 2)?;
         let sin = st.ple_st[(cc.chunk % 2) as usize];
         let sout = st.ple_st[((cc.chunk + 1) % 2) as usize];
-        self.run(
-            "fn_ple_conv",
-            // QW4-WP1c: y = the stream's 2,048-column blocks (Flash-Next 5, Qwen4 4)
-            [m, geo_w / 2048, 1],
-            256,
-            vec![
-                Arg::P(xc),
-                Arg::P(gv),
-                Arg::P(xs),
-                Arg::P(pw.pcw),
-                Arg::P(cc.ple_seq),
-                Arg::P(cc.seq_row0),
-                Arg::P(cc.mv),
-                Arg::P(sin),
-                Arg::P(sout),
-                Arg::P(cc.drop),
-                Arg::P(cc.hi32),
-                Arg::I(ple_hist() as i32),
-                Arg::P(out),
-                Arg::P(po),
-            ],
-            Group::Ple,
-        )?;
+        if let Some(tr) = cc.tree {
+            self.run(
+                "qw4_ple_conv_tree_h2048",
+                [m, geo_w / 2048, 1],
+                256,
+                vec![
+                    Arg::P(xc),
+                    Arg::P(gv),
+                    Arg::P(xs),
+                    Arg::P(pw.pcw),
+                    Arg::P(sin),
+                    Arg::P(tr.tree_xc),
+                    Arg::P(tr.ple_src),
+                    Arg::I(0),
+                    Arg::I(ple_hist() as i32),
+                    Arg::P(out),
+                    Arg::P(po),
+                ],
+                Group::Ple,
+            )?;
+        } else {
+            self.run(
+                "fn_ple_conv",
+                // QW4-WP1c: y = the stream's 2,048-column blocks (Flash-Next 5, Qwen4 4)
+                [m, geo_w / 2048, 1],
+                256,
+                vec![
+                    Arg::P(xc),
+                    Arg::P(gv),
+                    Arg::P(xs),
+                    Arg::P(pw.pcw),
+                    Arg::P(cc.ple_seq),
+                    Arg::P(cc.seq_row0),
+                    Arg::P(cc.mv),
+                    Arg::P(sin),
+                    Arg::P(sout),
+                    Arg::P(cc.drop),
+                    Arg::P(cc.hi32),
+                    Arg::I(ple_hist() as i32),
+                    Arg::P(out),
+                    Arg::P(po),
+                ],
+                Group::Ple,
+            )?;
+        }
         Ok((out, po))
     }
 }
@@ -7355,15 +8429,18 @@ pub fn emit_layer(
         em.ar_rp_saved = 0;
         em.ar_far_saved = 0;
         em.far_next = None;
+        em.h512_next = None;
         em.ar_mix_saved = 0;
         em.mix_next = None;
         em.mix_red = None;
         em.fuse86_saved = 0;
+        em.hc_du_saved = 0;
         em.i8r_saved = 0;
         em.df_saved = 0;
         em.pf122_added = 0;
         em.df2_added = 0;
         em.mq3_added = 0;
+        em.sdma_added = 0;
     }
     // FN85: an incoming MoE partial (the previous layer's `Pending.rp`) is reduced by this layer's
     // attention-side combine down over the channel
@@ -7450,7 +8527,15 @@ pub fn emit_layer(
                 em.rp_next = Some(RpIn { ch, out });
             }
         }
-        let mo = em.mix(&lw.ahc, mode, MixOut::Bf16, m, src, blk, inj, false, pre)?;
+        let in_sdma = match (&ins[r], lw.ple) {
+            (LayerIn::Pending(p), None) => p.sdma,
+            _ => None,
+        };
+        let mo = if let Some(sdma) = in_sdma {
+            em.mix_sdma(&lw.ahc, mode, MixOut::Bf16, m, src, inj, false, sdma)?
+        } else {
+            em.mix(&lw.ahc, mode, MixOut::Bf16, m, src, blk, inj, false, pre)?
+        };
         // QW4-DFP-A3: the DFlash2 drafter's tap (the attention-side mixer output = the block input)
         if let (Some(tb), false) = (em.df2_tap, lw.mtp) {
             if let Some(q) = super::df2spec::TAP_LAYERS.iter().position(|&t| t == l) {
@@ -7505,6 +8590,8 @@ pub fn emit_layer(
     let mut att_pre = vec![None; n];
     // FN85: under the arm the MoE-side combine down reduces the attention partial in its prologue
     let mut att_rp: Vec<Option<RpIn>> = vec![None; n];
+    // QW4-W10c: zero-CU hardware SDMA WHT6 prefill AllReduce overlap behind mhc Combine.
+    let mut att_sdma: Vec<Option<SdmaPend>> = vec![None; n];
     if mix_used {
         // FN164: every rank's out / o projection took the channel and wrote the SUM
         for (r, em) in ems.iter_mut().enumerate() {
@@ -7519,9 +8606,16 @@ pub fn emit_layer(
         }
     } else if tp2 {
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
-        let twins = ems.iter().all(|e| {
+        let moe_out_for = |e: &Emitter<'_>, lw: &LayerW| -> MixOut {
+            if (lw.mtp && !lw.mtp_x4) || ((e.dims.xtq || e.dims.xmq) && e.dims.xmq_sh) {
+                MixOut::Bf16
+            } else {
+                MixOut::Q8
+            }
+        };
+        let twins = ems.iter().zip(lws.iter()).all(|(e, lw)| {
             e.rules
-                .mix_plan_at(MixMode::Combine, MixOut::Q8, e.rm(m) as u32, m as u32)
+                .mix_plan_at(MixMode::Combine, moe_out_for(e, lw), e.rm(m) as u32, m as u32)
                 .is_ok_and(|p| has_rp_twin(&e.hc_route(&p.down.symbol)))
         });
         let ch = if rp_form && twins {
@@ -7535,6 +8629,15 @@ pub fn emit_layer(
                 att_rp[r] = Some(RpIn { ch: ch[r], out });
                 em.ar_rp[0] += 1;
                 em.ar_rp_saved += 1;
+            }
+        } else if let Some(pends) = if !rp_form && !lws[0].mtp {
+            red.sdma_wht6_pack_push(ems, &att, m, false)?
+        } else {
+            None
+        } {
+            for r in 0..n {
+                att[r] = pends[r].out_base;
+                att_sdma[r] = Some(pends[r]);
             }
         } else {
             if rp_form {
@@ -7557,21 +8660,37 @@ pub fn emit_layer(
     for r in 0..n {
         let em = &mut ems[r];
         em.rp_next = att_rp[r];
-        let mm = em.mix(
-            &lws[r].mhc,
-            MixMode::Combine,
-            if lws[r].mtp && !lws[r].mtp_x4 {
-                MixOut::Bf16
-            } else {
-                MixOut::Q8
-            },
-            m,
-            am[r].hid,
-            Some(att[r]),
-            Some(am[r].injo),
-            true,
-            att_pre[r],
-        )?;
+        let moe_out = if (lws[r].mtp && !lws[r].mtp_x4)
+            || ((em.dims.xtq || em.dims.xmq) && em.dims.xmq_sh)
+        {
+            MixOut::Bf16
+        } else {
+            MixOut::Q8
+        };
+        let mm = if let Some(sdma) = att_sdma[r] {
+            em.mix_sdma(
+                &lws[r].mhc,
+                MixMode::Combine,
+                moe_out,
+                m,
+                am[r].hid,
+                Some(am[r].injo),
+                true,
+                sdma,
+            )?
+        } else {
+            em.mix(
+                &lws[r].mhc,
+                MixMode::Combine,
+                moe_out,
+                m,
+                am[r].hid,
+                Some(att[r]),
+                Some(am[r].injo),
+                true,
+                att_pre[r],
+            )?
+        };
         // FN85: the reduced attention output is what the rp down stored (the capture's `att`)
         if let Some(x) = att_rp[r] {
             att[r] = x.out;
@@ -7584,7 +8703,9 @@ pub fn emit_layer(
         }
         // FN30: the target's MoE block at a decode / verify step of <= 64 rows runs FN26's
         // fused train (the drafter's bf16 experts and prefill chunks keep the seven)
-        let fused = !lws[r].mtp && moe_block_fused(em.moe_train, cc[r].decode, m as u32);
+        let fused = !lws[r].mtp
+            && em.tqd_down_rot_in == 256
+            && moe_block_fused(em.moe_train, cc[r].decode, m as u32);
         if !lws[r].mtp {
             em.moe_blocks[usize::from(!fused)] += 1;
         }
@@ -7663,6 +8784,15 @@ pub fn emit_layer(
             red.far_stood_down();
         }
     }
+    if tp2 && !lws[0].mtp && ems.iter().all(|e| e.dims.xtq && e.tqd_down_rot_in == 512) {
+        let red = ar.as_mut().context("TP=2 rot_in=512 needs the reduce")?;
+        let ch = red
+            .h512_channel(ems)
+            .context("TP=2 rot_in=512: H512 P2P channel unavailable")?;
+        for (r, em) in ems.iter_mut().enumerate() {
+            em.h512_next = Some(ch[r]);
+        }
+    }
     let mut mos = Vec::with_capacity(n);
     for r in 0..n {
         mos.push(if lws[r].mtp && lws[r].mtp_fp8 {
@@ -7693,6 +8823,8 @@ pub fn emit_layer(
     }
     // FN37: the MoE output's reduce also writes the next layer's (or the final mixer's) x' and rr
     let mut mos_pre = vec![None; n];
+    // QW4-W10c: zero-CU hardware SDMA WHT6 prefill AllReduce overlap handed to next layer's ahc.
+    let mut mos_sdma: Vec<Option<SdmaPend>> = vec![None; n];
     if far_used {
         ensure!(
             ems.iter().all(|e| e.far_next.is_none()),
@@ -7701,8 +8833,21 @@ pub fn emit_layer(
     }
     if tp2 && !moe_rp && !far_used {
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
-        let next: Vec<(u64, u64)> = mms.iter().map(|o| (o.hid, o.injo)).collect();
-        (mos, mos_pre) = red.reduce_hc(ems, &mos, m * geo_h, true, &next)?;
+        let next_can_sdma =
+            !lws[0].mtp && l + 1 < super::plan::geo_layers() && l + 1 != super::plan::PLE_LAYER;
+        if let Some(pends) = if next_can_sdma {
+            red.sdma_wht6_pack_push(ems, &mos, m, true)?
+        } else {
+            None
+        } {
+            for r in 0..n {
+                mos[r] = pends[r].out_base;
+                mos_sdma[r] = Some(pends[r]);
+            }
+        } else {
+            let next: Vec<(u64, u64)> = mms.iter().map(|o| (o.hid, o.injo)).collect();
+            (mos, mos_pre) = red.reduce_hc(ems, &mos, m * geo_h, true, &next)?;
+        }
     }
     Ok((0..n)
         .map(|r| LayerOut {
@@ -7712,6 +8857,7 @@ pub fn emit_layer(
                 injo: mms[r].injo,
                 pre: mos_pre[r],
                 rp: moe_rp,
+                sdma: mos_sdma[r],
             },
             att: att[r],
             ids: rts[r].ids,
@@ -7850,7 +8996,11 @@ pub fn emit_head(
     );
     if let Some((hw, hs)) = t8h {
         ensure!(per == 1, "the W8 head is TP=2 only");
-        em.w8_gemm(first, hw, hs, lg, rows, half, geo_h, half, Group::Head)?;
+        if let Some(sg) = em.t8_head_sg {
+            em.i8r_gemm(first, hw, hs, sg, lg, rows, half, geo_h, half, Group::Head)?;
+        } else {
+            em.w8_gemm(first, hw, hs, lg, rows, half, geo_h, half, Group::Head)?;
+        }
     } else {
         for s in 0..per {
             ensure!(per == 1 || rows == 1, "TP=1 head halves at one row only");

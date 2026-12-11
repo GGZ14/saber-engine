@@ -57,8 +57,28 @@ use std::path::Path;
 use anyhow::Context;
 use saber_model::qwen4_exp::{ModelFamily, QwGeom};
 
-/// The pack's model, from its `manifest.json` (`None` = no `model` key: a 27B pack).
+/// The pack's model, from its `manifest.json` (or `config.json` / `.fitq` metadata for a native
+/// FITQ container; `None` = no `model` key: a 27B pack).
 pub fn pack_model(pack: &Path) -> anyhow::Result<Option<String>> {
+    if let Some((fp, mdir)) = saber_mem::fitq::resolve_fitq_target(pack) {
+        let cp = mdir.join("config.json");
+        if cp.is_file() {
+            let v: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&cp).with_context(|| cp.display().to_string())?,
+            )
+            .with_context(|| format!("{}: not JSON", cp.display()))?;
+            return Ok(v
+                .get("model_type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string));
+        }
+        let fq = saber_mem::fitq::FitqFile::open(&fp)?;
+        return Ok(fq
+            .meta
+            .pointer("/model/config/model_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string));
+    }
     let m = pack.join("manifest.json");
     if !pack.is_dir() || !m.is_file() {
         return Ok(None);
@@ -82,9 +102,17 @@ pub fn is_flashnext_pack(pack: &Path) -> anyhow::Result<bool> {
         .is_some())
 }
 
-/// QW4-WP1: the pack's geometry -- its manifest's `dims` block, or Flash-Next's dims for a
-/// `qwen4_exp` manifest without one (every pack built before QW4-WP1).
+/// QW4-WP1: the pack's geometry -- its manifest's `dims` block, Flash-Next's dims for a
+/// `qwen4_exp` manifest without one, or `config.json` directly for a native FITQ container.
 pub fn pack_geom(pack: &Path) -> anyhow::Result<QwGeom> {
+    if let Some((_fp, mdir)) = saber_mem::fitq::resolve_fitq_target(pack) {
+        let cp = mdir.join("config.json");
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(
+            &std::fs::read_to_string(&cp).with_context(|| cp.display().to_string())?,
+        )
+        .map_err(|e| anyhow::anyhow!("{}: {e}", cp.display()))?;
+        return Ok(QwGeom::from_config(&cfg));
+    }
     let m = pack.join("manifest.json");
     let v: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&m).with_context(|| m.display().to_string())?,
@@ -318,7 +346,8 @@ mod tests {
         ] {
             assert!(!q.contains(&f) && q.contains(&t), "{f} -> {t}");
         }
-        assert!(!q.iter().any(|p| p.starts_with("flashnext_hc179")));
+        assert!(q.contains(&"flashnext_hc179_qw4"));
+        assert!(!q.contains(&"flashnext_hc179"));
         for o in saber_kernels::qw4::OBJECTS
             .iter()
             .chain(saber_kernels::qw4::MOE_OBJECTS)
@@ -328,13 +357,21 @@ mod tests {
         // + 2: QW4-WP2d's `flashnext_dstep_w8` / `flashnext_t8far_h2048` (qw4::OBJECTS)
         // TQD-B: + the tqd4 object (a Qwen4 geometry only)
         // TQD-D: + the tqd4 fused back half (a Qwen4 geometry only)
+        // + 2: `tqd_rot` (multi-rot_in expert glue) + `flashnext_attn_g8_kvi8` (online INT8 KV)
         for p in [
             saber_kernels::moe::PLUGIN_TQD4,
             saber_kernels::moe::PLUGIN_TQD4_BACK,
+            saber_kernels::moe::PLUGIN_TQD_ROT,
+            "flashnext_attn_g8_kvi8",
+            "p27_tree_conv",
+            "p27_tree_gdn16",
+            "p27_tree_flush",
+            "flashnext_attn_g8_tree",
+            "qw4_tree_commit",
         ] {
             assert!(q.contains(&p) && !fnx.contains(&p), "{p}");
         }
-        assert_eq!(q.len(), fnx.len() - 1 + 11);
+        assert_eq!(q.len(), fnx.len() + 18);
         let pre =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../prebuilt/gfx1201");
         let d = super::kern::Decls::load_objects(&pre, &q).unwrap();

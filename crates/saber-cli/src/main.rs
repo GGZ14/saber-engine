@@ -6205,7 +6205,7 @@ fn target_head(
     } else {
         pack.to_path_buf()
     };
-    let head = if rank0.is_file() {
+    let head = if rank0.is_file() || saber_mem::fitq::is_fitq_source(pack) {
         saber_engine::head_share::resolve_pack(TargetHead::Exact, pack, 0)
             .map_err(anyhow::Error::msg)?
     } else {

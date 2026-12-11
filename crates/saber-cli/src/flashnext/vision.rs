@@ -131,41 +131,90 @@ pub fn build(pack: &Path, ckpt: &Path) -> anyhow::Result<u64> {
 /// The ledger class of the resident tower (weights + arena).
 pub const CLASS: &str = "fn.vision";
 
+/// Whether `pack` carries a vision tower (either legacy `vision/rank0.pack` or native `.fitq`
+/// `model.visual.patch_embed.proj.weight`).
+#[must_use]
+pub fn has_vision(pack: &Path) -> bool {
+    if pack.join(DIR).join("rank0.pack").exists() {
+        return true;
+    }
+    if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+        if let Ok(fitq) = saber_mem::fitq::FitqFile::open(&fp) {
+            return fitq.has("model.visual.patch_embed.proj.weight");
+        }
+    }
+    false
+}
+
+/// Vision rules for `pack`: sets `out_hidden` from `.fitq`'s `merger.linear_fc2.weight` (e.g.
+/// 2,048 on Qwen 4 vs 2,560 on Flash-Next) or `manifest.json` (`vision_out`), falling back to
+/// `VisionRules::flashnext()`.
+fn rules_for(pack: &Path, fitq: Option<&saber_mem::fitq::FitqFile>) -> anyhow::Result<VisionRules> {
+    let mut rules = VisionRules::flashnext()?;
+    if let Some(fq) = fitq {
+        if let Ok(t) = fq.tensor("model.visual.merger.linear_fc2.weight") {
+            if let Some(&out_h) = t.shape.first() {
+                rules.model.out_hidden = u32::try_from(out_h)?;
+            }
+        }
+    } else if pack.join("manifest.json").exists() {
+        rules.model.out_hidden = super::trunk4::manifest_geom(pack)?.vision_out;
+    }
+    Ok(rules)
+}
+
 /// The VRAM the tower bills on `rank`: (the weight window's bytes, the arena's at `max_patches`),
-/// read off the member's own pack table (no HIP).
+/// read off the member's own pack table or native `.fitq` header (no HIP).
 ///
 /// # Errors
-/// No vision member in the pack (`saber flashnext-pack --vision bf16` first), or the rules.
+/// No vision member in the pack (`saber flashnext-pack --vision bf16` or `.fitq` with visual
+/// tensors), or the rules.
 pub fn demand(pack: &Path, rank: u32, max_patches: u32) -> anyhow::Result<(u64, u64)> {
-    let rules = VisionRules::flashnext()?;
     let f = pack.join(DIR).join(format!("rank{rank}.pack"));
-    ensure!(
-        f.exists(),
-        "--fn-vision: {} is missing (build the member with `saber flashnext-pack --vision bf16`)",
-        f.display()
+    if f.exists() {
+        let rules = rules_for(pack, None)?;
+        let rd = saber_mem::pack::PackReader::open(&f).with_context(|| f.display().to_string())?;
+        let (w, a) = saber_engine::vision::vision_demand(&rd, &rules, max_patches)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok((w.span, a));
+    }
+    if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+        let fq = saber_mem::fitq::FitqFile::open(&fp).with_context(|| fp.display().to_string())?;
+        let rules = rules_for(pack, Some(&fq))?;
+        return saber_engine::vision::vision_demand_fitq(&fq, &rules, max_patches)
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
+    anyhow::bail!(
+        "--fn-vision: {} is missing (and no native .fitq vision tensors found in {})",
+        f.display(),
+        pack.display()
     );
-    let rd = saber_mem::pack::PackReader::open(&f).with_context(|| f.display().to_string())?;
-    let (w, a) = saber_engine::vision::vision_demand(&rd, &rules, max_patches)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok((w.span, a))
 }
 
 /// FN55c: the REGION a lazy tower (`--fn-vision lazy`) holds on `rank`: (the weight upload's
 /// arena, the tower's arena at `max_patches`) -- allocated at boot, lent to the expert tier, the
-/// tower uploaded into it on the first image (host only: the pack's table).
+/// tower uploaded into it on the first image (host only: the pack's table or `.fitq` header).
 ///
 /// # Errors
 /// As [`demand`].
 pub fn region_bytes(pack: &Path, rank: u32, max_patches: u32) -> anyhow::Result<(u64, u64)> {
-    let rules = VisionRules::flashnext()?;
     let f = pack.join(DIR).join(format!("rank{rank}.pack"));
-    ensure!(
-        f.exists(),
-        "--fn-vision: {} is missing (build the member with `saber flashnext-pack --vision bf16`)",
-        f.display()
+    if f.exists() {
+        let rules = rules_for(pack, None)?;
+        return saber_engine::vision::vision_region_bytes(&f, rank, RANKS, max_patches, &rules)
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
+    if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+        let fq = saber_mem::fitq::FitqFile::open(&fp).with_context(|| fp.display().to_string())?;
+        let rules = rules_for(pack, Some(&fq))?;
+        return saber_engine::vision::vision_demand_fitq(&fq, &rules, max_patches)
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
+    anyhow::bail!(
+        "--fn-vision: {} is missing (and no native .fitq vision tensors found in {})",
+        f.display(),
+        pack.display()
     );
-    saber_engine::vision::vision_region_bytes(&f, rank, RANKS, max_patches, &rules)
-        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// One sequence's image facts as the pair's protocol carries them (rank 0 builds them from the
@@ -444,6 +493,8 @@ pub struct FnVision<'h> {
     host: Option<(Vec<u8>, u32)>,
     /// `pixel_values` row width (3 x T x p x p = 1,536).
     kin: usize,
+    /// Bytes of one tower output row (`out_hidden * 2`: 4,096 on Qwen 4, 5,120 on Flash-Next).
+    row_bytes: u64,
     /// FN126 (the which-path counters of the split route): requests split, the group runs they
     /// took, rows scattered from the host copy.
     pub split: u64,
@@ -456,9 +507,6 @@ impl std::fmt::Debug for FnVision<'_> {
         write!(f, "FnVision({:?}, epoch {})", self.tier, self.epoch)
     }
 }
-
-/// Bytes of one tower output row (`[tokens, 2560]` bf16).
-pub const ROW_BYTES: u64 = 2560 * 2;
 
 impl<'h> FnVision<'h> {
     /// Upload the member's `rank` file and build the tower's executor.
@@ -496,20 +544,45 @@ impl<'h> FnVision<'h> {
         )>,
         epoch: u64,
     ) -> anyhow::Result<FnVision<'h>> {
-        let rules = VisionRules::flashnext()?;
-        ensure!(
-            u64::from(rules.model.out_hidden) * 2 == ROW_BYTES,
-            "the tower's rows are {} wide, the trunk's 2,560",
-            rules.model.out_hidden
-        );
         let f = pack.join(DIR).join(format!("rank{rank}.pack"));
+        let (rules, tier) = if f.exists() {
+            let rules = rules_for(pack, None)?;
+            let tier = saber_engine::vision::boot_vision_in(
+                hip,
+                &f,
+                rank,
+                RANKS,
+                max_patches,
+                rules.clone(),
+                regions,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            (rules, tier)
+        } else if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+            let fq =
+                saber_mem::fitq::FitqFile::open(&fp).with_context(|| fp.display().to_string())?;
+            let rules = rules_for(pack, Some(&fq))?;
+            let tier = saber_engine::vision::boot_vision_in_fitq(
+                hip,
+                &fq,
+                max_patches,
+                rules.clone(),
+                regions,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            (rules, tier)
+        } else {
+            anyhow::bail!(
+                "--fn-vision: {} is missing (and no native .fitq vision tensors found in {})",
+                f.display(),
+                pack.display()
+            );
+        };
+        let row_bytes = u64::from(rules.model.out_hidden) * 2;
         let kin = (rules.model.in_channels
             * rules.model.temporal_patch
             * rules.model.patch
             * rules.model.patch) as usize;
-        let tier =
-            saber_engine::vision::boot_vision_in(hip, &f, rank, RANKS, max_patches, rules, regions)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
         let counters = saber_exec::LaunchCounters::new();
         Ok(FnVision {
             tier,
@@ -525,6 +598,7 @@ impl<'h> FnVision<'h> {
             ms: 0.0,
             host: None,
             kin,
+            row_bytes,
             split: 0,
             group_runs: 0,
             host_scattered: 0,
@@ -652,7 +726,7 @@ impl<'h> FnVision<'h> {
             self.group_runs += 1;
         }
         ensure!(
-            rows.len() as u64 == u64::from(tokens) * ROW_BYTES,
+            rows.len() as u64 == u64::from(tokens) * self.row_bytes,
             "vision: the split run's rows are {} B for {tokens} tokens",
             rows.len()
         );
@@ -708,11 +782,11 @@ impl<'h> FnVision<'h> {
                     r.src_row,
                     r.src_row + r.rows
                 );
-                let a = (u64::from(r.src_row) * ROW_BYTES) as usize;
-                let n = (u64::from(r.rows) * ROW_BYTES) as usize;
+                let a = (u64::from(r.src_row) * self.row_bytes) as usize;
+                let n = (u64::from(r.rows) * self.row_bytes) as usize;
                 hip.memcpy_h2d_at_blocking(
                     dst,
-                    dst_off + u64::from(r.dst_row) * ROW_BYTES,
+                    dst_off + u64::from(r.dst_row) * self.row_bytes,
                     &rows[a..a + n],
                     stream,
                 )?;
@@ -738,10 +812,10 @@ impl<'h> FnVision<'h> {
             );
             hip.memcpy_d2d_blocking(
                 dst,
-                dst_off + u64::from(r.dst_row) * ROW_BYTES,
+                dst_off + u64::from(r.dst_row) * self.row_bytes,
                 self.tier.exec.arena(),
-                o.offset + u64::from(r.src_row) * ROW_BYTES,
-                u64::from(r.rows) * ROW_BYTES,
+                o.offset + u64::from(r.src_row) * self.row_bytes,
+                u64::from(r.rows) * self.row_bytes,
                 stream,
             )?;
             self.scattered += u64::from(r.rows);

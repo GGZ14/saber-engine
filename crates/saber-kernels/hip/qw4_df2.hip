@@ -798,6 +798,32 @@ extern "C" __global__ __launch_bounds__(256) void qw4_df2_cat5h(const unsigned s
   const int q = c / DF_D, h = c - q * DF_D;
   out[(long)r * 5 * DF_D + c] = __uint_as_float((unsigned)taps[q * plane + (long)(row0 + r) * DF_D + h] << 16);
 }
+// ---- QW4-DF2-P1 (new): compacted `qw4_df2_cat5h` for graph-captured `store_batch`: row r reads
+// tap row `arow[r]` if `aslot[r] >= 0`, else 0.0f (pad rows of a bucketed append graph).
+// grid (rows, 5 * D / 256), 256 lanes.
+extern "C" __global__ __launch_bounds__(256) void qw4_df2_cat5h_c(const unsigned short* __restrict__ taps, long plane,
+                                                                  const int* __restrict__ arow,
+                                                                  const int* __restrict__ aslot,
+                                                                  float* __restrict__ out) {
+  const int r = blockIdx.x;
+  const int c = blockIdx.y * 256 + threadIdx.x;  // 0 .. 5D
+  const int q = c / DF_D, h = c - q * DF_D;
+  const int sl = aslot[r];
+  out[(long)r * 5 * DF_D + c] =
+      sl >= 0 ? __uint_as_float((unsigned)taps[q * plane + (long)arow[r] * DF_D + h] << 16) : 0.f;
+}
+// ---- QW4-DF2-P1 (new): fill block residual `hres` [nseq * 8][D] f32 from `anch` [nseq][D] bf16
+// (row 0 of each 8-row block) and the resident `mask` [D] f32 (rows 1..7). Removes per-step CPU
+// bf16->f32 conversion and 7x redundant mask_row H2D copies. grid (nseq * 8, D / 256), 256 lanes.
+extern "C" __global__ __launch_bounds__(256) void qw4_df2_emb_fill(const unsigned short* __restrict__ anch,
+                                                                   const float* __restrict__ mask,
+                                                                   float* __restrict__ hres) {
+  const int r = blockIdx.x;
+  const int h = blockIdx.y * 256 + threadIdx.x;
+  const int sq = r >> 3, t = r & 7;
+  hres[(long)r * DF_D + h] =
+      t == 0 ? __uint_as_float((unsigned)anch[(long)sq * DF_D + h] << 16) : mask[h];
+}
 
 // ---- QW4-DFP-B2 (new): qw4_df2_i8_w8 with grid (M / 16, N / 16) -- m-tiles adjacent (L2 reuse of W).
 extern "C" __global__ __launch_bounds__(512) void qw4_df2_i8_w8m(
@@ -849,5 +875,110 @@ extern "C" __global__ __launch_bounds__(512) void qw4_df2_i8_w8m(
       float* o = c + (long)mo * ldc + n;
       *o = acc ? *o + f[e] : f[e];
     }
+  }
+}
+
+// ---- QW4-DF2-P2 (new): `qw4_df2_ring` storing bf16 (round-to-nearest-even, same law as
+// `qw4_df2_f2bf`) into a bf16 context ring (halves DF2 KV VRAM, attention bandwidth, and pcache
+// snapshot bytes). sstride is in u16 elements (= cstride / 2).
+extern "C" __global__ __launch_bounds__(256) void qw4_df2_ring_bf16(
+    const float* __restrict__ src, int ld, unsigned short* __restrict__ ring, long sstride, int n,
+    const int* __restrict__ ppos, int div, int add, const int* __restrict__ slots) {
+  const int r = blockIdx.x;
+  const int slot = slots ? slots[r] : 0;
+  if (slot < 0) return;
+  const int pos = ppos[r / div] + r % div + add;
+  const int c = blockIdx.y * 256 + threadIdx.x;
+  if (c >= n) return;
+  const unsigned u = __float_as_uint(src[(long)r * ld + c]);
+  ring[slot * sstride + (long)(pos & (DF_W - 1)) * n + c] =
+      (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+// ---- QW4-DF2-P2 (new): `qw4_df2_attn4` reading a bf16 context ring (`kr`, `vr`, sstride in u16
+// elements = cstride / 2; block keys `bk`, `bv` stay f32). 128-bit `uint4` loads in QK and 64-bit
+// `uint2` loads in PV halve context KV traffic.
+extern "C" __global__ __launch_bounds__(256) void qw4_df2_attn4_bf16(
+    const float* __restrict__ q, int ldq, const unsigned short* __restrict__ kr,
+    const unsigned short* __restrict__ vr, long sstride, const float* __restrict__ bk,
+    const float* __restrict__ bv, int ldb, const int* __restrict__ ppos,
+    const int* __restrict__ slots, float* __restrict__ o, int ldo, float scale) {
+  __shared__ float4 qs[DF_HD / 4];
+  __shared__ float sc[DF_MAXS];
+  __shared__ float red[8];
+  __shared__ float4 acc8[8][DF_HD / 4];
+  const int row = blockIdx.x, h = blockIdx.y, kvh = h >> 3, tid = threadIdx.x;
+  const int sq = row >> 3, t = row & 7;
+  const int p = ppos[sq];
+  const long sb = (long)(slots ? slots[sq] : 0) * sstride;
+  const int i = p + t;
+  const int lo = max(0, i - (DF_W - 1));
+  const int nctx = p - lo, S = nctx + 8;
+  const float* bkr = bk + (long)(sq * 8) * ldb + kvh * DF_HD;
+  const float* bvr = bv + (long)(sq * 8) * ldb + kvh * DF_HD;
+  if (tid < DF_HD / 4) qs[tid] = ((const float4*)(q + (long)row * ldq + h * DF_HD))[tid];
+  __syncthreads();
+  float mx = -INFINITY;
+  for (int j = tid; j < S; j += 256) {
+    float d0 = 0.f, d1 = 0.f;
+    if (j < nctx) {
+      const uint4* k8 =
+          (const uint4*)(kr + sb + ((long)((lo + j) & (DF_W - 1)) * DF_KVH + kvh) * DF_HD);
+#pragma unroll 8
+      for (int e = 0; e < DF_HD / 8; ++e) {
+        const uint4 w = k8[e];
+        const float4 qa = qs[2 * e], qb = qs[2 * e + 1];
+        d0 = d0 + qa.x * __uint_as_float(w.x << 16) + qa.y * __uint_as_float(w.x & 0xffff0000u) +
+             qa.z * __uint_as_float(w.y << 16) + qa.w * __uint_as_float(w.y & 0xffff0000u);
+        d1 = d1 + qb.x * __uint_as_float(w.z << 16) + qb.y * __uint_as_float(w.z & 0xffff0000u) +
+             qb.z * __uint_as_float(w.w << 16) + qb.w * __uint_as_float(w.w & 0xffff0000u);
+      }
+    } else {
+      const float4* k = (const float4*)(bkr + (long)(j - nctx) * ldb);
+#pragma unroll 8
+      for (int e = 0; e < DF_HD / 4; e += 2) {
+        const float4 a = k[e], b = k[e + 1], qa = qs[e], qb = qs[e + 1];
+        d0 = d0 + qa.x * a.x + qa.y * a.y + qa.z * a.z + qa.w * a.w;
+        d1 = d1 + qb.x * b.x + qb.y * b.y + qb.z * b.z + qb.w * b.w;
+      }
+    }
+    const float d = (d0 + d1) * scale;
+    sc[j] = d;
+    mx = fmaxf(mx, d);
+  }
+  mx = df_bmax256(mx, red);
+  float sum = 0.f;
+  for (int j = tid; j < S; j += 256) {
+    const float e = expf(sc[j] - mx);
+    sc[j] = e;
+    sum = sum + e;
+  }
+  sum = df_bsum256(sum, red);
+  __syncthreads();
+  const int d4 = tid & 31, part = tid >> 5;
+  float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+  for (int j = part; j < S; j += 8) {
+    float4 v;
+    if (j < nctx) {
+      const uint2 u =
+          ((const uint2*)(vr + sb + ((long)((lo + j) & (DF_W - 1)) * DF_KVH + kvh) * DF_HD))[d4];
+      v = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                      __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+    } else {
+      v = ((const float4*)(bvr + (long)(j - nctx) * ldb))[d4];
+    }
+    const float w = sc[j];
+    a.x = a.x + w * v.x;
+    a.y = a.y + w * v.y;
+    a.z = a.z + w * v.z;
+    a.w = a.w + w * v.w;
+  }
+  acc8[part][d4] = a;
+  __syncthreads();
+  if (tid < DF_HD) {
+    const float* f = (const float*)acc8;
+    float r = 0.f;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) r = r + f[s * DF_HD + tid];
+    o[(long)row * ldo + h * DF_HD + tid] = r / sum;
   }
 }

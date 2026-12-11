@@ -1998,6 +1998,12 @@ struct PackReader {
     files: std::cell::RefCell<BTreeMap<String, std::fs::File>>,
     /// INK14: the 8-bit trunk overlay (`--ink-trunk w8 | w8-head`); None = the bf16 trunk
     t8: Option<Trunk8>,
+    /// Native `.fitq` container backing (`None` for legacy `ink1-pack/1` / `ink6-pack/1`).
+    fitq: Option<std::sync::Arc<saber_mem::fitq::FitqFile>>,
+    /// Tensor sharding map from `PackPlan::new(&cfg, ExpertForm::Native)` for native `.fitq`.
+    fitq_splits: BTreeMap<String, saber_model::inkling2::pack_plan::Split>,
+    /// When `fitq.is_some()` and `--ink-trunk w8|w8-head` is active: `Some(head_too)`.
+    fitq_w8: Option<bool>,
 }
 
 /// INK14: the 8-bit dense trunk overlay (`ink14-trunk8/1`, `tools/pack/build_inkling2_pack.py
@@ -2203,6 +2209,35 @@ impl Trunk8 {
 
 impl PackReader {
     fn open(p: &Pack) -> anyhow::Result<Self> {
+        if let Some(fq) = &p.fitq {
+            let pp = saber_model::inkling2::PackPlan::new(
+                &p.cfg,
+                saber_model::inkling2::ExpertForm::Native,
+            );
+            let mut shapes = BTreeMap::new();
+            let mut fitq_splits = BTreeMap::new();
+            for dr in &pp.dense {
+                shapes.insert(dr.tensor.clone(), (dr.dtype.to_string(), dr.shape.clone()));
+                fitq_splits.insert(dr.tensor.clone(), dr.split);
+            }
+            for (k, t) in &fq.tensors {
+                let dt = t.dtype.clone().unwrap_or_else(|| "BF16".to_string());
+                shapes.entry(k.clone()).or_insert((dt, t.shape.clone()));
+            }
+            return Ok(Self {
+                dir: p.blobs.clone(),
+                view: p.view.then(|| p.dir.clone()),
+                ckpt: p.ckpt.clone(),
+                man: p.manifest.clone(),
+                recs: Default::default(),
+                shapes,
+                files: std::cell::RefCell::new(BTreeMap::new()),
+                t8: None,
+                fitq: Some(std::sync::Arc::clone(fq)),
+                fitq_splits,
+                fitq_w8: None,
+            });
+        }
         let mut recs: [BTreeMap<String, Rec>; 3] = Default::default();
         // INK41: a one-card view's `shared/dense.json` holds EVERY tensor whole (no rank halves)
         let dirs: &[&str] = if p.view {
@@ -2264,6 +2299,9 @@ impl PackReader {
             shapes,
             files: std::cell::RefCell::new(BTreeMap::new()),
             t8: None,
+            fitq: None,
+            fitq_splits: BTreeMap::new(),
+            fitq_w8: None,
         })
     }
 
@@ -2271,6 +2309,25 @@ impl PackReader {
     /// `--ink-trunk` resolves to `DEFAULT_INK_TRUNK` when the overlay is present and the boot is
     /// the two-card form, else STANDS DOWN to bf16 by name; an explicit `w8*` refuses.
     fn with_trunk(mut self, f: &InkFlags, pack_dir: &Path, two_card: bool) -> anyhow::Result<Self> {
+        if self.fitq.is_some() {
+            let mode = f
+                .ink_trunk
+                .as_deref()
+                .unwrap_or(crate::inkling2::DEFAULT_INK_TRUNK);
+            match mode {
+                "bf16" => self.fitq_w8 = None,
+                "w8" => self.fitq_w8 = Some(false),
+                "w8-head" => self.fitq_w8 = Some(true),
+                o => bail!("--ink-trunk {o:?}: bf16 | w8 | w8-head"),
+            }
+            if let Some(head) = self.fitq_w8 {
+                println!(
+                    "INK14 trunk8: native .fitq on-the-fly group-32 W8 trunk (--ink-trunk {mode}, head {})",
+                    if head { "8-bit" } else { "bf16" }
+                );
+            }
+            return Ok(self);
+        }
         // INK41: the one-card view reads its whole-tensor index over the TP=2 overlay's files;
         // its default follows `two_card` (the caller: the serve plane's form)
         if let Some(view) = self.view.clone() {
@@ -2334,6 +2391,33 @@ impl PackReader {
         rank: Option<u32>,
         head: bool,
     ) -> anyhow::Result<Option<W8Record>> {
+        if self.fitq.is_some() {
+            let Some(w8_head) = self.fitq_w8 else {
+                return Ok(None);
+            };
+            if head && !w8_head {
+                return Ok(None);
+            }
+            // Leave global-layer attention projections in BF16 (matching `--trunk8-layers local`).
+            if !head
+                && GLOBAL
+                    .iter()
+                    .any(|&g| name.contains(&format!("layers.{g}.")))
+            {
+                return Ok(None);
+            }
+            let (raw, es, shape) = self.tensor(name, rank)?;
+            if es != 2 || shape.len() != 2 || shape[1] % 32 != 0 {
+                return Ok(None);
+            }
+            let (rows, cols) = (shape[0] as usize, shape[1] as usize);
+            let f32s: Vec<f32> = raw
+                .chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect();
+            let (codes, sc) = saber_mem::fitq::quant_ink_w8(&f32s, rows, cols);
+            return Ok(Some((codes, sc, shape)));
+        }
         let Some(t8) = &self.t8 else { return Ok(None) };
         if head && !t8.head {
             return Ok(None);
@@ -2439,7 +2523,67 @@ impl PackReader {
     /// `Pack.tensor` of the harness: (bytes, element size, shape). `rank None` = the whole tensor
     /// (shared, or the two rank halves assembled); else the rank's piece.
     fn tensor(&self, name: &str, rank: Option<u32>) -> anyhow::Result<(Vec<u8>, u64, Vec<u64>)> {
-        let name = format!("language_model.{name}");
+        let full_name = format!("language_model.{name}");
+        if let Some(fq) = &self.fitq {
+            let fq_key = if fq.has(&full_name) {
+                full_name.clone()
+            } else if fq.has(name) {
+                name.to_string()
+            } else {
+                bail!("{full_name}: not in native .fitq container");
+            };
+            let (dt, shape) = self
+                .shapes
+                .get(&full_name)
+                .or_else(|| self.shapes.get(&fq_key))
+                .cloned()
+                .with_context(|| format!("{full_name}: shape missing"))?;
+            let (es, raw) = if dt == "F32" {
+                let raw = fq.read_part(&fq_key, "data").or_else(|_| {
+                    let b = fq.decode_tensor_bf16(&fq_key)?;
+                    Ok::<_, saber_mem::fitq::FitqError>(saber_mem::fitq::bf16_bytes_to_f32_bytes(
+                        &b,
+                    ))
+                })?;
+                (4u64, raw)
+            } else {
+                (2u64, fq.decode_tensor_bf16(&fq_key)?)
+            };
+            let split = self
+                .fitq_splits
+                .get(&full_name)
+                .copied()
+                .unwrap_or(saber_model::inkling2::pack_plan::Split::Replicated);
+            match (rank, split) {
+                (Some(rk), saber_model::inkling2::pack_plan::Split::Half { dim: 0 }) => {
+                    let half = raw.len() / 2;
+                    let slice = if rk == 0 {
+                        raw[..half].to_vec()
+                    } else {
+                        raw[half..].to_vec()
+                    };
+                    let mut sh = shape;
+                    sh[0] /= 2;
+                    return Ok((slice, es, sh));
+                }
+                (Some(rk), saber_model::inkling2::pack_plan::Split::Half { dim: 1 }) => {
+                    let rows = shape[0] as usize;
+                    let cols = shape[1] as usize;
+                    let half_cols = cols / 2;
+                    let row_bytes = cols * es as usize;
+                    let half_bytes = half_cols * es as usize;
+                    let col_off = rk as usize * half_bytes;
+                    let mut out = Vec::with_capacity(rows * half_bytes);
+                    for r in 0..rows {
+                        let a = r * row_bytes + col_off;
+                        out.extend_from_slice(&raw[a..a + half_bytes]);
+                    }
+                    return Ok((out, es, vec![rows as u64, half_cols as u64]));
+                }
+                _ => return Ok((raw, es, shape)),
+            }
+        }
+        let name = full_name;
         let (dt, shape) = self
             .shapes
             .get(&name)
@@ -2487,6 +2631,24 @@ impl PackReader {
 
     /// The embedding rows of `ids` as f32 (bf16 bits << 16), `[T, D]`.
     fn embed_rows(&self, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
+        if let Some(fq) = &self.fitq {
+            let key = if fq.has("language_model.model.embed_tokens.weight") {
+                "language_model.model.embed_tokens.weight"
+            } else {
+                "model.embed_tokens.weight"
+            };
+            let all = fq.decode_tensor_bf16(key)?;
+            let row_b = 2 * D as usize;
+            let mut out = Vec::with_capacity(ids.len() * D as usize * 4);
+            for &i in ids {
+                let a = i as usize * row_b;
+                for c in all[a..a + row_b].chunks_exact(2) {
+                    let b = u32::from(u16::from_le_bytes([c[0], c[1]])) << 16;
+                    out.extend_from_slice(&b.to_le_bytes());
+                }
+            }
+            return Ok(out);
+        }
         let r = self.recs[0]
             .get("language_model.model.embed_tokens.weight")
             .context("embed_tokens")?;
@@ -5415,6 +5577,87 @@ impl Experts {
             }
             Ok(())
         };
+        // Native `.fitq` expert path: decode each local expert on CPU in parallel and encode
+        // directly into INK6's `MXFP8_E8M0G32` record layout (zero disk repack, zero loss).
+        if let Some(fq) = &pk.fitq {
+            let lay = saber_model::inkling2::mxfp8_layout(D, I);
+            let stride = lay.stride as usize;
+            let ranks: Vec<u32> = match only {
+                Some(r) => vec![r],
+                None => vec![0, 1],
+            };
+            for &r in &ranks {
+                for &l in &layers {
+                    let mut buf = vec![0u8; stride * 64];
+                    let e0 = r * 64;
+                    let results: Vec<anyhow::Result<()>> = std::thread::scope(|sc| {
+                        let workers = std::thread::available_parallelism()
+                            .map(std::num::NonZeroUsize::get)
+                            .unwrap_or(8)
+                            .clamp(1, 16);
+                        let per_w = 64usize.div_ceil(workers);
+                        let mut handles = Vec::new();
+                        for (wi, chunk) in buf.chunks_mut(per_w * stride).enumerate() {
+                            let s0 = wi * per_w;
+                            let fq = fq.as_ref();
+                            handles.push(sc.spawn(move || -> anyhow::Result<()> {
+                                let count = chunk.len() / stride;
+                                for j in 0..count {
+                                    let e = e0 + (s0 + j) as u32;
+                                    let slot = &mut chunk[j * stride..(j + 1) * stride];
+                                    let (gu_f, dn_f) = decode_ink_fitq_expert(fq, l, e)?;
+                                    let (gu_w, gu_ws) = saber_mem::fitq::encode_mxfp8_e8m0_g32(
+                                        &gu_f,
+                                        (2 * I) as usize,
+                                        D as usize,
+                                    );
+                                    let (dn_w, dn_ws) = saber_mem::fitq::encode_mxfp8_e8m0_g32(
+                                        &dn_f, D as usize, I as usize,
+                                    );
+                                    let copy_at = |dst: &mut [u8], off: u64, src: &[u8]| {
+                                        let o = off as usize;
+                                        dst[o..o + src.len()].copy_from_slice(src);
+                                    };
+                                    copy_at(slot, lay.gate_up_w.0, &gu_w);
+                                    copy_at(slot, lay.gate_up_ws.0, &gu_ws);
+                                    copy_at(slot, lay.down_w.0, &dn_w);
+                                    copy_at(slot, lay.down_ws.0, &dn_ws);
+                                }
+                                Ok(())
+                            }));
+                        }
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    for res in results {
+                        res?;
+                    }
+                    let a = card.up(&buf)?;
+                    blobs.insert((r, l), a);
+                }
+            }
+            let mut xp = BTreeMap::new();
+            for &l in &layers {
+                let rec = &man["records"]["mxfp8"];
+                let stride_u64 = rec["stride"].as_u64().context("stride")?;
+                for (pi_, part) in ["gate_up", "down"].iter().enumerate() {
+                    let mut tab = Vec::with_capacity(128 * 3 * 8);
+                    for r in 0..2u32 {
+                        let base = blobs.get(&(r, l)).copied();
+                        for s in 0..64u64 {
+                            for k in ["_w", "_ws", "_wref"] {
+                                let o = rec[format!("{part}{k}")][0]
+                                    .as_u64()
+                                    .context("record offset")?;
+                                let a = base.map_or(0, |b| b + s * stride_u64 + o);
+                                tab.extend_from_slice(&a.to_le_bytes());
+                            }
+                        }
+                    }
+                    xp.insert((l, pi_ as u32), card.up(&tab)?);
+                }
+            }
+            return Ok(Self { kind, xp });
+        }
         // INK41: the one-card view's tier = two PARTS a format, part r = the TP=2 rank r file
         // (experts 64 r .. 64 r + 63 of every layer): the same blobs map, the same 128-slot table
         if pk.view.is_some() {
@@ -5518,6 +5761,48 @@ impl Experts {
         }
         Ok(Self { kind, xp })
     }
+}
+
+/// Decode one Inkling 2 expert `(layer, expert)` from a native `.fitq` container into
+/// `(gate_up [2*I, D], down [D, I])` f32 matrices (supporting both fused `gate_up` and split
+/// `gate_proj` + `up_proj`, with or without `language_model.` prefix).
+fn decode_ink_fitq_expert(
+    fq: &saber_mem::fitq::FitqFile,
+    layer: u32,
+    expert: u32,
+) -> anyhow::Result<(Vec<f32>, Vec<f32>)> {
+    let prefixes = [
+        format!("language_model.model.layers.{layer}.mlp.experts.{expert}"),
+        format!("model.layers.{layer}.mlp.experts.{expert}"),
+        format!("language_model.model.layers.{layer}.mlp.switch_mlp.experts.{expert}"),
+    ];
+    for pre in &prefixes {
+        let gu_fused = format!("{pre}.gate_up");
+        let gu_fused_w = format!("{pre}.gate_up.weight");
+        let dn_a = format!("{pre}.down");
+        let dn_b = format!("{pre}.down_proj.weight");
+        if fq.has(&gu_fused) || fq.has(&gu_fused_w) {
+            let gu_k = if fq.has(&gu_fused) {
+                &gu_fused
+            } else {
+                &gu_fused_w
+            };
+            let dn_k = if fq.has(&dn_a) { &dn_a } else { &dn_b };
+            let (gu, _, _) = fq.decode_matrix_f32(gu_k)?;
+            let (dn, _, _) = fq.decode_matrix_f32(dn_k)?;
+            return Ok((gu, dn));
+        }
+        let g_k = format!("{pre}.gate_proj.weight");
+        let u_k = format!("{pre}.up_proj.weight");
+        if fq.has(&g_k) && fq.has(&u_k) {
+            let (mut g, _, _) = fq.decode_matrix_f32(&g_k)?;
+            let (u, _, _) = fq.decode_matrix_f32(&u_k)?;
+            g.extend_from_slice(&u);
+            let (dn, _, _) = fq.decode_matrix_f32(&dn_b)?;
+            return Ok((g, dn));
+        }
+    }
+    bail!("native .fitq missing Inkling 2 expert L{layer}.E{expert}")
 }
 
 /// INK5: one sequence's per-visit state, allocated up front (a capture allocates nothing).
@@ -12049,6 +12334,9 @@ mod tests {
             shapes: BTreeMap::new(),
             files: std::cell::RefCell::new(BTreeMap::new()),
             t8: None,
+            fitq: None,
+            fitq_splits: BTreeMap::new(),
+            fitq_w8: None,
         };
         let f = crate::inkling2::InkFlags::default();
         assert!(pk()

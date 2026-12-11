@@ -628,16 +628,26 @@ pub fn trunk8_layer(
             .iter()
             .map(|n| format!("{a}{n}.weight"))
             .collect();
-        // the merged bf16 record's prefix rows ARE q|gate, k, v (the W8 rows replace them)
-        let merged = p.raw(rank, &format!("{a}qkv_idx.weight"))?;
-        let mut cat = Vec::new();
-        for n in &qkv {
-            cat.extend(p.raw(rank, n)?);
-        }
-        ensure!(
-            merged.len() > cat.len() && merged[..cat.len()] == cat[..],
-            "layer {l}: qkv_idx's prefix != q|k|v (the W8 prefix order)"
-        );
+        // Option A native FITQ: read the indexer suffix directly without materializing dropped bf16 qkv_idx.
+        let sfx_bytes = if p.fitq().is_some() {
+            if drop {
+                Some(p.raw(rank, &format!("{a}indexer.index_qk_proj.weight"))?)
+            } else {
+                None
+            }
+        } else {
+            // the merged bf16 record's prefix rows ARE q|gate, k, v (the W8 rows replace them)
+            let merged = p.raw(rank, &format!("{a}qkv_idx.weight"))?;
+            let mut cat = Vec::new();
+            for n in &qkv {
+                cat.extend(p.raw(rank, n)?);
+            }
+            ensure!(
+                merged.len() > cat.len() && merged[..cat.len()] == cat[..],
+                "layer {l}: qkv_idx's prefix != q|k|v (the W8 prefix order)"
+            );
+            drop.then(|| merged[cat.len()..].to_vec())
+        };
         let ((w, s, n), (wo, so, _), sg, sgo) = if let Some(ov) = ov {
             (
                 up_i8(o, ov, &qkv, geo_h())?,
@@ -654,10 +664,9 @@ pub fn trunk8_layer(
             )
         };
         // FN61e: the merged record's rows past q|k|v (the indexer) as their own upload
-        let sfx = if drop {
-            o.up(hip, st, &merged[cat.len()..])?
-        } else {
-            0
+        let sfx = match sfx_bytes {
+            Some(b) => o.up(hip, st, &b)?,
+            None => 0,
         };
         Ok(super::exec::T8W {
             w,
@@ -720,6 +729,30 @@ pub fn trunk8_head(
         o.up(hip, st, &p.raw(rank, &wn)?)?,
         o.up(hip, st, &p.raw(rank, &sn)?)?,
     ))
+}
+
+/// WS-7: this rank's rotated int8 (`plain8`) head from the `trunk8i` overlay (vocab half):
+/// `(preshuffled int8 weight, f32 row scales, f32 head.in signs)`.
+pub fn trunk8i_head(
+    ov: &super::trunk8i::Overlay,
+    o: &mut Owned,
+    hip: &HipThread,
+    st: &Stream,
+) -> anyhow::Result<(u64, u64, u64)> {
+    let w = ov.get("lm_head.weight.i8r.w")?;
+    let ws = ov.get("lm_head.weight.i8r.ws")?;
+    let sg = ov.get("signs.head.in")?;
+    let half = super::exec::VOCAB / 2;
+    ensure!(
+        w.len() as u64 == half * geo_h()
+            && ws.len() as u64 == half * 4
+            && sg.len() as u64 == geo_h() * 4,
+        "trunk8i head: w {} B, ws {} B, sg {} B",
+        w.len(),
+        ws.len(),
+        sg.len()
+    );
+    Ok((o.up(hip, st, &w)?, o.up(hip, st, &ws)?, o.up(hip, st, &sg)?))
 }
 
 /// The head rows of this rank (TP=1: all 248,320; TP=2: the rank's vocab half).

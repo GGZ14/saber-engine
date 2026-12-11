@@ -270,8 +270,31 @@ impl XGeom {
         })
     }
 
+    /// Option A native FITQ: TP=2 `TqdMix` (tag-5) expert geometry directly from the boot geometry
+    /// (zero `.xtier` file on disk).
+    #[must_use]
+    pub fn of_fitq() -> XGeom {
+        let (_, _, stride) = record_layout_tqdmix(xsplit::geo_hidden(), xsplit::geo_inter_h());
+        let records = xsplit::geo_layers() * xsplit::geo_experts();
+        XGeom {
+            tp2: true,
+            stride,
+            records,
+            entries: xsplit::geo_experts() as usize + 1,
+            fmt: XtierFormat::TqdMix,
+        }
+    }
+
     /// This boot's geometry: `ep` = [`XGeom::EP`]; `tp2` = both ranks' split headers (equal).
     pub fn of(f: &FnFlags, pack: &Path) -> anyhow::Result<XGeom> {
+        // Option A native FITQ: directly derive TP=2 TqdMix geometry without on-disk .xtier files.
+        if saber_mem::fitq::is_fitq_source(pack) {
+            ensure!(
+                f.experts_fmt() == XtierFormat::TqdMix && f.experts_tp2(),
+                "native FITQ boot requires --fn-experts-fmt tqdmix --fn-experts tp2"
+            );
+            return Ok(XGeom::of_fitq());
+        }
         // FN150: an NVFP4 boot reads both ranks' v2 headers (format, 48 layers, the 676-page
         // stride); the MXFP4 default stays FN2's constants (the worker checks the tag)
         if f.experts_fmt() == XtierFormat::Nvfp4E4m3G16 {
@@ -679,6 +702,67 @@ pub fn shared_macaq_halves(
     }
     let hex: String = h.table_sha256.iter().map(|b| format!("{b:02x}")).collect();
     Ok((v, hex))
+}
+
+/// Option A native FITQ: build rank `rank`'s MACaQ int4 shared-expert halves across all layers in
+/// parallel directly from the `.fitq` container's `shared_expert.{gate,up,down}_proj.weight`
+/// (with `tsh = 1.0`, `t_dn = 1.0`, Hadamard-32, Layout-17) and upload to VRAM.
+pub fn shared_macaq_halves_from_fitq(
+    fitq: &std::sync::Arc<saber_mem::fitq::FitqFile>,
+    o: &mut Owned,
+    hip: &HipThread,
+    st: &Stream,
+    rank: u32,
+) -> anyhow::Result<Vec<[u64; 6]>> {
+    let g = super::boot_geom();
+    let nl = g.layers;
+    let h = g.hidden;
+    let inter = g.shared_inter;
+    let experts = g.experts;
+    let n_workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(8);
+    let layers: Vec<u32> = (0..nl).collect();
+    let chunk_sz = layers.len().div_ceil(n_workers).max(1);
+    type ShqRec = (Vec<u8>, SubLayout);
+    type LayerShq = (u32, Vec<u8>, SubLayout);
+    let built: Vec<anyhow::Result<Vec<LayerShq>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = layers
+            .chunks(chunk_sz)
+            .map(|ch| {
+                let fq = std::sync::Arc::clone(fitq);
+                scope.spawn(move || -> anyhow::Result<Vec<LayerShq>> {
+                    let mut out = Vec::with_capacity(ch.len());
+                    for &l in ch {
+                        let (rec, sub) = fq.build_macaq_shq_half(l, rank, h, inter, experts)?;
+                        out.push((l, rec, sub));
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("fitq shq worker panicked"))
+            .collect()
+    });
+    let mut by_layer: Vec<Option<ShqRec>> = (0..nl).map(|_| None).collect();
+    for res in built {
+        for (l, rec, sub) in res? {
+            by_layer[l as usize] = Some((rec, sub));
+        }
+    }
+    let mut v = Vec::with_capacity(nl as usize);
+    for (l, slot) in by_layer.into_iter().enumerate() {
+        let (rec, sub) = slot.with_context(|| format!("fitq shq: missing layer {l}"))?;
+        let base = o.up(hip, st, &rec)?;
+        let mut a = [0u64; 6];
+        for (i, x) in a.iter_mut().enumerate() {
+            *x = base + sub[i].0;
+        }
+        v.push(a);
+    }
+    Ok(v)
 }
 
 /// The shared expert's six records of layer `l` as ONE whole-layout payload.

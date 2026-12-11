@@ -388,6 +388,195 @@ def cmd_ple(a):
           f"hashes {'SKIPPED (--fast)' if a.fast else 'ok'}, row-order probe worst rel err {worst:.5f} -> {a.out}")
 
 
+# ------------------------------------------------------------------------------------------------ WS-7: plain8 trunk + head
+def _signs_from_bits(bits_bytes, n):
+    """Unpack FitQ packed sign bitmask ([n/32] u32, bit 1 = -1.0, bit 0 = +1.0) -> f32 [n]."""
+    u = np.frombuffer(bits_bytes, "<u4")
+    idx = np.arange(n, dtype=np.uint32)
+    neg = ((u[idx >> 5] >> (idx & 31)) & 1).astype(np.bool_)
+    return np.where(neg, np.float32(-1.0), np.float32(1.0))
+
+
+def _fwht_last(x, blk):
+    """Normalized blockwise Walsh-Hadamard transform along the last axis (numpy, f32)."""
+    orig = x.shape
+    y = x.astype(np.float32, copy=True).reshape(-1, blk)
+    h = 1
+    while h < blk:
+        y = y.reshape(-1, blk // (2 * h), 2, h)
+        a, b = y[:, :, 0, :].copy(), y[:, :, 1, :].copy()
+        y[:, :, 0, :] = a + b
+        y[:, :, 1, :] = a - b
+        h <<= 1
+    return (y.reshape(orig) * np.float32(blk ** -0.5)).astype(np.float32)
+
+
+def _preshuffle_i8(qi):
+    """Saber mtp8/i8r preshuffle for int8 [N, K] (N % 16 == 0, K % 32 == 0) -> u8 [N/16, K*16]."""
+    sys.path.insert(0, os.path.join(REPO, "tools", "capture", "i8tb"))
+    import i8tb_ref as R
+    return R.preshuffle(np.ascontiguousarray(qi, dtype=np.int8).view(np.uint8)).reshape(qi.shape[0] // 16, -1)
+
+
+def _read_plain8_or_exact(rd, name, target_sg, hk, allow_unrot_out):
+    """Read a FitQ `plain8` (or `exact` bf16) weight -> `(qi int8 [N,K], s_row f32 [N], sg_in f32 [K])`.
+    Fast path: `plain8` with `rot_out == 1`, `rot_in == hk`, and matching `sign_in` -> ZERO re-quantization."""
+    r = rd.record(name)
+    N, K = r["shape"]
+    if r["kind"] == "plain8":
+        sg = _signs_from_bits(rd.part(r["sign_in"], "bits"), K)
+        u8 = np.frombuffer(rd.part(name, "u8"), np.uint8).reshape(N, K)
+        qi = (u8.astype(np.int16) - 128).astype(np.int8)
+        s = np.frombuffer(rd.part(name, "s_row"), "<u2").view("<f2").astype(np.float32)
+        if r["rot_out"] == 1 and r["rot_in"] == hk and (target_sg is None or np.array_equal(sg, target_sg)):
+            return qi, s, sg, True
+        need(allow_unrot_out or r["rot_out"] == 1,
+             f"{name}: plain8 has rot_out={r['rot_out']} (aligned releases use rot_out=1; pass --unrot-out to convert)")
+        # Reconstruct rotated-in or unrotated matrix and re-align to `(target_sg, hk, rot_out=1)`.
+        w = qi.astype(np.float32) * s[:, None]
+        if r["rot_out"] > 1:
+            out_sg = _signs_from_bits(rd.part(name, "out_signs"), N)
+            w = (_fwht_last(w.T, r["rot_out"]) * out_sg[None, :]).T
+        if r["rot_in"] != hk or (target_sg is not None and not np.array_equal(sg, target_sg)):
+            w = _fwht_last(w, r["rot_in"]) * sg[None, :]
+            sg = target_sg if target_sg is not None else sg
+            w = _fwht_last(w * sg[None, :], hk)
+        s_new = (np.abs(w).max(axis=1) / 127.0).astype(np.float16).astype(np.float32)
+        safe = np.where(s_new > 0, s_new, 1.0).astype(np.float32)
+        qi_new = np.clip(np.rint(np.where(s_new[:, None] > 0, w / safe[:, None], 0.0)), -127, 127).astype(np.int8)
+        return qi_new, s_new, sg, False
+    need(r["kind"] == "exact", f"{name}: expected plain8 or exact, got {r['kind']}")
+    raw = np.frombuffer(rd.part(name, "raw"), "<u2").reshape(N, K)
+    w = (raw.astype(np.uint32) << 16).view(np.float32)
+    need(target_sg is not None, f"{name}: exact tensor needs a shared input sign group")
+    wr = _fwht_last(w * target_sg[None, :], hk)
+    s_new = (np.abs(wr).max(axis=1) / 127.0).astype(np.float16).astype(np.float32)
+    safe = np.where(s_new > 0, s_new, 1.0).astype(np.float32)
+    qi_new = np.clip(np.rint(np.where(s_new[:, None] > 0, wr / safe[:, None], 0.0)), -127, 127).astype(np.int8)
+    return qi_new, s_new, target_sg, False
+
+
+def cmd_trunk(a):
+    """WS-7: import a `.fitq` file's `plain8` trunk + `lm_head` directly into `rank{0,1}/trunk8i.{pack,json}`
+    (zero re-quantization when `rot_out == 1` and `rot_in == hk`; `--unrot-out` converts legacy `rot_out == 128`)."""
+    rd, path = open_file(a.fitq, a.fast)
+    T = rd.hdr["tensors"]
+    hk = 128 if a.rot == "had128" else 2048
+    nl = a.layers
+    os.makedirs(a.out, exist_ok=True)
+    for r in (0, 1):
+        os.makedirs(os.path.join(a.out, f"rank{r}"), exist_ok=True)
+    fs = [open(os.path.join(a.out, f"rank{r}", "trunk8i.pack"), "wb") for r in (0, 1)]
+    idx = [[], []]
+    signs_done = set()
+    zero_req = 0
+    total_rec = 0
+
+    def put(r, name, src, arr, cls):
+        b = np.ascontiguousarray(arr).tobytes()
+        off = fs[r].tell()
+        fs[r].write(b)
+        fs[r].write(b"\0" * ((-fs[r].tell()) % 4096))
+        idx[r].append({
+            "name": name, "source": src, "class": cls, "shape": list(arr.shape), "dtype": str(arr.dtype),
+            "storage": {"pack": "trunk8i.pack", "data_off": off, "length": len(b),
+                        "sha256": hashlib.sha256(b).hexdigest()},
+        })
+
+    # 1. lm_head.weight (col-parallel vocab halves)
+    qi, s, sg, zr = _read_plain8_or_exact(rd, "lm_head.weight", None, hk, a.unrot_out)
+    zero_req += int(zr)
+    total_rec += 1
+    half_v = qi.shape[0] // 2
+    for r in (0, 1):
+        put(r, "lm_head.weight.i8r.w", "lm_head.weight", _preshuffle_i8(qi[r * half_v:(r + 1) * half_v]), "trunk8i")
+        put(r, "lm_head.weight.i8r.ws", "lm_head.weight", s[r * half_v:(r + 1) * half_v], "trunk8i")
+        put(r, "signs.head.in", "lm_head.weight", sg, "trunk8i.signs")
+        signs_done.add((r, "head.in"))
+
+    # 2. Per-layer GDN (3:1) and QSA trunk projections
+    for L in range(nl):
+        pre = f"model.language_model.layers.{L}"
+        qkv_nm = f"{pre}.linear_attn.in_proj_qkv.weight"
+        if qkv_nm in T:
+            z_nm = f"{pre}.linear_attn.in_proj_z.weight"
+            out_nm = f"{pre}.linear_attn.out_proj.weight"
+            qkv_i, qkv_s, sg_in, zr1 = _read_plain8_or_exact(rd, qkv_nm, None, hk, a.unrot_out)
+            z_i, z_s, _, zr2 = _read_plain8_or_exact(rd, z_nm, sg_in, hk, a.unrot_out)
+            zero_req += int(zr1) + int(zr2)
+            total_rec += 2
+            # Qwen4 GDN Q[2048] + K[2048] + V[4096] + Z[4096] -> per-rank [Q/2, K/2, V/2, Z/2]
+            src_m = f"layer.{L}.gdn.in_proj_qkvz.w"
+            for r in (0, 1):
+                qi_r = np.concatenate([
+                    qkv_i[r * 1024:(r + 1) * 1024],
+                    qkv_i[2048 + r * 1024:2048 + (r + 1) * 1024],
+                    qkv_i[4096 + r * 2048:4096 + (r + 1) * 2048],
+                    z_i[r * 2048:(r + 1) * 2048],
+                ], axis=0)
+                s_r = np.concatenate([
+                    qkv_s[r * 1024:(r + 1) * 1024],
+                    qkv_s[2048 + r * 1024:2048 + (r + 1) * 1024],
+                    qkv_s[4096 + r * 2048:4096 + (r + 1) * 2048],
+                    z_s[r * 2048:(r + 1) * 2048],
+                ], axis=0)
+                put(r, f"{src_m}.i8r.w", src_m, _preshuffle_i8(qi_r), "trunk8i")
+                put(r, f"{src_m}.i8r.ws", src_m, s_r, "trunk8i")
+                put(r, f"signs.L{L}.gdn.in", src_m, sg_in, "trunk8i.signs")
+            oi, os_, sg_out, zr3 = _read_plain8_or_exact(rd, out_nm, None, hk, a.unrot_out)
+            zero_req += int(zr3)
+            total_rec += 1
+            hk_r = oi.shape[1] // 2
+            for r in (0, 1):
+                put(r, f"{out_nm}.i8r.w", out_nm, _preshuffle_i8(oi[:, r * hk_r:(r + 1) * hk_r]), "trunk8i")
+                put(r, f"{out_nm}.i8r.ws", out_nm, os_, "trunk8i")
+                put(r, f"signs.L{L}.gdn.out", out_nm, sg_out[r * hk_r:(r + 1) * hk_r], "trunk8i.signs")
+        else:
+            q_nm = f"{pre}.self_attn.q_proj.weight"
+            k_nm = f"{pre}.self_attn.k_proj.weight"
+            v_nm = f"{pre}.self_attn.v_proj.weight"
+            o_nm = f"{pre}.self_attn.o_proj.weight"
+            qi_q, qs_q, sg_in, zrq = _read_plain8_or_exact(rd, q_nm, None, hk, a.unrot_out)
+            qi_k, qs_k, _, zrk = _read_plain8_or_exact(rd, k_nm, sg_in, hk, a.unrot_out)
+            qi_v, qs_v, _, zrv = _read_plain8_or_exact(rd, v_nm, sg_in, hk, a.unrot_out)
+            zero_req += int(zrq) + int(zrk) + int(zrv)
+            total_rec += 3
+            for nm, qm, sm in ((q_nm, qi_q, qs_q), (k_nm, qi_k, qs_k), (v_nm, qi_v, qs_v)):
+                hn = qm.shape[0] // 2
+                for r in (0, 1):
+                    put(r, f"{nm}.i8r.w", nm, _preshuffle_i8(qm[r * hn:(r + 1) * hn]), "trunk8i")
+                    put(r, f"{nm}.i8r.ws", nm, sm[r * hn:(r + 1) * hn], "trunk8i")
+            for r in (0, 1):
+                put(r, f"signs.L{L}.qsa.in", q_nm, sg_in, "trunk8i.signs")
+            oi, os_, sg_out, zro = _read_plain8_or_exact(rd, o_nm, None, hk, a.unrot_out)
+            zero_req += int(zro)
+            total_rec += 1
+            hk_r = oi.shape[1] // 2
+            for r in (0, 1):
+                put(r, f"{o_nm}.i8r.w", o_nm, _preshuffle_i8(oi[:, r * hk_r:(r + 1) * hk_r]), "trunk8i")
+                put(r, f"{o_nm}.i8r.ws", o_nm, os_, "trunk8i")
+                put(r, f"signs.L{L}.qsa.o", o_nm, sg_out[r * hk_r:(r + 1) * hk_r], "trunk8i.signs")
+        if L % 10 == 0 or L == nl - 1:
+            print(f"  trunk L{L}/{nl} done", flush=True)
+
+    for r in (0, 1):
+        fs[r].close()
+        json.dump({
+            "format": "i8tb-trunk8i/1",
+            "source_pack": "",
+            "fitq_source": os.path.basename(path),
+            "fitq_weights_sha256": rd.hdr["meta"]["weights_sha256"],
+            "rot": a.rot,
+            "credit": "FITQ by Morrowmake, Apache-2.0 (github.com/Morrowmake/fitq); see FITQ-LICENSE",
+            "bytes": os.path.getsize(os.path.join(a.out, f"rank{r}", "trunk8i.pack")),
+            "records": idx[r],
+        }, open(os.path.join(a.out, f"rank{r}", "trunk8i.json"), "w"), indent=1)
+    lic = os.path.join(os.path.dirname(os.path.abspath(path)), "LICENSE")
+    if os.path.exists(lic):
+        shutil.copyfile(lic, os.path.join(a.out, "FITQ-LICENSE"))
+    print(f"FITQ TRUNK OK: {nl} layers + lm_head -> {a.out} (rot {a.rot}, zero-requant {zero_req}/{total_rec})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -404,9 +593,16 @@ def main():
     p3.add_argument("out")
     p3.add_argument("--base-index", default="/mnt/nvme/saber-packs/qwen4-35b-base/ple/ple_index.json")
     p3.add_argument("--fast", action="store_true", help="skip the served records' sha256")
+    p4 = sp.add_parser("trunk", help="WS-7: import FitQ plain8 trunk + lm_head into trunk8i.{pack,json}")
+    p4.add_argument("fitq")
+    p4.add_argument("out")
+    p4.add_argument("--layers", type=int, default=40)
+    p4.add_argument("--rot", choices=["had128", "had2048"], default="had128")
+    p4.add_argument("--unrot-out", action="store_true", help="convert legacy rot_out=128 plain8 records to rot_out=1")
+    p4.add_argument("--fast", action="store_true")
     a = ap.parse_args()
     try:
-        {"plan": cmd_plan, "import": cmd_import, "ple": cmd_ple}[a.cmd](a)
+        {"plan": cmd_plan, "import": cmd_import, "ple": cmd_ple, "trunk": cmd_trunk}[a.cmd](a)
     except (Refuse, S.Refuse) as e:
         print(str(e), file=sys.stderr)
         sys.exit(3)

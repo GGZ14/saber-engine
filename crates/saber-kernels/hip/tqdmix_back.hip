@@ -646,6 +646,7 @@ template <> struct MixC<4> { static constexpr int fam = Q3F2, nl = 3, tb = 128, 
 template <> struct MixC<5> { static constexpr int fam = Q3F3, nl = 6, tb = 160, c256 = 29312; };  // t5
 template <> struct MixC<6> { static constexpr int fam = Q3F4, nl = 3, tb = 192, c256 = 28800; };  // t6
 template <int V> struct MixIC { static constexpr int value = V; };
+__device__ __forceinline__ long long mix_centre(int cd) { return cd == 2 ? 32347ll : cd == 3 ? 5376ll : cd == 4 ? 7296ll : cd == 5 ? 29312ll : 28800ll; }
 // lane plans a code (idx 2..6), 20 words a lane: off[6] sh[2] ka[2] kb[2] fsa[2] fma[2] fsb[2] fmb[2]
 __device__ const u32 MIX_PLAN[5][32 * 20] = {
   {0x5Cu, 0x0u, 0x5Cu, 0x0u, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x4u, 0x4u, 0x8u, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x8u, 0xCu, 0x8u, 0xCu, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0xCu, 0x10u, 0x10u, 0x14u, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x14u, 0x18u, 0x14u, 0x18u, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x18u, 0x1Cu, 0x1Cu, 0x20u, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x20u, 0x24u, 0x20u, 0x24u, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x24u, 0x28u, 0x28u, 0x2Cu, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x2Cu, 0x30u, 0x2Cu, 0x30u, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x30u, 0x34u, 0x34u, 0x38u, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x38u, 0x3Cu, 0x38u, 0x3Cu, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x3Cu, 0x40u, 0x40u, 0x44u, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x44u, 0x48u, 0x44u, 0x48u, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x48u, 0x4Cu, 0x4Cu, 0x50u, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x50u, 0x54u, 0x50u, 0x54u, 0x0u, 0x0u, 0x14u, 0x8u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x54u, 0x58u, 0x58u, 0x5Cu, 0x0u, 0x0u, 0x4u, 0x18u, 0x229C08B7u, 0x1721C301u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x4u, 0x0u, 0x4u, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x4u, 0x8u, 0x4u, 0x8u, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0xCu, 0x10u, 0xCu, 0x10u, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x10u, 0x14u, 0x10u, 0x14u, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x18u, 0x1Cu, 0x18u, 0x1Cu, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x1Cu, 0x20u, 0x1Cu, 0x20u, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x24u, 0x28u, 0x24u, 0x28u, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x28u, 0x2Cu, 0x28u, 0x2Cu, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x30u, 0x34u, 0x30u, 0x34u, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x34u, 0x38u, 0x34u, 0x38u, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x3Cu, 0x40u, 0x3Cu, 0x40u, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x40u, 0x44u, 0x40u, 0x44u, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x48u, 0x4Cu, 0x48u, 0x4Cu, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x4Cu, 0x50u, 0x4Cu, 0x50u, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x54u, 0x58u, 0x54u, 0x58u, 0x0u, 0x0u, 0x1Cu, 0x10u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x58u, 0x5Cu, 0x58u, 0x5Cu, 0x0u, 0x0u, 0xCu, 0x0u, 0x1CBE79B1u, 0xEF93FDEDu, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u},
@@ -656,26 +657,32 @@ __device__ const u32 MIX_PLAN[5][32 * 20] = {
 };
 template <int CD>
 struct PlanM {
-  u32 off[6], sh[2], ka[2], kb[2], fsa[2], fma[2], fsb[2], fmb[2];
+  static constexpr int NL = MixC<CD>::nl;
+  static constexpr int FAM = MixC<CD>::fam;
+  u32 off[NL], sh[2], ka[2];
+  u32 kb[FAM >= Q3F2 ? 2 : 1];
+  u32 fsa[FAM != SY ? 2 : 1];
   __device__ __forceinline__ explicit PlanM(int lane) {
     const u32* r = MIX_PLAN[CD - 2] + lane * 20;
 #pragma unroll
-    for (int i = 0; i < 6; i++) off[i] = r[i];
+    for (int i = 0; i < NL; i++) off[i] = r[i];
 #pragma unroll
     for (int j = 0; j < 2; j++) {
-      sh[j] = r[6 + j]; ka[j] = r[8 + j]; kb[j] = r[10 + j];
-      fsa[j] = r[12 + j]; fma[j] = r[14 + j]; fsb[j] = r[16 + j]; fmb[j] = r[18 + j];
+      sh[j] = r[6 + j];
+      ka[j] = r[8 + j];
+      if constexpr (FAM >= Q3F2) kb[j] = r[10 + j];
+      if constexpr (FAM != SY) fsa[j] = r[12 + j];
     }
   }
 };
 template <int CD>
-__device__ __forceinline__ void ldwm(__amdgpu_buffer_rsrc_t rs, int soff, const PlanM<CD>& P, u32 (&w)[6]) {
+__device__ __forceinline__ void ldwm(__amdgpu_buffer_rsrc_t rs, int soff, const PlanM<CD>& P, u32 (&w)[MixC<CD>::nl]) {
 #pragma unroll
   for (int i = 0; i < MixC<CD>::nl; i++) w[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, (int)P.off[i], soff, 0);
 }
 __device__ __forceinline__ u32 mix_nib(u32 A) { return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu); }
 template <int CD>
-__device__ __forceinline__ v2i fragm(const u32 (&w)[6], const PlanM<CD>& P) {
+__device__ __forceinline__ v2i fragm(const u32 (&w)[MixC<CD>::nl], const PlanM<CD>& P) {
   constexpr int F = MixC<CD>::fam;
   v2i r;
   if constexpr (F == SY) {
@@ -705,7 +712,9 @@ __device__ __forceinline__ v2i fragm(const u32 (&w)[6], const PlanM<CD>& P) {
       } else if constexpr (F == Q3F4) {
         r[j] = (int)((c << 2) + ((w[2] >> P.fsa[j]) & 0x0F0F0F0Fu) * 3u);
       } else {
-        const u32 f = ((w[2 + 2 * j] >> P.fsa[j]) & P.fma[j]) | ((w[3 + 2 * j] >> P.fsb[j]) & P.fmb[j]);
+        const int ln = (int)(threadIdx.x & 31);
+        const u32* mr = MIX_PLAN[CD - 2] + ln * 20;
+        const u32 f = ((w[2 + 2 * j] >> P.fsa[j]) & mr[14 + j]) | ((w[3 + 2 * j] >> mr[16 + j]) & mr[18 + j]);
         r[j] = (int)((c << 2) + f * 7u);
       }
     }
@@ -833,12 +842,6 @@ __device__ __forceinline__ void t4b_body(const unsigned long long* __restrict__ 
   const int wv = NW > 1 ? __builtin_amdgcn_readfirstlane(threadIdx.x >> 5) : 0;
   const int wave = wv % NW, rg = wv / NW * (NW - 1);
   const char* rec = (const char*)recs[__builtin_amdgcn_readfirstlane(slot)];
-  const int cd_ = mix_code<WOFF == 0u>(rec);
-  const float ku_ = mix_ku<WOFF == 0u>(rec);
-  auto tail_ = [&](auto cdc_) {
-    constexpr int CD = decltype(cdc_)::value;
-    constexpr int c256_ = MixC<CD>::c256;
-    const PlanM<CD> P(lane);
   const int h = lane >> 4;
   int xoff[MT];
 #pragma unroll
@@ -847,13 +850,16 @@ __device__ __forceinline__ void t4b_body(const unsigned long long* __restrict__ 
     xoff[m] = (tok < cnt ? T4B_ROW(r0 + tok) : 0) * K + 8 * h;  // a dead column reads the all-zero row 0
   }
   const __amdgpu_buffer_rsrc_t xs = RSRC(X);
-  const __amdgpu_buffer_rsrc_t ws = RSRC(t4b_uni(rec + WOFF + (size_t)__builtin_amdgcn_readfirstlane(nt) * KT * MixC<CD>::tb));
   v8i acc[MT];
 #pragma unroll
   for (int m = 0; m < MT; m++) acc[m] = (v8i){0, 0, 0, 0, 0, 0, 0, 0};
-  constexpr int D = 8, J = KT / NW, NG = J / D;
+  auto dec_ = [&](auto cdc_) {
+    constexpr int CD = decltype(cdc_)::value;
+    const PlanM<CD> P(lane);
+  const __amdgpu_buffer_rsrc_t ws = RSRC(t4b_uni(rec + WOFF + (size_t)__builtin_amdgcn_readfirstlane(nt) * KT * MixC<CD>::tb));
+  constexpr int D = (MixC<CD>::nl > 4 ? 4 : 8), J = KT / NW, NG = J / D;
   static_assert(KT % NW == 0 && J % D == 0, "t4b_body: k tiles a wave by groups of D");
-  u32 cw[D][6], nw[D][6];
+  u32 cw[D][MixC<CD>::nl], nw[D][MixC<CD>::nl];
 #pragma unroll
   for (int d = 0; d < D; d++) ldwm<CD>(ws, (wave + NW * d) * MixC<CD>::tb, P, cw[d]);
   wait();
@@ -877,7 +883,16 @@ __device__ __forceinline__ void t4b_body(const unsigned long long* __restrict__ 
 #pragma unroll
     for (int d = 0; d < D; d++)
 #pragma unroll
-      for (int i = 0; i < 6; i++) cw[d][i] = nw[d][i];
+      for (int i = 0; i < MixC<CD>::nl; i++) cw[d][i] = nw[d][i];
+  }
+  };
+  switch (mix_code<WOFF == 0u>(rec)) {
+    case 2: dec_(MixIC<2>{}); break;
+    case 3: dec_(MixIC<3>{}); break;
+    case 4: dec_(MixIC<4>{}); break;
+    case 5: dec_(MixIC<5>{}); break;
+    case 6: dec_(MixIC<6>{}); break;
+    default: __builtin_trap();
   }
   if constexpr (NW > 1) {
     if (wave > 0) {
@@ -895,6 +910,8 @@ __device__ __forceinline__ void t4b_body(const unsigned long long* __restrict__ 
 #pragma unroll
         for (int i = 0; i < 8; i++) acc[m][i] += red[rg + w][m][i * 32 + lane];
   }
+  const float ku_ = mix_ku<WOFF == 0u>(rec);
+  const long long c256_ = mix_centre(mix_code<WOFF == 0u>(rec));
   const _Float16* srow = (const _Float16*)(rec + SOFF);
 #pragma unroll
   for (int m = 0; m < MT; m++) {
@@ -903,15 +920,6 @@ __device__ __forceinline__ void t4b_body(const unsigned long long* __restrict__ 
       if constexpr (EPI) epi_l(acc[m], nt, h, tok, T4B_ROW(r0 + tok), sx, sa, srow, L, ku_, c256_);
       else epi(acc[m], nt, h, r0 + tok, T4B_ROW(r0 + tok), sx, sa, srow, N, Y, ku_, c256_);
     }
-  }
-  };
-  switch (cd_) {
-    case 2: tail_(MixIC<2>{}); break;
-    case 3: tail_(MixIC<3>{}); break;
-    case 4: tail_(MixIC<4>{}); break;
-    case 5: tail_(MixIC<5>{}); break;
-    case 6: tail_(MixIC<6>{}); break;
-    default: __builtin_trap();
   }
 }
 
@@ -1357,22 +1365,33 @@ __device__ __forceinline__ void t4h_pf(const unsigned long long* __restrict__ re
   const int slot = tab[3 * item], cnt = tab[3 * item + 1], r0 = tab[3 * item + 2];
   if (cnt == 0) return;  // an empty item (a dead / shared route tile): block-uniform, before any barrier
   const char* rec = (const char*)recs[__builtin_amdgcn_readfirstlane(slot)];
-  const int cd_ = mix_code<WOFF == 0u>(rec);
-  const float ku_ = mix_ku<WOFF == 0u>(rec);
-  auto tail_ = [&](auto cdc_) {
+  auto dec_ = [&](auto cdc_) {
     constexpr int CD = decltype(cdc_)::value;
-    constexpr int c256_ = MixC<CD>::c256;
     const PlanM<CD> P(lane);
   const __amdgpu_buffer_rsrc_t ws = RSRC(t4b_uni(rec + WOFF + (size_t)nt * KT * MixC<CD>::tb));
   {
-    u32 w[KW][6];
+    constexpr int CS_ = 4;
+    for (int j0_ = 0; j0_ < KW; j0_ += CS_) {
+      u32 w[CS_][MixC<CD>::nl];
 #pragma unroll
-    for (int j = 0; j < KW; j++) ldwm<CD>(ws, (wave + 8 * j) * MixC<CD>::tb, P, w[j]);
+      for (int jj_ = 0; jj_ < CS_; jj_++) { const int j = j0_ + jj_; ldwm<CD>(ws, (wave + 8 * j) * MixC<CD>::tb, P, w[jj_]); }
 #pragma unroll
-    for (int j = 0; j < KW; j++) slab[(wave + 8 * j) * 32 + lane] = fragm<CD>(w[j], P);
+      for (int jj_ = 0; jj_ < CS_; jj_++) { const int j = j0_ + jj_; slab[(wave + 8 * j) * 32 + lane] = fragm<CD>(w[jj_], P); }
+    }
   }
   __syncthreads();
+  };
+  switch (mix_code<WOFF == 0u>(rec)) {
+    case 2: dec_(MixIC<2>{}); break;
+    case 3: dec_(MixIC<3>{}); break;
+    case 4: dec_(MixIC<4>{}); break;
+    case 5: dec_(MixIC<5>{}); break;
+    case 6: dec_(MixIC<6>{}); break;
+    default: __builtin_trap();
+  }
   const __amdgpu_buffer_rsrc_t xs = RSRC(X);
+  const float ku_ = mix_ku<WOFF == 0u>(rec);
+  const long long c256_ = mix_centre(mix_code<WOFF == 0u>(rec));
   const _Float16* srow = (const _Float16*)(rec + SOFF);
   const int ntt = (cnt + 15) >> 4, t0 = wave & 3, kh = wave >> 2, k0 = kh * KH;
   for (int tb = 0; tb < ntt; tb += 4) {  // block-uniform trip count (the barriers below)
@@ -1409,15 +1428,6 @@ __device__ __forceinline__ void t4h_pf(const unsigned long long* __restrict__ re
       if (live) epi(acc, nt, h, r0 + tok, rows[r0 + tok], sx, sa, srow, N, Y, ku_, c256_);
     }
     __syncthreads();
-  }
-  };
-  switch (cd_) {
-    case 2: tail_(MixIC<2>{}); break;
-    case 3: tail_(MixIC<3>{}); break;
-    case 4: tail_(MixIC<4>{}); break;
-    case 5: tail_(MixIC<5>{}); break;
-    case 6: tail_(MixIC<6>{}); break;
-    default: __builtin_trap();
   }
 }
 extern "C" __global__ __launch_bounds__(256) void tqd4h_gu_pf_g16(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
@@ -1499,23 +1509,34 @@ __device__ __forceinline__ void t4i_dn_pf(const unsigned long long* __restrict__
   if (cnt == 0) return;  // an empty item (a dead / shared route tile): block-uniform, before any barrier
   const int us = __builtin_amdgcn_readfirstlane(slot);
   const char* rec = (const char*)recs[us];
-  const int cd_ = mix_code<WOFF == 0u>(rec);
-  const float ku_ = mix_ku<WOFF == 0u>(rec);
-  auto tail_ = [&](auto cdc_) {
-    constexpr int CD = decltype(cdc_)::value;
-    constexpr int c256_ = MixC<CD>::c256;
-    const PlanM<CD> P(lane);
-  const int nt = nb * 8 + wave;
-  const __amdgpu_buffer_rsrc_t ws = RSRC(t4b_uni(rec + WOFF + (size_t)nt * KT * MixC<CD>::tb));
   v2i a[KT];
+  const int nt = nb * 8 + wave;
+  auto dec_ = [&](auto cdc_) {
+    constexpr int CD = decltype(cdc_)::value;
+    const PlanM<CD> P(lane);
+  const __amdgpu_buffer_rsrc_t ws = RSRC(t4b_uni(rec + WOFF + (size_t)nt * KT * MixC<CD>::tb));
   {
-    u32 w[KT][6];
+    constexpr int CS_ = 4;
+    for (int j0_ = 0; j0_ < KT; j0_ += CS_) {
+      u32 w[CS_][MixC<CD>::nl];
 #pragma unroll
-    for (int j = 0; j < KT; j++) ldwm<CD>(ws, j * MixC<CD>::tb, P, w[j]);
+      for (int jj_ = 0; jj_ < CS_; jj_++) { const int j = j0_ + jj_; ldwm<CD>(ws, j * MixC<CD>::tb, P, w[jj_]); }
 #pragma unroll
-    for (int j = 0; j < KT; j++) a[j] = fragm<CD>(w[j], P);
+      for (int jj_ = 0; jj_ < CS_; jj_++) { const int j = j0_ + jj_; a[j] = fragm<CD>(w[jj_], P); }
+    }
+  }
+  };
+  switch (mix_code<WOFF == 0u>(rec)) {
+    case 2: dec_(MixIC<2>{}); break;
+    case 3: dec_(MixIC<3>{}); break;
+    case 4: dec_(MixIC<4>{}); break;
+    case 5: dec_(MixIC<5>{}); break;
+    case 6: dec_(MixIC<6>{}); break;
+    default: __builtin_trap();
   }
   const __amdgpu_buffer_rsrc_t xs = RSRC(X);
+  const float ku_ = mix_ku<WOFF == 0u>(rec);
+  const long long c256_ = mix_centre(mix_code<WOFF == 0u>(rec));
   const _Float16* srow = (const _Float16*)(rec + SOFF);
   const u32* __restrict__ sig = (const u32*)(uintptr_t)xdn[us + 2] + 32;
   const int ntt = (cnt + 15) >> 4;
@@ -1547,15 +1568,6 @@ __device__ __forceinline__ void t4i_dn_pf(const unsigned long long* __restrict__
     t4i_epi_rows(Y, sig, r0 + 16 * tb, mr, nb, L);
     __syncthreads();
   }
-  };
-  switch (cd_) {
-    case 2: tail_(MixIC<2>{}); break;
-    case 3: tail_(MixIC<3>{}); break;
-    case 4: tail_(MixIC<4>{}); break;
-    case 5: tail_(MixIC<5>{}); break;
-    case 6: tail_(MixIC<6>{}); break;
-    default: __builtin_trap();
-  }
 }
 
 // ================================================================ TQD-I: gate_up at TWO n tiles a block (tm 4 band)
@@ -1578,23 +1590,34 @@ __device__ __forceinline__ void t4i_gu_n2(const unsigned long long* __restrict__
   if (cnt == 0) return;  // block-uniform, before any barrier
   if (cnt > 64) __builtin_trap();
   const char* rec = (const char*)recs[__builtin_amdgcn_readfirstlane(slot)];
-  const int cd_ = mix_code<WOFF == 0u>(rec);
-  const float ku_ = mix_ku<WOFF == 0u>(rec);
-  auto tail_ = [&](auto cdc_) {
+  auto dec_ = [&](auto cdc_) {
     constexpr int CD = decltype(cdc_)::value;
-    constexpr int c256_ = MixC<CD>::c256;
     const PlanM<CD> P(lane);
 #pragma unroll
   for (int q = 0; q < 2; q++) {
     const __amdgpu_buffer_rsrc_t ws = RSRC(t4b_uni(rec + WOFF + (size_t)(2 * np + q) * KT * MixC<CD>::tb));
-    u32 w[KW][6];
+    constexpr int CS_ = 4;
+    for (int j0_ = 0; j0_ < KW; j0_ += CS_) {
+      u32 w[CS_][MixC<CD>::nl];
 #pragma unroll
-    for (int j = 0; j < KW; j++) ldwm<CD>(ws, (wave + 8 * j) * MixC<CD>::tb, P, w[j]);
+      for (int jj_ = 0; jj_ < CS_; jj_++) { const int j = j0_ + jj_; ldwm<CD>(ws, (wave + 8 * j) * MixC<CD>::tb, P, w[jj_]); }
 #pragma unroll
-    for (int j = 0; j < KW; j++) slab[(q * KT + wave + 8 * j) * 32 + lane] = fragm<CD>(w[j], P);
+      for (int jj_ = 0; jj_ < CS_; jj_++) { const int j = j0_ + jj_; slab[(q * KT + wave + 8 * j) * 32 + lane] = fragm<CD>(w[jj_], P); }
+    }
   }
   __syncthreads();
+  };
+  switch (mix_code<WOFF == 0u>(rec)) {
+    case 2: dec_(MixIC<2>{}); break;
+    case 3: dec_(MixIC<3>{}); break;
+    case 4: dec_(MixIC<4>{}); break;
+    case 5: dec_(MixIC<5>{}); break;
+    case 6: dec_(MixIC<6>{}); break;
+    default: __builtin_trap();
+  }
   const __amdgpu_buffer_rsrc_t xs = RSRC(X);
+  const float ku_ = mix_ku<WOFF == 0u>(rec);
+  const long long c256_ = mix_centre(mix_code<WOFF == 0u>(rec));
   const _Float16* srow = (const _Float16*)(rec + SOFF);
   const int ntt = (cnt + 15) >> 4, t0 = wave & 3, kh = wave >> 2, k0 = kh * KH;
   const int tok = 16 * t0 + (lane & 15);
@@ -1641,15 +1664,6 @@ __device__ __forceinline__ void t4i_gu_n2(const unsigned long long* __restrict__
       epi(acc0, 2 * np, h, r0 + tok, rows[r0 + tok], sx, sa, srow, N, Y, ku_, c256_);
       epi(acc1, 2 * np + 1, h, r0 + tok, rows[r0 + tok], sx, sa, srow, N, Y, ku_, c256_);
     }
-  }
-  };
-  switch (cd_) {
-    case 2: tail_(MixIC<2>{}); break;
-    case 3: tail_(MixIC<3>{}); break;
-    case 4: tail_(MixIC<4>{}); break;
-    case 5: tail_(MixIC<5>{}); break;
-    case 6: tail_(MixIC<6>{}); break;
-    default: __builtin_trap();
   }
 }
 extern "C" __global__ __launch_bounds__(256) void tqd4i_dn_pf_epi(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y, const unsigned long long* __restrict__ xdn) {

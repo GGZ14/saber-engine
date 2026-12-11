@@ -15,10 +15,11 @@ enum class RowSrc { Uniform, Ragged };      // q_len for every sequence, or cu_q
 enum class MaskBy { Causal, Ancestor, Bits };
 enum class Tail { Partial, Merge, MergeDrop };
 
-template <int GQA_, int NW_, bool KV8_, KeyMap KM_, RowSrc RS_, MaskBy MB_, Tail TL_>
+template <int GQA_, int NW_, bool KV8_, KeyMap KM_, RowSrc RS_, MaskBy MB_, Tail TL_, bool I8_ = false>
 struct DecodeSpec {
   static constexpr int GQA = GQA_, NW = NW_;
   static constexpr bool KV8 = KV8_;
+  static constexpr bool I8 = I8_;
   static constexpr KeyMap KM = KM_;
   static constexpr RowSrc RS = RS_;
   static constexpr MaskBy MB = MB_;
@@ -285,14 +286,22 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
       return wv + NW * n;
     }
   };
-  auto v_put = [&](int job, u32x4 raw) {
+  auto v_put = [&](int job, u32x4 raw, float vsc) {
     const int kg = job & 1;
     if constexpr (S::KV8) {
       const int d = 64 * (job >> 1) + 16 * vg + 2 * vi;
       u32x2 ev, od;
       unzip_pairs(raw, ev, od);
-      *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = e4m3x8_to_f16(ev);
-      *lds_ptr((f16x8*)&sm.vt[(d + 1) * VR + 8 * kg]) = e4m3x8_to_f16(od);
+      if constexpr (S::I8) {
+        float sv[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sv[k] = __shfl(vsc, 8 * vg + k, 32);
+        *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = i8x8_to_f16_v(ev, sv);
+        *lds_ptr((f16x8*)&sm.vt[(d + 1) * VR + 8 * kg]) = i8x8_to_f16_v(od, sv);
+      } else {
+        *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = e4m3x8_to_f16(ev);
+        *lds_ptr((f16x8*)&sm.vt[(d + 1) * VR + 8 * kg]) = e4m3x8_to_f16(od);
+      }
     } else {
       const int d = 32 * (job >> 1) + 8 * vg + vi;
       *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = bf16x8_to_f16(raw);
@@ -308,13 +317,26 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
   int page = 0, page_next = 0;
   if constexpr (S::KM == KeyMap::Pages) page_next = btrow[t_lo];
   u32x4 vreg[S::kVPerWave];
+  float vsc_reg[S::kVPerWave];
   if constexpr (S::kVAhead) {
     page = page_next;
 #pragma unroll
     for (int n = 0; n < S::kVPerWave; ++n) {
       int job = vjob(n);
       const uint32_t vl[2] = {v_lane(t_lo, 0), v_lane(t_lo, 1)};
-      if (S::kVAll || job < S::kVJobs) vreg[n] = load_tr16(v_src(page, vl, job));
+      if (S::kVAll || job < S::kVJobs) {
+        vreg[n] = load_tr16(v_src(page, vl, job));
+        if constexpr (S::I8) {
+          const int db = job >> 1, kg = job & 1;
+          if constexpr (S::KM == KeyMap::List) {
+            const int s = slots[vl[kg]];
+            vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+          } else {
+            const int key = min(t_lo * 16 + 8 * kg + vi, last);
+            vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page) + kVScaleOff + (key & 15) * 8 + db * 2));
+          }
+        }
+      }
     }
   }
 
@@ -327,13 +349,26 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
     }
     const int k0 = t * 16;
     const uint8_t* kp;
+    float ksc[4];
     {
       int key = min(k0 + c, last);
       if constexpr (S::KM == KeyMap::List) {
         int s = slots[key];
-        kp = page_base<EB>(a, hb, s >> 4) + (uint32_t)(((s & 15) * kSlotElems + 8 * hh) * EB);
+        const uint8_t* kpb = page_base<EB>(a, hb, s >> 4);
+        kp = kpb + (uint32_t)(((s & 15) * kSlotElems + 8 * hh) * EB);
+        if constexpr (S::I8) {
+          const _Float16* ksp = (const _Float16*)(kpb + kKScaleOff + (s & 15) * 8);
+#pragma unroll
+          for (int g = 0; g < 4; ++g) ksc[g] = (float)ksp[g];
+        }
       } else {
-        kp = page_base<EB>(a, hb, page) + (uint32_t)(((key & 15) * kSlotElems + 8 * hh) * EB);
+        const uint8_t* kpb = page_base<EB>(a, hb, page);
+        kp = kpb + (uint32_t)(((key & 15) * kSlotElems + 8 * hh) * EB);
+        if constexpr (S::I8) {
+          const _Float16* ksp = (const _Float16*)(kpb + kKScaleOff + (key & 15) * 8);
+#pragma unroll
+          for (int g = 0; g < 4; ++g) ksc[g] = (float)ksp[g];
+        }
       }
     }
     typedef typename pick<S::KV8, u32x2, u32x4>::type KRaw;
@@ -346,12 +381,24 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
 #pragma unroll
         for (int n = n0; n < n0 + S::kVBatch && n < S::kVPerWave; ++n) {
           int job = vjob(n);
-          if (S::kVAll || job < S::kVJobs) vreg[n] = load_tr16(v_src(page, vl, job));
+          if (S::kVAll || job < S::kVJobs) {
+            vreg[n] = load_tr16(v_src(page, vl, job));
+            if constexpr (S::I8) {
+              const int db = job >> 1, kg = job & 1;
+              if constexpr (S::KM == KeyMap::List) {
+                const int s = slots[vl[kg]];
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+              } else {
+                const int key = min(t * 16 + 8 * kg + vi, last);
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page) + kVScaleOff + (key & 15) * 8 + db * 2));
+              }
+            }
+          }
         }
 #pragma unroll
         for (int n = n0; n < n0 + S::kVBatch && n < S::kVPerWave; ++n) {
           int job = vjob(n);
-          if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n]);
+          if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n], S::I8 ? vsc_reg[n] : 1.0f);
         }
         sched_fence();
       }
@@ -359,7 +406,7 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
 #pragma unroll
       for (int n = 0; n < S::kVPerWave; ++n) {
         int job = vjob(n);
-        if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n]);
+        if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n], S::I8 ? vsc_reg[n] : 1.0f);
       }
     }
     lds_sync();
@@ -369,7 +416,19 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
 #pragma unroll
         for (int n = 0; n < S::kVPerWave; ++n) {
           int job = vjob(n);
-          if (S::kVAll || job < S::kVJobs) vreg[n] = load_tr16(v_src(page_next, vl, job));
+          if (S::kVAll || job < S::kVJobs) {
+            vreg[n] = load_tr16(v_src(page_next, vl, job));
+            if constexpr (S::I8) {
+              const int db = job >> 1, kg = job & 1;
+              if constexpr (S::KM == KeyMap::List) {
+                const int s = slots[vl[kg]];
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+              } else {
+                const int key = min((t + 1) * 16 + 8 * kg + vi, last);
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page_next) + kVScaleOff + (key & 15) * 8 + db * 2));
+              }
+            }
+          }
         }
       }
     }
@@ -380,10 +439,12 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
 #pragma unroll
       for (int i = 0; i < 4; ++i) r[i] = *(const KRaw*)(kp + 16 * EB * (4 * g + i));
     };
-    auto k_widen = [&](const KRaw (&r)[4], f16x8 (&kf)[4]) {
+    auto k_widen = [&](const KRaw (&r)[4], f16x8 (&kf)[4], int g) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        if constexpr (S::KV8) {
+        if constexpr (S::I8) {
+          kf[i] = i8x8_to_f16_s(r[i], ksc[g]);
+        } else if constexpr (S::KV8) {
           kf[i] = e4m3x8_to_f16(r[i]);
         } else {
           kf[i] = bf16x8_to_f16(r[i]);
@@ -398,7 +459,7 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
         if (g + 1 < 4) k_load(kr[(g + 1) & 1], g + 1);
         sched_fence();
         f16x8 kf[4];
-        k_widen(kr[g & 1], kf);
+        k_widen(kr[g & 1], kf, g);
 #pragma unroll
         for (int i = 0; i < 4; ++i) sc = mma16(kf[i], SATTN_QF(4 * g + i), sc);
         sched_fence();
@@ -410,7 +471,7 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
       for (int g = 0; g < 4; ++g) {
         sched_fence();
         f16x8 kf[4];
-        k_widen(kr, kf);
+        k_widen(kr, kf, g);
         sched_fence();
         if (g + 1 < 4) k_load(kr, g + 1);
         sched_fence();

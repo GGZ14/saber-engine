@@ -182,7 +182,8 @@ fn regions(
     Ok(out)
 }
 
-/// The regions of `slot` on this rank (FN113: the paged index row read from the tier).
+/// The regions of `slot` on this rank (FN113: the paged index row read from the tier; QW4-DF2-P2:
+/// trailing `2 * NL` DF2 context KV ring regions on rank 0 when the DFlash2 drafter is resident).
 fn regions_of(
     rk: &Rank<'_, '_>,
     slot: u32,
@@ -190,27 +191,43 @@ fn regions_of(
     gdn_at: usize,
     ple_at: usize,
 ) -> anyhow::Result<Vec<Vec<(u64, u64)>>> {
-    if !rk.pools.ix_paged {
-        return regions(&rk.pools, slot, len, gdn_at, ple_at, IxView::Rows(None));
+    let mut out = if !rk.pools.ix_paged {
+        regions(&rk.pools, slot, len, gdn_at, ple_at, IxView::Rows(None))?
+    } else {
+        let kv = rk
+            .pools
+            .kvt
+            .as_ref()
+            .context("a paged store without the tier")?;
+        let k = kv.borrow();
+        let ix = k.ix.as_ref().context("the paged index pool")?;
+        let row = ix.row(slot).to_vec();
+        let pad = ix.pad();
+        drop(k);
+        regions(
+            &rk.pools,
+            slot,
+            len,
+            gdn_at,
+            ple_at,
+            IxView::Rows(Some((&row, pad))),
+        )?
+    };
+    if let Some(d) = rk.df2.as_ref() {
+        out.extend(d.kv_regions(slot, len)?);
     }
-    let kv = rk
-        .pools
-        .kvt
-        .as_ref()
-        .context("a paged store without the tier")?;
-    let k = kv.borrow();
-    let ix = k.ix.as_ref().context("the paged index pool")?;
-    let row = ix.row(slot).to_vec();
-    let pad = ix.pad();
-    drop(k);
-    regions(
-        &rk.pools,
-        slot,
-        len,
-        gdn_at,
-        ple_at,
-        IxView::Rows(Some((&row, pad))),
-    )
+    Ok(out)
+}
+
+/// QW4-DF2-P2: locate the owning `DevicePtr` and byte offset for a device address belonging to
+/// either the target pools or the resident DFlash2 drafter's KV rings.
+fn owner_of<'a>(
+    rk: &'a Rank<'_, '_>,
+    addr: u64,
+) -> anyhow::Result<(&'a saber_hip::DevicePtr, u64)> {
+    rk.pools
+        .owner(addr)
+        .or_else(|e| rk.df2.as_ref().and_then(|d| d.owner(addr)).ok_or(e))
 }
 
 /// The segments of logical regions in byte order (the snapshot's flat region stream).
@@ -307,13 +324,14 @@ impl Pcache {
         model: String,
         max_ctx: u32,
         max_chunk: u32,
+        extra_regs: u64,
         opts: PcacheOpts,
         tree: Option<TreeOpts>,
     ) -> anyhow::Result<Pcache> {
         std::fs::create_dir_all(dir).with_context(|| format!("{}", dir.display()))?;
         let cache = PromptCache::open(dir, budget)
             .with_context(|| format!("--fn-kv-pcache-gib: the cache at {}", dir.display()))?;
-        let bytes = staging_bytes(pools, max_ctx, max_chunk);
+        let bytes = staging_bytes(pools, max_ctx, max_chunk, extra_regs);
         let bounce = hip.host_malloc(BOUNCE as u64)?;
         Ok(Pcache {
             cache: Arc::new(Mutex::new(cache)),
@@ -484,9 +502,10 @@ fn block_set_bb(rk: &Rank<'_, '_>) -> anyhow::Result<usize> {
 /// pages + every region + the header with the drafter's stash; the pages at bf16's `BB`, an upper
 /// bound under fp8).
 #[must_use]
-pub(super) fn staging_bytes(pools: &Pools, max_ctx: u32, max_chunk: u32) -> u64 {
+pub(super) fn staging_bytes(pools: &Pools, max_ctx: u32, max_chunk: u32, extra_regs: u64) -> u64 {
     let regs: u64 = regions(pools, 0, max_ctx, 0, 0, IxView::Sizes)
-        .map_or(0, |r| flat(&r).iter().map(|x| x.1).sum());
+        .map_or(0, |r| flat(&r).iter().map(|x| x.1).sum())
+        + extra_regs;
     let kv = u64::from(max_chunk.div_ceil(PAGE_TOKENS) + 2)
         * u64::from(crate::flashnext::kvwire::geo_kv_layers())
         * super::super::kvwire::BB;
@@ -760,7 +779,7 @@ fn move_regions(
     let mut jobs = Vec::with_capacity(regs.len());
     let mut o = at;
     for &(a, n) in regs {
-        let (d, off) = rk.pools.owner(a)?;
+        let (d, off) = owner_of(rk, a)?;
         ensure!(o + n as usize <= buf.len(), "the snapshot buffer");
         jobs.push(Job::MemcpyPinned {
             dev: d,
@@ -1139,6 +1158,8 @@ pub struct TreeOpts {
     pub cuts: saber_mem::prefix_tree::CutRule,
     /// The LRFU lambda (the expert tier's).
     pub lambda: f64,
+    /// QW4-DF2-P2: true for Qwen4-35B-A3B (`qwen4chat` tight `<think>` + effort turn).
+    pub qwen4_chat: bool,
 }
 
 /// FN113: what the tree counted (`fnptree113`).
@@ -1363,7 +1384,11 @@ impl Tree {
             evs.push(hip.create_event(saber_hip::EventFlags::DisableTiming)?);
         }
         Ok(Tree {
-            law: CutLaw::qwen4_rule(o.min_gap, o.sys_min, o.cuts),
+            law: if o.qwen4_chat {
+                CutLaw::qwen4_chat_rule(o.min_gap, o.sys_min, o.cuts)
+            } else {
+                CutLaw::qwen4_rule(o.min_gap, o.sys_min, o.cuts)
+            },
             ram: RamTree::new(TREE_PAGE, pages, o.lambda),
             slab,
             hdrs: HashMap::new(),
@@ -1583,7 +1608,7 @@ pub(super) fn tree_store(
     }
     let mut jobs = Vec::with_capacity(copies.len());
     for &(a, h, n) in &copies {
-        let (d, off) = rk.pools.owner(a)?;
+        let (d, off) = owner_of(rk, a)?;
         jobs.push(Job::MemcpyPinned {
             dev: d,
             dev_offset: off,
@@ -1765,8 +1790,10 @@ pub(super) fn end_copy(
     let tr = pc.tree.as_mut().context("the tree")?;
     let po = |pg: u32| u64::from(plan.pages[pg as usize]) * TREE_PAGE;
     // the MTP layer's three logical regions (`regions`: ring, ring positions, compressed keys)
-    // sit right before the PLE history, the last region
-    let nr = plan.lregs.len();
+    // sit right before the PLE history, followed (QW4-DF2-P2) by 2 * NL DF2 KV ring regions on
+    // rank 0 when DF2 is resident (DF2 rings ride the `drafter == false` target pass).
+    let df2_regs = rk.df2.as_ref().map_or(0, |_| 2 * crate::flashnext::df2::NL);
+    let nr = plan.lregs.len() - df2_regs;
     let mtp = (nr - 4)..(nr - 1);
     let kv = rk
         .pools
@@ -1797,7 +1824,7 @@ pub(super) fn end_copy(
             continue;
         }
         for (a, h, n) in piece_copies(segs, pcs, po) {
-            let (d, off) = rk.pools.owner(a)?;
+            let (d, off) = owner_of(rk, a)?;
             match runs.last_mut() {
                 Some(r) if std::ptr::eq(r.0, d) && r.1 + r.3 == off && r.2 + r.3 == h => {
                     r.3 += n;
@@ -2221,7 +2248,7 @@ pub(super) fn tree_reload(
         {
             let mut jobs = Vec::with_capacity(copies.len());
             for &(a, hoff, n) in &copies {
-                let (d, off) = rk.pools.owner(a)?;
+                let (d, off) = owner_of(rk, a)?;
                 jobs.push(Job::MemcpyPinned {
                     dev: d,
                     dev_offset: off,

@@ -37,6 +37,65 @@ use super::worker::{RowOut, RowReq, MAX_SEQS};
 /// The Flash-Next vocabulary (the head's rows).
 pub const VOCAB: usize = super::exec::VOCAB as usize;
 
+/// QW4-W4: compact wire form of a b1 speculation tree sent inside [`Cmd::Decode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeWire {
+    /// Form row count (`10` for `ancestor9`, `16` for `best16`).
+    pub rows: u32,
+    /// Parent row index (`0` = root) for each node `1..live_rows`.
+    pub parents: Vec<u8>,
+    /// Draft token id for each node `1..live_rows`.
+    pub tokens: Vec<u32>,
+}
+
+impl TreeWire {
+    /// Pack a host `TreePlan` into its wire representation.
+    #[must_use]
+    pub fn from_plan(plan: &saber_engine::spec_tree::TreePlan, rows: u32) -> TreeWire {
+        let n = plan.rows().saturating_sub(1);
+        let mut parents = Vec::with_capacity(n);
+        let mut tokens = Vec::with_capacity(n);
+        for r in 1..plan.rows() {
+            parents.push(plan.parent_row(r).unwrap_or(0) as u8);
+            tokens.push(plan.tokens()[r] as u32);
+        }
+        TreeWire {
+            rows,
+            parents,
+            tokens,
+        }
+    }
+
+    /// Reconstruct the exact `TreePlan` under `anchor` on both ranks.
+    pub fn to_plan(&self, anchor: u32) -> anyhow::Result<saber_engine::spec_tree::TreePlan> {
+        use saber_engine::spec_tree::{Node, SpecTree, TreePlan};
+        ensure!(
+            self.parents.len() == self.tokens.len(),
+            "TreeWire: parents {} != tokens {}",
+            self.parents.len(),
+            self.tokens.len()
+        );
+        let mut depths = Vec::with_capacity(self.parents.len() + 1);
+        depths.push(0u32);
+        let mut nodes = Vec::with_capacity(self.parents.len());
+        for (i, &p) in self.parents.iter().enumerate() {
+            let pr = usize::from(p);
+            ensure!(pr < depths.len(), "TreeWire: node {i} parent row {pr}");
+            let d = depths[pr] + 1;
+            depths.push(d);
+            nodes.push(Node {
+                depth: d,
+                cand: i as u32,
+                parent: pr.checked_sub(1),
+            });
+        }
+        let tree = SpecTree::new(nodes)?;
+        Ok(TreePlan::new(tree, i64::from(anchor), |n| {
+            i64::from(self.tokens[n.cand as usize])
+        })?)
+    }
+}
+
 /// One command of the pair's serve protocol: rank 0 decides, sends it, and both ranks apply it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Cmd {
@@ -97,6 +156,9 @@ pub enum Cmd {
         /// ([`super::worker::CoupleRow`]); empty = off (the pre-LR-N frame, byte for byte).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cp: Vec<super::couple::CoupleRow>,
+        /// QW4-W4 (`--fn-spec-tree`): b1 tree-verify topology & draft tokens (`None` = chain step).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree: Option<TreeWire>,
     },
     /// FN16 (MTP): the last decode step's commit per ready slot -- `acc` drafts accepted and the
     /// last committed token (row `acc`'s decision: the argmax, or F40's draw) -- then the drafter
@@ -117,6 +179,10 @@ pub enum Cmd {
         /// fail loud. `None` = not an early step.
         #[serde(default)]
         dchk: Option<Vec<Vec<u32>>>,
+        /// QW4-W4 (`--fn-spec-tree`): accepted verify row indices (`[0, ...]`) for a tree verify
+        /// commit; `None` on every chain commit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree_path: Option<Vec<u8>>,
     },
     /// FN16 (MTP): the drafter's first pass over `slot`'s last prompt chunk (ready at `slot`), the
     /// last row fed the sampled first token `tok`.
@@ -1028,6 +1094,7 @@ mod tests {
                 kn: 3,
             }),
             cp: vec![[9, 10, 11, 0x3fb6_db6e, 20]],
+            tree: None,
         };
         assert_eq!(dec(&enc(&c).unwrap()).unwrap(), c);
         assert_eq!(dec(&enc(&Cmd::Stop).unwrap()).unwrap(), Cmd::Stop);
@@ -1038,6 +1105,7 @@ mod tests {
                 kn: None,
                 redo: false,
                 dchk: None,
+                tree_path: None,
             },
             Cmd::Commit {
                 acc: vec![2],
@@ -1045,6 +1113,7 @@ mod tests {
                 kn: Some(4),
                 redo: true,
                 dchk: Some(vec![vec![1, 2, 3]]),
+                tree_path: None,
             },
             Cmd::First {
                 slot: 2,

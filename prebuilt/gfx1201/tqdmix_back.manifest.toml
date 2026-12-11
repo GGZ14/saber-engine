@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "tqdmix_back"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/tqdmix_back.hip"
-source_sha256 = "f44d66d9de4e5ef2076e60b45b4a67952912dadd646e0fb05cf90e14241a0dce"
+source_sha256 = "fdded392133d1df3028061a0999f55d4bf8a78a9a3ad4112729c9d958b94865c"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "ea1ec4f932dd024fe1df6a4465e18925476b25d5817a7d10a4c56915730e3b97"
+build_hash = "c7b6aef846af934fe137d37db7246d1651e8a0d97a794a98453124fef5f89a2e"
 hsaco = "tqdmix_back.hsaco"
-hsaco_sha256 = "2b7d15d27eec31f7c2a527f28c2a1c0dcc9e21bc27e36b23b35a2b7862d270e5"
+hsaco_sha256 = "0e4b658573807454fca54529598d7f27ac13acbb602d6305eb85d29f98f12bc7"
 
 [[kernel]]
 name = "tqd4_back_h2_far_tk"
@@ -15,7 +15,7 @@ kernarg_segment_size = 592
 kernarg_segment_align = 8
 group_segment_fixed_size = 19952
 private_segment_fixed_size = 0
-vgpr_count = 143
+vgpr_count = 139
 sgpr_count = 107
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -244,7 +244,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 19948
 private_segment_fixed_size = 0
 vgpr_count = 172
-sgpr_count = 101
+sgpr_count = 104
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -597,7 +597,7 @@ kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 36864
 private_segment_fixed_size = 0
-vgpr_count = 158
+vgpr_count = 157
 sgpr_count = 107
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -651,8 +651,8 @@ kernarg_segment_size = 64
 kernarg_segment_align = 8
 group_segment_fixed_size = 34816
 private_segment_fixed_size = 0
-vgpr_count = 154
-sgpr_count = 62
+vgpr_count = 136
+sgpr_count = 50
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -711,8 +711,8 @@ kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 65536
 private_segment_fixed_size = 0
-vgpr_count = 247
-sgpr_count = 49
+vgpr_count = 229
+sgpr_count = 50
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -765,8 +765,8 @@ kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 65536
 private_segment_fixed_size = 0
-vgpr_count = 247
-sgpr_count = 49
+vgpr_count = 229
+sgpr_count = 50
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

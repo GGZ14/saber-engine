@@ -40,10 +40,21 @@ SHARED=${SABER_SHARED:-$HOME/saber-cache}
 NVME=${SABER_NVME:-/mnt/nvme}
 PORT=${PORT:-8080}
 PACK=${PACK:-$NVME/saber-packs/qwen4-35b-macaq-tp2-trunk8}
+FN_TRUNK_SET=${FN_TRUNK+1}
 FN_TRUNK=${FN_TRUNK:-w8-hc8-head}
+FN_KV_SET=${FN_KV+1}
 FN_KV=${FN_KV:-fp8}
 FN_ELASTIC_KV_MAX=${FN_ELASTIC_KV_MAX:-0.5}
 FN_EXPERTS=${FN_EXPERTS:-tp2}
+FN_SPEC=${FN_SPEC:-auto}
+if [ -z "${FN_DRAFT_PACK+x}" ]; then
+  if [ -d "$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-incoai-FITQ-t6" ]; then
+    FN_DRAFT_PACK="$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-incoai-FITQ-t6"
+  else
+    FN_DRAFT_PACK="$NVME/saber-packs/qwen4-dflash2-incoai-w8"
+  fi
+fi
+FN_MTP_SET=${FN_MTP+1}
 FN_MTP=${FN_MTP:-auto}
 FN_MTP_EXPERTS=${FN_MTP_EXPERTS:-auto}
 MAX_CTX=${MAX_CTX:-1048576}
@@ -82,6 +93,37 @@ fi
 case " ${ARGS[*]:-} " in *" --fn-thinking "*|*" --fn-thinking="*) ;; *) ARGS+=(--fn-thinking "${FN_THINKING:-on}") ;; esac
 case " ${ARGS[*]:-} " in *" --fn-max-ctx "*|*" --fn-max-ctx="*) ;; *) ARGS+=(--fn-max-ctx "$MAX_CTX") ;; esac
 case " ${ARGS[*]:-} " in *" --fn-kv-dir "*) ;; *) [ "$NVME" != /mnt/nvme ] && ARGS+=(--fn-kv-dir "$NVME/saber-kv") ;; esac
+is_fitq_src() {
+  local p="$1"
+  [ -f "$p" ] && [[ "$p" == *.fitq ]] && return 0
+  [ -d "$p" ] && [ ! -f "$p/manifest.json" ] && compgen -G "$p/*.fitq" >/dev/null && return 0
+  return 1
+}
+if is_fitq_src "$PACK"; then
+  [ -z "$FN_TRUNK_SET" ] && FN_TRUNK=w8i-hc8-head
+  [ -z "$FN_KV_SET" ] && [ ! -f "$PACK/kv_scales.json" ] && FN_KV=int8
+  case " ${ARGS[*]:-} " in *" --fn-ple-resident "*) ;; *) ARGS+=(--fn-ple-resident) ;; esac
+fi
+# Pure D-Flash 2 default when the drafter pack (or native .fitq drafter) is present (FN_SPEC=mtp|off or explicit FN_MTP rolls back).
+if [ "$FN_SPEC" = off ]; then
+  FN_MTP=0
+elif [ "$FN_SPEC" = auto ] && [ -z "$FN_MTP_SET" ]; then
+  case " ${ARGS[*]:-} " in
+    *" --fn-spec "*|*" --fn-spec="*|*" --fn-mtp "*|*" --fn-mtp="*) ;;
+    *)
+      if [ -f "$FN_DRAFT_PACK/manifest.json" ] || is_fitq_src "$FN_DRAFT_PACK"; then
+        FN_SPEC=dflash2
+      else
+        FN_SPEC=mtp
+      fi
+      ;;
+  esac
+fi
+if [ "$FN_SPEC" = dflash2 ]; then
+  FN_MTP=0
+  case " ${ARGS[*]:-} " in *" --fn-spec "*|*" --fn-spec="*) ;; *) ARGS+=(--fn-spec dflash2) ;; esac
+  case " ${ARGS[*]:-} " in *" --fn-draft-pack "*|*" --fn-draft-pack="*) ;; *) ARGS+=(--fn-draft-pack "$FN_DRAFT_PACK") ;; esac
+fi
 ENGINE_CMD="$SABER engine --pack $PACK --fn-trunk $FN_TRUNK --fn-kv-dtype $FN_KV --fn-vram-elastic-kv-max-gib $FN_ELASTIC_KV_MAX \
   --fn-experts $FN_EXPERTS --fn-mtp $FN_MTP --fn-mtp-experts $FN_MTP_EXPERTS --tp 2 \
   --hip-lib /opt/rocm/lib/libamdhip64.so.7 --prebuilt /work/prebuilt/gfx1201 --fn-out $OUT/run \
@@ -120,13 +162,22 @@ if [ -r "$REPO/tools/capture/p2p_mounts.sh" ]; then
   p2p_mounts P2P
 fi
 mkdir -p "$NVME/saber-kv" || { echo "cannot create $NVME/saber-kv" >&2; exit 1; }
-[ -f "$PACK/manifest.json" ] || { echo "no pack at $PACK (build it: see README \"Qwen4-35B-A3B\"; SABER_NVME=$NVME)" >&2; exit 1; }
+[ -f "$PACK/manifest.json" ] || is_fitq_src "$PACK" || { echo "no pack or .fitq at $PACK (build it: see README \"Qwen4-35B-A3B\"; SABER_NVME=$NVME)" >&2; exit 1; }
+EXTRA_MOUNTS=()
+for _p in "$PACK" "$FN_DRAFT_PACK"; do
+  [ -e "$_p" ] || continue
+  _dir=$([ -f "$_p" ] && dirname "$_p" || echo "$_p")
+  case "$_dir" in
+    "$NVME/models"*|"$NVME/saber-packs"*|"$SHARED"*) ;;
+    *) EXTRA_MOUNTS+=(-v "$_dir":"$_dir":ro) ;;
+  esac
+done
 $CTR rm -f "$CNAME" >/dev/null 2>&1 || true
 $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=unconfined \
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
   -e HIP_VISIBLE_DEVICES=0,1 -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" "${P2P[@]}" \
   -v "$SHARED":"$SHARED" -v "$NVME"/models:"$NVME"/models:ro -v "$NVME"/saber-packs:"$NVME"/saber-packs:ro \
-  -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro ${BINMOUNT[@]+"${BINMOUNT[@]}"} -w /work --entrypoint /bin/bash "$IMG" \
+  -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} ${BINMOUNT[@]+"${BINMOUNT[@]}"} -w /work --entrypoint /bin/bash "$IMG" \
   -c "ulimit -c 0; exec ${SERVE_PREFIX:-} $ENGINE_CMD" >/dev/null || { echo "$CTR run failed" >&2; exit 1; }
 echo "== $(date '+%T') booting $CNAME on :$PORT (the pack loads from NVMe; usually 1-3 min)"
 for i in $(seq 1 900); do

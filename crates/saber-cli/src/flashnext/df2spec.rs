@@ -30,9 +30,9 @@ pub const AUTO_HYST: u32 = 3;
 /// QW4-DFP-B4: target-stream rows a slot's MTP hole stashes on the `auto-df2` DF2 side before
 /// one prefill-form MTP pass rebuilds them (16 KiB a row at Qwen4's W: 18 MiB a rank for 9 slots).
 pub const HOLE_ROWS: u32 = 128;
-/// QW4-DFP-B1/B2: the served DFlash2 width by bucket (anchor + drafts; 8 = chain7); B2 narrows
-/// the loaded buckets (`--fn-mtp-table` overrides it on a dflash2 boot).
-pub const DF2_TABLE: &str = "1:8,2:8,4:5,8:3";
+/// QW4-DFP-B1/B2 / Phase 2c: the served DFlash2 width by bucket (anchor + drafts; 8 = chain7);
+/// `8:4` unlocks +10% conc-8 throughput under TP=2 coupled drafting (`--fn-mtp-table` overrides).
+pub const DF2_TABLE: &str = "1:8,2:8,4:5,8:4";
 /// The drafter pack's format tag (`tools/pack/build_ink2_dflash2.py`; Inkling's reader names it
 /// `inkling2_draft::df2::PACK_FORMAT`).
 pub const PACK_FORMAT: &str = "ink2-dflash2/1";
@@ -62,14 +62,8 @@ pub struct Df2Geom {
     pub rope_theta: f64,
 }
 
-/// Parse an `ink2-dflash2/1` manifest's drafter geometry.
-pub fn parse_manifest(m: &Value) -> anyhow::Result<Df2Geom> {
-    ensure!(
-        m["format"].as_str() == Some(PACK_FORMAT),
-        "drafter pack format {:?}, expected {PACK_FORMAT}",
-        m["format"]
-    );
-    let c = &m["config"];
+/// Parse a drafter `config.json` (or `manifest.json["config"]` / FITQ `meta.drafter.source.config`).
+pub fn parse_config(c: &Value) -> anyhow::Result<Df2Geom> {
     let d = &c["dflash_config"];
     let u = |v: &Value, k: &str| -> anyhow::Result<u64> {
         v[k].as_u64()
@@ -100,6 +94,16 @@ pub fn parse_manifest(m: &Value) -> anyhow::Result<Df2Geom> {
             .as_f64()
             .context("drafter config: rope_theta")?,
     })
+}
+
+/// Parse an `ink2-dflash2/1` manifest's drafter geometry.
+pub fn parse_manifest(m: &Value) -> anyhow::Result<Df2Geom> {
+    ensure!(
+        m["format"].as_str() == Some(PACK_FORMAT),
+        "drafter pack format {:?}, expected {PACK_FORMAT}",
+        m["format"]
+    );
+    parse_config(&m["config"])
 }
 
 /// The drafter against the target's boot geometry and the forms round A builds (the Qwen4 twin
@@ -193,8 +197,22 @@ pub fn check_flags(f: &FnFlags) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read and check a drafter pack directory.
+/// Read and check a drafter pack directory (or a native FITQ drafter `.fitq` file/directory).
 pub fn read_pack(dir: &Path, g: &QwGeom) -> anyhow::Result<Df2Geom> {
+    if let Some((fp, mdir)) = saber_mem::fitq::resolve_fitq_target(dir) {
+        let fq = saber_mem::fitq::FitqFile::open(&fp)?;
+        let cfg: Value = if let Some(c) = fq.meta.pointer("/drafter/source/config") {
+            c.clone()
+        } else {
+            let cp = mdir.join("config.json");
+            serde_json::from_str(
+                &std::fs::read_to_string(&cp).with_context(|| format!("{}", cp.display()))?,
+            )?
+        };
+        let d = parse_config(&cfg).with_context(|| format!("{}", fp.display()))?;
+        check_against(&d, g).with_context(|| format!("{}", fp.display()))?;
+        return Ok(d);
+    }
     let p = dir.join("manifest.json");
     let m: Value = serde_json::from_str(
         &std::fs::read_to_string(&p).with_context(|| format!("{}", p.display()))?,
@@ -378,10 +396,20 @@ mod tests {
             "../../../saber-model/tests/data/qwen4_moe.config.json"
         ))
         .unwrap();
-        assert_eq!(exec::wmax_of(&QwGeom::from_config(&cfg)), 8);
+        let qg = QwGeom::from_config(&cfg);
+        assert_eq!(exec::wmax_of(&qg), 8);
+        assert_eq!(exec::ring_of(&QwGeom::flashnext()), exec::RING);
+        assert_eq!(exec::ring_of(&qg), 12);
+        assert_eq!(
+            exec::f6_max_w_of(&QwGeom::flashnext()),
+            saber_kernels::flashnext::fuse86::F6_MAX_W
+        );
+        assert_eq!(exec::f6_max_w_of(&qg), 9);
+        assert!(exec::f6_max_w_of(&qg) >= exec::wmax_of(&qg));
         // unset (host tests) = Flash-Next's
         assert_eq!(exec::wmax(), 5);
         assert_eq!(exec::ring(), exec::RING);
+        assert_eq!(exec::f6_max_w(), saber_kernels::flashnext::fuse86::F6_MAX_W);
         assert_eq!(exec::ple_hist(), exec::PLE_HIST);
     }
 

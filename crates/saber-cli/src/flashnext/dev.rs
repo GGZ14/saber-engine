@@ -4,16 +4,16 @@
 
 use anyhow::Context;
 use saber_exec::loader::FunctionTable;
-use saber_hip::{DevicePtr, Event, EventFlags, HipThread, MallocFlags, Stream, StreamFlags};
+use saber_hip::{DeviceAddr, DevicePtr, Event, EventFlags, HipThread, MallocFlags, Stream, StreamFlags};
 use saber_model::qwen4_exp::layer_graph::Group;
 
-use super::exec::{geo_h, geo_w, Emitter, FarChan, HcPre, Reduce, RpChan, EPS};
+use super::exec::{geo_h, geo_w, Emitter, FarChan, H512Chan, HcPre, Reduce, RpChan, SdmaPend, EPS};
 
 /// QW4-WP1c: the hidden the device-reduce kernels' grids are built at (FAR_SLICES x 128,
 /// MIX_WGS x 64; the payload capacities): Flash-Next's 2,560. At another hidden the far / mix /
 /// low-latency routes stand down (counted) until WP2b's twins carry that hidden.
 pub const KERNEL_H: u64 = 2560;
-use super::kern::{ArenaSizes, Arg};
+use super::kern::{ArenaSizes, Arg, RecAux};
 
 /// The 27B's reduce rules (`saber_gfx1201.toml [ar]`), the constants the harness's `ArPair` used.
 #[derive(Debug, Clone, Copy)]
@@ -211,6 +211,47 @@ pub fn mix_scratch_off(mb: u64) -> u64 {
 }
 /// FN164: the fused mixer channel's payload a slot (the decode forms' <= 64 rows).
 pub const MIX_PAYLOAD: u64 = HCRR_MAX_ROWS * KERNEL_H * 2;
+
+/// Multi-rot_in (`tqd_rot`): private P2P channel for the exact TP=2 cross-rank Hadamard-512
+/// butterfly (`down.rot_in = 512`): 32 blocks at words `[320, 352)` of `ar_flags` and `ar_seq`
+/// (completely disjoint from shipped `[0,96)`, gp `[128,224)`, hcrr `[256,320)`, rp `[384,392)`,
+/// mix `[400,440)`, ll `[448,480)`, far `[448,468)`/`[480,486)`), and a 1 MiB (2,048 rows x
+/// 256 bf16) chunked window per slot above FN164's mixer channel.
+pub const H512_FLAG0: u64 = 320;
+/// Multi-rot_in: fixed block count for `tqd_h512_xchg_q8_t256`.
+pub const H512_BLOCKS: u64 = 32;
+/// Multi-rot_in: chunk window bytes per slot (2,048 rows x 256 bf16 = 1 MiB).
+pub const H512_CHUNK_BYTES: u64 = 1 << 20;
+/// Multi-rot_in: byte offset of the H512 P2P window inside each `mb`-byte slot.
+#[must_use]
+pub fn h512_scratch_off(mb: u64) -> u64 {
+    mix_scratch_off(mb) + (384 << 10)
+}
+
+/// QW4-W10c: Zero-CU hardware SDMA WHT6 prefill AllReduce private flag/counter words in
+/// `ar_flags` and `ar_seq`: words `[352, 384)` (completely disjoint from shipped `[0,96)`,
+/// gp `[128,224)`, hcrr `[256,320)`, h512 `[320,352)`, rp `[384,392)`, mix `[400,440)`,
+/// ll `[448,480)`, far `[448,468)`/`[480,486)`).
+/// - `ar_flags[352..360]`: per-slice `ready[0..8]` written by peer's `ar_stream` after SDMA push.
+/// - `ar_flags[360..368]`: per-slice `ack[0..8]` written by consumer's last WG after `unpack_add`.
+/// - `ar_seq[352..360]`: per-slice `arr_cnt[0..8]` local WG arrival counter for `unpack_add`.
+pub const SDMA_FLAG0: u64 = 352;
+/// QW4-W10c: max SDMA pipeline slices per prefill AllReduce (`ev_pack[0..8]`).
+pub const SDMA_MAX_SLICES: u64 = 8;
+/// QW4-W10c: choose SDMA pipeline slice count for `m` rows (default 2: optimal balance of
+/// zero-CU SDMA overlap vs fn179/p4s wave occupancy and wdown/wup reuse; overridable via
+/// `SABER_PF_SDMA_SLICES=1..8`).
+#[must_use]
+pub fn sdma_slices(_m: u64) -> u64 {
+    if let Ok(v) = std::env::var("SABER_PF_SDMA_SLICES") {
+        if let Ok(k) = v.parse::<u64>() {
+            if (1..=SDMA_MAX_SLICES).contains(&k) {
+                return k;
+            }
+        }
+    }
+    2
+}
 /// FN164: the parents a fused out / o projection replaces (`flashnext_t8far`'s `fn164_far_<parent>`;
 /// the decode cells of `Emitter::w8_gemm_q` at N = ldc = 2,560: FN111's n64 tile and FN141's ring
 /// (<= 16 rows), FN61e's d2w4 (<= 32) and d4w4 (<= 64) tiles).
@@ -312,6 +353,13 @@ pub struct ArPair {
     /// that stood down to the standalone launch.
     pub calls_mix: u64,
     pub mix_stood_down: u64,
+    /// QW4-W10c: zero-CU hardware SDMA WHT6 prefill AllReduce monotonic sequence counter,
+    /// per-slot `(seq, slices)` active state (deadlock-free across varying K=2/4/8), dirty flag,
+    /// and call counter.
+    pub sdma_seq: u32,
+    pub sdma_slot_active: [(u32, u32); 2],
+    pub sdma_dirty: bool,
+    pub calls_sdma: u64,
 }
 
 /// FN78: the most rows a decode-form reduce takes on the exact kernel under the decode-form law
@@ -394,6 +442,34 @@ impl Reduce for ArPair {
         n_elem: u64,
         carry: bool,
     ) -> anyhow::Result<Vec<u64>> {
+        if self.sdma_dirty {
+            for em in ems.iter_mut() {
+                let r = em.dims.rank as usize;
+                let s = self.st[r];
+                em.push_aux(RecAux::WaitEv {
+                    on_ar: false,
+                    idx: 255,
+                });
+                for &(pseq, pslices) in &self.sdma_slot_active {
+                    if pseq > 0 {
+                        em.run_pub(
+                            "qw4_ar_sdma_wait_ack_all",
+                            [1, 1, 1],
+                            64,
+                            vec![
+                                Arg::P(s.flags + (SDMA_FLAG0 + 8) * 4),
+                                Arg::I(pslices as i32),
+                                Arg::I(pseq as i32),
+                            ],
+                            Group::Ar,
+                        )?;
+                        em.sdma_added += 1;
+                    }
+                }
+            }
+            self.sdma_slot_active = [(0, 0); 2];
+            self.sdma_dirty = false;
+        }
         let a = self.rules;
         let mb = self.mb;
         let nbytes = n_elem * 2;
@@ -454,7 +530,7 @@ impl Reduce for ArPair {
                 em.run_pub(
                     sym,
                     [nb, 1, 1],
-                    a.threads.clamp(64, 1024),
+                    u64::from(a.threads.clamp(64, 1024)),
                     vec![
                         Arg::P(ins[i]),
                         Arg::P(p.scratch),
@@ -540,9 +616,9 @@ impl Reduce for ArPair {
         // the kernel exchanges FAR_SLICES combine slices of 128 columns (its flag words)
         const { assert!(FAR_SLICES * 128 == KERNEL_H) };
         // the exact decode-form reduce only (FN78's law), at the fused back half's rows
-        // QW4-WP1c: the kernel's grid is KERNEL_H's; another hidden stands down (WP2b's twin)
+        // QW4-WP1c / Phase 2: supports every hidden with a compiled far back-half body (2,560 and 2,048)
         if self.lossy(ems, n_elem)
-            || geo_h() != KERNEL_H
+            || !mix_hidden_ok(geo_h())
             || n_elem % geo_h() != 0
             || n_elem / geo_h() > HCRR_MAX_ROWS
             || !ems.iter().all(|e| e.ar_decode)
@@ -632,6 +708,33 @@ impl Reduce for ArPair {
         if self.mix != MixPush::Off {
             self.mix_stood_down += 1;
         }
+    }
+
+    fn h512_channel(&mut self, ems: &[Emitter<'_>]) -> Option<Vec<H512Chan>> {
+        let a = self.rules;
+        if h512_scratch_off(self.mb) + H512_CHUNK_BYTES > self.mb
+            || H512_FLAG0 + H512_BLOCKS > a.max_blocks
+        {
+            return None;
+        }
+        let ch = ems
+            .iter()
+            .map(|em| {
+                let r = em.dims.rank as usize;
+                let (s, p) = (self.st[r], self.st[1 - r]);
+                H512Chan {
+                    peer_scr: p.scratch + h512_scratch_off(self.mb),
+                    my_scr: s.scratch + h512_scratch_off(self.mb),
+                    peer_flags: p.flags + H512_FLAG0 * 4,
+                    my_flags: s.flags + H512_FLAG0 * 4,
+                    seq: s.seq + H512_FLAG0 * 4,
+                    stride16: self.mb / 16,
+                    drain: a.drain,
+                    acq: a.acq,
+                }
+            })
+            .collect();
+        Some(ch)
     }
 
     fn rp_channel(&mut self, ems: &[Emitter<'_>], n_elem: u64) -> Option<Vec<RpChan>> {
@@ -738,6 +841,140 @@ impl Reduce for ArPair {
         self.calls_exact += 1;
         Ok((outs, pres))
     }
+
+    fn sdma_wht6_pack_push(
+        &mut self,
+        ems: &mut [Emitter<'_>],
+        ins: &[u64],
+        m: u64,
+        carry: bool,
+    ) -> anyhow::Result<Option<Vec<SdmaPend>>> {
+        let k_slices = sdma_slices(m);
+        let sm = (m / k_slices) / 64 * 64;
+        if geo_h() != 2048
+            || m < 512
+            || sm < 64
+            || !ems.iter().all(|e| e.pf_ar_pipe && !e.ar_decode)
+            || !self.lossy(ems, m * geo_h())
+            || !ems.iter().all(|e| e.d.get("qw4_ar_sdma_wht6_pack").is_ok())
+        {
+            return Ok(None);
+        }
+        // At hidden = 2048: 1 row = 32 WHT6 groups = 1 chunk (1536 B symbols + 64 B bf16 scales = 1600 B).
+        // First (K - 1) slices have `sm` rows (multiple of 64 -> 4 KiB-aligned offsets); last slice takes `m - (K-1)*sm`.
+        let total_bytes = m * 1600;
+        if total_bytes > ar_loc_bytes(self.mb) || total_bytes > hcrr_scratch_off(self.mb) {
+            return Ok(None);
+        }
+        self.sdma_seq = self.sdma_seq.wrapping_add(1);
+        if self.sdma_seq == 0 {
+            self.sdma_seq = 1;
+        }
+        let seq = self.sdma_seq;
+        let slot = (seq & 1) as usize;
+        let (prev_seq, prev_slices) = self.sdma_slot_active[slot];
+        self.sdma_slot_active[slot] = (seq, k_slices as u32);
+        self.sdma_dirty = true;
+        self.calls_sdma += 1;
+        self.calls_wht6 += 1;
+        let nbytes = m * geo_h() * 2;
+        let slot_off = (slot as u64) * self.mb;
+        let mut pends = Vec::with_capacity(ems.len());
+        for (i, em) in ems.iter_mut().enumerate() {
+            let r = em.dims.rank as usize;
+            let (s, p) = (self.st[r], self.st[1 - r]);
+            let out_base = if carry {
+                let slot = (em.layer.max(0) as usize) % 2;
+                em.arena.carry[slot].take(nbytes)?
+            } else {
+                em.arena.take(nbytes, super::kern::Seed::None)?
+            };
+            // Ensure our own ar_stream finished reading s.loc from the previous SDMA AR before pack overwrites it.
+            if seq > 1 {
+                em.push_aux(RecAux::WaitEv {
+                    on_ar: false,
+                    idx: 255,
+                });
+            }
+            for k in 0..k_slices {
+                let row0 = k * sm;
+                let sm_k = if k + 1 == k_slices { m - row0 } else { sm };
+                let sym_bytes_k = sm_k * 1536;
+                let slice_bytes_k = sm_k * 1600;
+                let byte_off_k = row0 * 1600;
+                let in_k = ins[i] + row0 * geo_h() * 2;
+                let loc_k = s.loc + byte_off_k;
+                let dst_k = p.scratch + slot_off + byte_off_k;
+                let nb = sm_k.min(64);
+                em.run_pub(
+                    "qw4_ar_sdma_wht6_pack",
+                    [nb, 1, 1],
+                    256,
+                    vec![
+                        Arg::P(in_k),
+                        Arg::P(loc_k),
+                        Arg::I((sm_k * 32) as i32),
+                        Arg::I(sm_k as i32),
+                        Arg::L(sym_bytes_k as i64),
+                    ],
+                    Group::Ar,
+                )?;
+                em.push_aux(RecAux::RecordEv {
+                    on_ar: false,
+                    idx: k as u8,
+                });
+                em.push_aux(RecAux::WaitEv {
+                    on_ar: true,
+                    idx: k as u8,
+                });
+                if k == 0 && prev_seq > 0 {
+                    em.run_pub_ar(
+                        "qw4_ar_sdma_wait_ack_all",
+                        [1, 1, 1],
+                        64,
+                        vec![
+                            Arg::P(s.flags + (SDMA_FLAG0 + 8) * 4),
+                            Arg::I(prev_slices as i32),
+                            Arg::I(prev_seq as i32),
+                        ],
+                        Group::Ar,
+                    )?;
+                }
+                em.push_aux(RecAux::SdmaCopy {
+                    dst: dst_k,
+                    src: loc_k,
+                    bytes: slice_bytes_k,
+                });
+                em.run_pub_ar(
+                    "qw4_ar_sdma_signal",
+                    [1, 1, 1],
+                    64,
+                    vec![
+                        Arg::P(p.flags + (SDMA_FLAG0 + k) * 4),
+                        Arg::I(seq as i32),
+                    ],
+                    Group::Ar,
+                )?;
+            }
+            em.push_aux(RecAux::RecordEv {
+                on_ar: true,
+                idx: 255,
+            });
+            em.sdma_added += 2 * k_slices as i32 + if prev_seq > 0 { 1 } else { 0 } - 1;
+            pends.push(SdmaPend {
+                seq,
+                slices: k_slices as u32,
+                sm,
+                my_scr_slot: s.scratch + slot_off,
+                loc_base: s.loc,
+                my_ready: s.flags + SDMA_FLAG0 * 4,
+                peer_ack: p.flags + (SDMA_FLAG0 + 8) * 4,
+                arr_cnt: s.seq + SDMA_FLAG0 * 4,
+                out_base,
+            });
+        }
+        Ok(Some(pends))
+    }
 }
 
 /// A host-only reduce for sizing and launch-count tests (same allocations, same launches).
@@ -760,6 +997,10 @@ pub fn fake_pair() -> anyhow::Result<ArPair> {
         mix: MixPush::Off,
         calls_mix: 0,
         mix_stood_down: 0,
+        sdma_seq: 0,
+        sdma_slot_active: [(0, 0); 2],
+        sdma_dirty: false,
+        calls_sdma: 0,
     })
 }
 
@@ -768,6 +1009,12 @@ pub struct RankDev<'h> {
     pub hip: &'h HipThread,
     pub rank: u32,
     pub stream: Stream,
+    /// QW4-W10c: dedicated non-blocking stream for zero-CU hardware SDMA P2P copies + signals.
+    pub ar_stream: Stream,
+    /// QW4-W10c: per-slice events (`ev_pack[0..8]`) handing off `pack` on `stream` -> SDMA on `ar_stream`.
+    pub ev_pack: Vec<Event>,
+    /// QW4-W10c: completion event recorded on `ar_stream` after slice `K-1` SDMA copy finishes reading `s.loc`.
+    pub ev_push_done: Event,
     /// The arena (shared: FN42b's borrow lends its wide tail to the expert tier's copy queue).
     pub arena: std::rc::Rc<DevicePtr>,
     /// Per-chunk constant tables.
@@ -821,6 +1068,12 @@ impl<'h> RankDev<'h> {
         cs_bytes: &[u8],
     ) -> anyhow::Result<RankDev<'h>> {
         let stream = hip.create_stream(StreamFlags::NonBlocking)?;
+        let ar_stream = hip.create_stream(StreamFlags::NonBlocking)?;
+        let mut ev_pack = Vec::with_capacity(SDMA_MAX_SLICES as usize);
+        for _ in 0..SDMA_MAX_SLICES {
+            ev_pack.push(hip.create_event(EventFlags::DisableTiming)?);
+        }
+        let ev_push_done = hip.create_event(EventFlags::DisableTiming)?;
         let arena = std::rc::Rc::new(hip.malloc(sizes.total())?);
         hip.memset(&arena, 0, &stream)?;
         let consts = hip.malloc(8 << 20)?;
@@ -830,6 +1083,9 @@ impl<'h> RankDev<'h> {
             hip,
             rank,
             stream,
+            ar_stream,
+            ev_pack,
+            ev_push_done,
             arena,
             consts,
             cs,
@@ -999,6 +1255,54 @@ impl<'h> RankDev<'h> {
             }
         }
         for mut r in std::mem::take(&mut em.recs) {
+            if let Some(aux) = r.aux {
+                match aux {
+                    RecAux::RecordEv { on_ar, idx } => {
+                        fnv(&mut self.digest, &[0xE1, u8::from(on_ar), idx]);
+                        if !self.dry {
+                            let ev = if idx == 255 {
+                                &self.ev_push_done
+                            } else {
+                                &self.ev_pack[usize::from(idx)]
+                            };
+                            let st = if on_ar { &self.ar_stream } else { &self.stream };
+                            self.hip.record_event(ev, st)?;
+                        }
+                        continue;
+                    }
+                    RecAux::WaitEv { on_ar, idx } => {
+                        fnv(&mut self.digest, &[0xE2, u8::from(on_ar), idx]);
+                        if !self.dry {
+                            let ev = if idx == 255 {
+                                &self.ev_push_done
+                            } else {
+                                &self.ev_pack[usize::from(idx)]
+                            };
+                            let st = if on_ar { &self.ar_stream } else { &self.stream };
+                            self.hip.stream_wait_event(st, ev)?;
+                        }
+                        continue;
+                    }
+                    RecAux::SdmaCopy { dst, src, bytes } => {
+                        fnv(&mut self.digest, &[0xE3]);
+                        fnv(&mut self.digest, &dst.to_le_bytes());
+                        fnv(&mut self.digest, &src.to_le_bytes());
+                        fnv(&mut self.digest, &bytes.to_le_bytes());
+                        if !self.dry {
+                            self.hip.memcpy_d2d_nocu_addr_async(
+                                DeviceAddr::NULL.offset(dst).context("sdma dst addr")?,
+                                DeviceAddr::NULL.offset(src).context("sdma src addr")?,
+                                bytes,
+                                &self.ar_stream,
+                            )?;
+                        }
+                        continue;
+                    }
+                    RecAux::OnArStream => {
+                        fnv(&mut self.digest, &[0xE4]);
+                    }
+                }
+            }
             fnv(&mut self.digest, r.sym.as_bytes());
             for g in r.grid {
                 fnv(&mut self.digest, &g.to_le_bytes());
@@ -1012,7 +1316,9 @@ impl<'h> RankDev<'h> {
             let (f, _) = table
                 .get(r.plugin, &r.sym)
                 .with_context(|| format!("{}::{} not loaded", r.plugin, r.sym))?;
-            let ev = if self.op_timing {
+            let on_ar = matches!(r.aux, Some(RecAux::OnArStream));
+            let target_stream = if on_ar { &self.ar_stream } else { &self.stream };
+            let ev = if self.op_timing && !on_ar {
                 let i = self.timed.len();
                 if self.pool.len() <= i {
                     self.pool.push((
@@ -1020,7 +1326,7 @@ impl<'h> RankDev<'h> {
                         self.hip.create_event(EventFlags::Default)?,
                     ));
                 }
-                self.hip.record_event(&self.pool[i].0, &self.stream)?;
+                self.hip.record_event(&self.pool[i].0, target_stream)?;
                 self.timed.push((r.group, r.layer, r.sym.clone(), i));
                 Some(i)
             } else {
@@ -1032,12 +1338,12 @@ impl<'h> RankDev<'h> {
                     r.grid,
                     [r.block, 1, 1],
                     r.shared,
-                    &self.stream,
+                    target_stream,
                     &mut r.args,
                 )
                 .with_context(|| format!("launch {}", r.sym))?;
             if let Some(i) = ev {
-                self.hip.record_event(&self.pool[i].1, &self.stream)?;
+                self.hip.record_event(&self.pool[i].1, target_stream)?;
             }
             self.launches += 1;
         }
@@ -1067,6 +1373,38 @@ impl Emitter<'_> {
         g: Group,
     ) -> anyhow::Result<()> {
         self.run(sym, grid, block, args, g)
+    }
+
+    /// QW4-W10c: `run` on `RankDev::ar_stream`.
+    pub fn run_pub_ar(
+        &mut self,
+        sym: &str,
+        grid: [u64; 3],
+        block: u64,
+        args: Vec<Arg>,
+        g: Group,
+    ) -> anyhow::Result<()> {
+        self.run(sym, grid, block, args, g)?;
+        if let Some(last) = self.recs.last_mut() {
+            last.aux = Some(RecAux::OnArStream);
+        }
+        Ok(())
+    }
+
+    /// QW4-W10c: push a non-kernel side-stream / SDMA auxiliary op into `recs`.
+    pub fn push_aux(&mut self, aux: RecAux) {
+        self.recs.push(super::kern::Rec {
+            plugin: "",
+            sym: String::new(),
+            grid: [0, 0, 0],
+            block: 0,
+            args: Vec::new(),
+            group: Group::Ar,
+            layer: self.layer,
+            capture: self.capture,
+            shared: 0,
+            aux: Some(aux),
+        });
     }
 }
 

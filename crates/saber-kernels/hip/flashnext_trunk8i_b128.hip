@@ -49,3 +49,41 @@ extern "C" __global__ __launch_bounds__(256) void fn_gdn_norm_r8b_sig_t256(
   for (int j = 0; j < 8; ++j) v[j] = (float)o.h[j] * sg[g * 8 + j];
   i8r::rot8_b128(v, q + g * 8, scales + (g >> 4));
 }
+
+// QW4-W2: family 1's QSA attention-gate twin for had_128 rotated int8 o_proj (arbitrary M rows,
+// zero counters). Matches `fn_attn_gate_bf16_t256` op-for-op up to the bf16 store, then applies
+// `sg` signs + `i8r::rot8_b128` -> int8 `q` + per-128 `scales` in one launch.
+extern "C" __global__ __launch_bounds__(256) void fn_attn_gate_r8b_t256(
+    const __bf16 *__restrict__ core, const __bf16 *__restrict__ gate, __bf16 *__restrict__ out,
+    signed char *__restrict__ q, float *__restrict__ scales, int n, int hd, int gs,
+    const float *__restrict__ sg) {
+#pragma clang fp contract(off)
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  core += (long)row * n;
+  gate += (long)row * gs;
+  out += (long)row * n;
+  q += (long)row * n;
+  scales += (long)row * (n >> 7);
+  const int nv = n >> 3;
+  constexpr int MAXG = 3;
+#pragma unroll
+  for (int ng = 0; ng < MAXG; ++ng) {
+    const int g = tid + ng * 256;
+    if (g >= nv) break;
+    I8Brnq vc, vg, o;
+    vc.u4 = ((const uint4 *)core)[g];
+    const int e = g << 3, h = e / hd, off = e - h * hd;
+    vg.u4 = ((const uint4 *)(gate + (long)h * 2 * hd + hd + off))[0];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float sig = (float)(__bf16)(1.f / (1.f + expf(-(float)vg.h[j])));
+      o.h[j] = (__bf16)((float)vc.h[j] * sig);
+    }
+    ((uint4 *)out)[g] = o.u4;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = (float)o.h[j] * sg[g * 8 + j];
+    i8r::rot8_b128(v, q + g * 8, scales + (g >> 4));
+  }
+}

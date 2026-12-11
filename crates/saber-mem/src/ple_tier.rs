@@ -85,6 +85,10 @@ pub enum PleSourceKind {
     /// fp16 scale a row (the scales are held in RAM, 2 B a row); the staged row is
     /// bf16(fl32(scale) x fl32(u - 128)) -- the same contract layout as the bf16 source.
     FitqInt8Row,
+    /// Native FITQ `packedrow` table read IN PLACE (FITQ by Morrowmake, Apache-2.0; FORMAT.md §5.6):
+    /// trellis-packed rows (`t2`..`t6`, e.g. `t4` at 64 B/row for `row_dim = 128`, cutting host RAM
+    /// in half vs `int8row`) + one fp16 scale a row; staged rows are decoded to bf16 on the fly.
+    FitqPackedRow,
 }
 
 /// The gate a gated source must pass.
@@ -127,8 +131,12 @@ pub struct PleIndex {
     /// The fp8 table's one scale (1.0 for bf16).
     pub table_scale: f32,
     /// FITQ-I4: shard `k`'s fp16 scale part (absolute byte offset in its file); empty unless
-    /// [`PleSourceKind::FitqInt8Row`].
+    /// [`PleSourceKind::FitqInt8Row`] or [`PleSourceKind::FitqPackedRow`].
     pub scale_offsets: Vec<u64>,
+    /// Trellis code for [`PleSourceKind::FitqPackedRow`] (`None` for all other kinds).
+    pub packed_code: Option<crate::fitq::FitqCode>,
+    /// Quantization unit for [`PleSourceKind::FitqPackedRow`] (`0.0` for all other kinds).
+    pub packed_unit: f32,
 }
 
 impl PleIndex {
@@ -165,6 +173,12 @@ impl PleIndex {
             PleSourceKind::CkptBf16 => "ckpt_bf16",
             PleSourceKind::QwenFp8 => "qwen_fp8",
             PleSourceKind::FitqInt8Row => "fitq_int8row",
+            PleSourceKind::FitqPackedRow => {
+                return Err(bad(
+                    "fitq_packedrow PLE is opened directly from .fitq via PleIndex::from_fitq"
+                        .into(),
+                ));
+            }
         };
         let s = &v["sources"][key];
         let row_bytes = s["row_bytes"]
@@ -173,6 +187,7 @@ impl PleIndex {
         let want = match kind {
             PleSourceKind::CkptBf16 => u64::from(row_dim) * 2,
             PleSourceKind::QwenFp8 | PleSourceKind::FitqInt8Row => u64::from(row_dim),
+            PleSourceKind::FitqPackedRow => unreachable!(),
         };
         if row_bytes != want {
             return Err(bad(format!(
@@ -221,6 +236,7 @@ impl PleIndex {
                         .as_str()
                         .ok_or_else(|| bad("fitq_int8row: no file".into()))?,
                 ),
+                PleSourceKind::FitqPackedRow => unreachable!(),
             };
             if kind == PleSourceKind::FitqInt8Row {
                 scale_offsets.push(
@@ -245,7 +261,9 @@ impl PleIndex {
             });
         }
         let table_scale = match kind {
-            PleSourceKind::CkptBf16 | PleSourceKind::FitqInt8Row => 1.0,
+            PleSourceKind::CkptBf16 | PleSourceKind::FitqInt8Row | PleSourceKind::FitqPackedRow => {
+                1.0
+            }
             PleSourceKind::QwenFp8 => s["table_scale"]["value"]
                 .as_f64()
                 .ok_or_else(|| bad("qwen_fp8.table_scale.value missing".into()))?
@@ -262,6 +280,133 @@ impl PleIndex {
             shards,
             table_scale,
             scale_offsets,
+            packed_code: None,
+            packed_unit: 0.0,
+        })
+    }
+
+    /// Build a [`PleSourceKind::FitqInt8Row`] or [`PleSourceKind::FitqPackedRow`] index directly
+    /// from a native FITQ container (zero `ple_index.json` needed).
+    pub fn from_fitq(
+        fitq: &crate::fitq::FitqFile,
+        nshards: u32,
+        rows_per_token: u32,
+    ) -> Result<PleIndex, PleError> {
+        use crate::fitq::FitqKind;
+        let mut shards = Vec::with_capacity(nshards as usize);
+        let mut scale_offsets = Vec::with_capacity(nshards as usize);
+        let mut rows_per_shard = 0u64;
+        let mut row_dim = 0u32;
+        let mut kind = PleSourceKind::FitqInt8Row;
+        let mut row_bytes = 0u64;
+        let mut packed_code = None;
+        let mut packed_unit = 0.0f32;
+        for k in 0..nshards {
+            let nm = format!(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{k}.weight"
+            );
+            let t = fitq
+                .tensor(&nm)
+                .map_err(|e| PleError::Index(e.to_string()))?;
+            if t.shape.len() != 2 {
+                return Err(PleError::Index(format!(
+                    "{nm}: expected 2D PLE shard, got {:?}",
+                    t.shape
+                )));
+            }
+            if k == 0 {
+                rows_per_shard = t.shape[0];
+                row_dim = t.shape[1] as u32;
+                match t.kind {
+                    FitqKind::Int8Row => {
+                        kind = PleSourceKind::FitqInt8Row;
+                        row_bytes = u64::from(row_dim);
+                    }
+                    FitqKind::PackedRow => {
+                        if row_dim == 0 || row_dim % 32 != 0 {
+                            return Err(PleError::Index(format!(
+                                "{nm}: packedrow row_dim {row_dim} must be a positive multiple of 32"
+                            )));
+                        }
+                        let code = t.code.ok_or_else(|| {
+                            PleError::Index(format!("{nm}: packedrow missing code"))
+                        })?;
+                        let unit = t.unit.ok_or_else(|| {
+                            PleError::Index(format!("{nm}: packedrow missing unit"))
+                        })?;
+                        kind = PleSourceKind::FitqPackedRow;
+                        row_bytes = crate::fitq::packedrow_row_bytes(code, row_dim as usize) as u64;
+                        packed_code = Some(code);
+                        packed_unit = unit;
+                    }
+                    other => {
+                        return Err(PleError::Index(format!(
+                            "{nm}: expected int8row or packedrow 2D, got {other:?} {:?}",
+                            t.shape
+                        )));
+                    }
+                }
+            } else {
+                let want_kind = match kind {
+                    PleSourceKind::FitqInt8Row => FitqKind::Int8Row,
+                    PleSourceKind::FitqPackedRow => FitqKind::PackedRow,
+                    _ => unreachable!(),
+                };
+                if t.kind != want_kind
+                    || t.shape[0] != rows_per_shard
+                    || t.shape[1] as u32 != row_dim
+                    || (kind == PleSourceKind::FitqPackedRow
+                        && (t.code != packed_code || t.unit != Some(packed_unit)))
+                {
+                    return Err(PleError::Index(format!(
+                        "{nm}: shard metadata mismatch (got {:?} {:?} {:?} {:?})",
+                        t.kind, t.shape, t.code, t.unit
+                    )));
+                }
+            }
+            let data_part = match kind {
+                PleSourceKind::FitqInt8Row => "u8",
+                PleSourceKind::FitqPackedRow => "streams",
+                _ => unreachable!(),
+            };
+            let (d_off, d_len) = fitq
+                .part_extent(&nm, data_part)
+                .map_err(|e| PleError::Index(e.to_string()))?;
+            let want_d_len = rows_per_shard * row_bytes;
+            if d_len != want_d_len {
+                return Err(PleError::Index(format!(
+                    "{nm}.{data_part}: {d_len} B != {want_d_len} B"
+                )));
+            }
+            let (s_off, s_len) = fitq
+                .part_extent(&nm, "scale")
+                .map_err(|e| PleError::Index(e.to_string()))?;
+            if s_len != rows_per_shard * 2 {
+                return Err(PleError::Index(format!(
+                    "{nm}.scale: {s_len} B != {} B",
+                    rows_per_shard * 2
+                )));
+            }
+            shards.push(PleShard {
+                file: 0,
+                offset: d_off,
+            });
+            scale_offsets.push(s_off);
+        }
+        let rows = rows_per_shard * u64::from(nshards);
+        Ok(PleIndex {
+            rows,
+            rows_per_shard,
+            row_dim,
+            rows_per_token,
+            kind,
+            row_bytes,
+            files: vec![fitq.path().to_path_buf()],
+            shards,
+            table_scale: 1.0,
+            scale_offsets,
+            packed_code,
+            packed_unit,
         })
     }
 
@@ -286,11 +431,14 @@ impl PleIndex {
         self.out_row_bytes() * u64::from(self.rows_per_token)
     }
 
-    /// FITQ-I4: one STAGED row's bytes (bf16 `row_dim` for the int8row source; else the read row).
+    /// FITQ-I4: one STAGED row's bytes (bf16 `row_dim` for the FITQ int8row/packedrow sources;
+    /// else the read row).
     #[must_use]
     pub fn out_row_bytes(&self) -> u64 {
         match self.kind {
-            PleSourceKind::FitqInt8Row => u64::from(self.row_dim) * 2,
+            PleSourceKind::FitqInt8Row | PleSourceKind::FitqPackedRow => {
+                u64::from(self.row_dim) * 2
+            }
             _ => self.row_bytes,
         }
     }
@@ -834,10 +982,13 @@ pub struct PrefetchCounts {
     pub wait_ms: f64,
 }
 
-/// FITQ-I4: read every shard's fp16 scale part (int8row source; empty otherwise).
+/// FITQ-I4: read every shard's fp16 scale part (int8row / packedrow source; empty otherwise).
 fn load_scales(index: &PleIndex) -> Result<Vec<u16>, PleError> {
     use std::os::unix::fs::FileExt as _;
-    if index.kind != PleSourceKind::FitqInt8Row {
+    if !matches!(
+        index.kind,
+        PleSourceKind::FitqInt8Row | PleSourceKind::FitqPackedRow
+    ) {
         return Ok(Vec::new());
     }
     let io = |e: std::io::Error| PleError::Io(e.to_string());
@@ -872,6 +1023,9 @@ pub struct PleTier {
     /// FITQ-I4b (`--fn-ple-resident`): the whole table page-cache resident (one read-only shared
     /// mapping a file; `None` = the row cache + drive reads, the DEFAULT).
     res: Option<Vec<dio::RoMap>>,
+    /// QW4-W5b: reusable decode scratch buffer for wide resident gathers (avoids repeated 32 MiB
+    /// page-fault / zero-init overhead per prefill chunk).
+    dec_buf: Vec<u8>,
 }
 
 impl PleTier {
@@ -895,6 +1049,7 @@ impl PleTier {
             pf: PrefetchCounts::default(),
             log: None,
             res: None,
+            dec_buf: Vec::new(),
         })
     }
 
@@ -1065,41 +1220,214 @@ impl PleTier {
             requested: ids.len() as u64,
             ..PleCounts::default()
         };
-        // Distinct rows in first-appearance order.
-        let mut first: HashMap<u64, u32> = HashMap::with_capacity(ids.len());
-        let mut distinct: Vec<u64> = Vec::new();
+        // Fast non-cryptographic u64 hasher for row-id dedup (eliminates SipHash bottleneck on
+        // 131k-row 8k prefills while preserving exact distinct order and output bytes).
+        #[derive(Default)]
+        struct FxU64(u64);
+        impl std::hash::Hasher for FxU64 {
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+                }
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = i.wrapping_mul(0x517cc1b727220a95);
+            }
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0 ^ (self.0 >> 32)
+            }
+        }
+        type FastMap = HashMap<u64, u32, std::hash::BuildHasherDefault<FxU64>>;
+        // Distinct rows in first-appearance order + direct position-to-distinct map (no second hash).
+        let mut first: FastMap = FastMap::with_capacity_and_hasher(
+            ids.len().min(65536),
+            std::hash::BuildHasherDefault::default(),
+        );
+        let mut distinct: Vec<u64> = Vec::with_capacity(ids.len().min(65536));
+        let mut pos_to_dist: Vec<u32> = Vec::with_capacity(ids.len());
         for &r in ids {
-            first.entry(r).or_insert_with(|| {
+            let idx = *first.entry(r).or_insert_with(|| {
+                let id = distinct.len() as u32;
                 distinct.push(r);
-                (distinct.len() - 1) as u32
+                id
             });
+            pos_to_dist.push(idx);
         }
         c.distinct = distinct.len() as u64;
-        let mut rows = vec![0u8; distinct.len() * rb];
-        let mut misses: Vec<(usize, u64)> = Vec::new();
+        // QW4-W5b fast path: page-cache resident (`self.res.is_some()`) decodes directly from
+        // mmap into `dec` (eliminating intermediate `rows` zero-init + copy) and parallelizes both
+        // decode and scatter into `staged` (100% bit-exact).
         if let Some(maps) = self.res.as_ref() {
-            // FITQ-I4b: page-cache resident -- copy from the mapping; a major fault = a drive read
-            let f0 = dio::thread_majflt();
-            for (k, &r) in distinct.iter().enumerate() {
+            for &r in &distinct {
                 if r >= self.index.rows {
                     return Err(PleError::Row {
                         row: r,
                         rows: self.index.rows,
                     });
                 }
-                let sh = &self.index.shards[(r / self.index.rows_per_shard) as usize];
-                let b =
-                    (sh.offset + (r % self.index.rows_per_shard) * self.index.row_bytes) as usize;
-                rows[k * rb..(k + 1) * rb]
-                    .copy_from_slice(&maps[sh.file as usize].bytes()[b..b + rb]);
             }
-            c.nvme_reads = dio::thread_majflt() - f0;
-            c.cache_hits = c.distinct - c.nvme_reads.min(c.distinct);
+            let nd = distinct.len();
+            let index = &self.index;
+            let scales = &self.scales;
+            let majflt = std::sync::atomic::AtomicU64::new(0);
+            let nthreads = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4);
+            if index.kind == PleSourceKind::FitqPackedRow || index.kind == PleSourceKind::FitqInt8Row
+            {
+                let need = nd * ob;
+                if self.dec_buf.len() < need {
+                    self.dec_buf.resize(need, 0);
+                }
+                let dec = &mut self.dec_buf[..need];
+                let packed = if index.kind == PleSourceKind::FitqPackedRow {
+                    let code = index
+                        .packed_code
+                        .ok_or_else(|| PleError::Index("packedrow PLE missing code".into()))?;
+                    Some((code, index.packed_unit))
+                } else {
+                    None
+                };
+                if nd >= 16 {
+                    let chunk_rows = nd.div_ceil(nthreads).max(4);
+                    std::thread::scope(|s| {
+                        for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
+                            let r0 = ci * chunk_rows;
+                            let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                            let dist_slice = &distinct[r0..r1];
+                            let majflt = &majflt;
+                            s.spawn(move || {
+                                let f0 = dio::thread_majflt();
+                                for (i, &r) in dist_slice.iter().enumerate() {
+                                    let sh = &index.shards[(r / index.rows_per_shard) as usize];
+                                    let b = (sh.offset
+                                        + (r % index.rows_per_shard) * index.row_bytes)
+                                        as usize;
+                                    let src = &maps[sh.file as usize].bytes()[b..b + rb];
+                                    if let Some((code, unit)) = packed {
+                                        crate::fitq::decode_packedrow_bf16(
+                                            code,
+                                            unit,
+                                            src,
+                                            scales[r as usize],
+                                            &mut dec_chunk[i * ob..(i + 1) * ob],
+                                        );
+                                    } else {
+                                        dequant_int8row(
+                                            src,
+                                            scales[r as usize],
+                                            &mut dec_chunk[i * ob..(i + 1) * ob],
+                                        );
+                                    }
+                                }
+                                majflt.fetch_add(
+                                    dio::thread_majflt().saturating_sub(f0),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            });
+                        }
+                    });
+                } else {
+                    let f0 = dio::thread_majflt();
+                    for (k, &r) in distinct.iter().enumerate() {
+                        let sh = &index.shards[(r / index.rows_per_shard) as usize];
+                        let b =
+                            (sh.offset + (r % index.rows_per_shard) * index.row_bytes) as usize;
+                        let src = &maps[sh.file as usize].bytes()[b..b + rb];
+                        if let Some((code, unit)) = packed {
+                            crate::fitq::decode_packedrow_bf16(
+                                code,
+                                unit,
+                                src,
+                                scales[r as usize],
+                                &mut dec[k * ob..(k + 1) * ob],
+                            );
+                        } else {
+                            dequant_int8row(
+                                src,
+                                scales[r as usize],
+                                &mut dec[k * ob..(k + 1) * ob],
+                            );
+                        }
+                    }
+                    majflt.fetch_add(
+                        dio::thread_majflt().saturating_sub(f0),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                if ids.len() >= 1024 {
+                    let chunk = ids.len().div_ceil(nthreads).max(128);
+                    let dec_ref: &[u8] = dec;
+                    let p2d = &pos_to_dist;
+                    std::thread::scope(|s| {
+                        for (ci, st_chunk) in staged.chunks_mut(chunk * ob).enumerate() {
+                            let p0 = ci * chunk;
+                            let n = st_chunk.len() / ob;
+                            let idx_slice = &p2d[p0..p0 + n];
+                            s.spawn(move || {
+                                for (i, &k) in idx_slice.iter().enumerate() {
+                                    let k = k as usize;
+                                    st_chunk[i * ob..(i + 1) * ob]
+                                        .copy_from_slice(&dec_ref[k * ob..(k + 1) * ob]);
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for (p, &k) in pos_to_dist.iter().enumerate() {
+                        let k = k as usize;
+                        staged[p * ob..(p + 1) * ob].copy_from_slice(&dec[k * ob..(k + 1) * ob]);
+                    }
+                }
+            } else if ids.len() >= 1024 {
+                let chunk = ids.len().div_ceil(nthreads).max(128);
+                std::thread::scope(|s| {
+                    for (ci, st_chunk) in staged.chunks_mut(chunk * rb).enumerate() {
+                        let p0 = ci * chunk;
+                        let n = st_chunk.len() / rb;
+                        let id_slice = &ids[p0..p0 + n];
+                        let majflt = &majflt;
+                        s.spawn(move || {
+                            let f0 = dio::thread_majflt();
+                            for (i, &r) in id_slice.iter().enumerate() {
+                                let sh = &index.shards[(r / index.rows_per_shard) as usize];
+                                let b = (sh.offset + (r % index.rows_per_shard) * index.row_bytes)
+                                    as usize;
+                                st_chunk[i * rb..(i + 1) * rb]
+                                    .copy_from_slice(&maps[sh.file as usize].bytes()[b..b + rb]);
+                            }
+                            majflt.fetch_add(
+                                dio::thread_majflt().saturating_sub(f0),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        });
+                    }
+                });
+            } else {
+                let f0 = dio::thread_majflt();
+                for (p, &r) in ids.iter().enumerate() {
+                    let sh = &index.shards[(r / index.rows_per_shard) as usize];
+                    let b = (sh.offset + (r % index.rows_per_shard) * index.row_bytes) as usize;
+                    staged[p * rb..(p + 1) * rb]
+                        .copy_from_slice(&maps[sh.file as usize].bytes()[b..b + rb]);
+                }
+                majflt.fetch_add(
+                    dio::thread_majflt().saturating_sub(f0),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            c.nvme_reads = majflt.load(std::sync::atomic::Ordering::Relaxed);
+            c.cache_hits = c.distinct.saturating_sub(c.nvme_reads);
+            c.total_s = t0.elapsed().as_secs_f64();
+            self.total.add(&c);
+            return Ok(c);
         }
+        let mut rows = vec![0u8; distinct.len() * rb];
+        let mut misses: Vec<(usize, u64)> = Vec::new();
         for (k, &r) in distinct.iter().enumerate() {
-            if self.res.is_some() {
-                break;
-            }
             match self.cache.get(r) {
                 Some(b) => {
                     rows[k * rb..(k + 1) * rb].copy_from_slice(b);
@@ -1139,14 +1467,94 @@ impl PleTier {
             }
         }
         if self.index.kind == PleSourceKind::FitqInt8Row {
-            // FITQ-I4: one fp16 multiply a row into the bf16 contract layout
+            // FITQ-I4: decode each DISTINCT row once (parallelized for wide prefills) then scatter.
+            let nd = distinct.len();
+            let mut dec = vec![0u8; nd * ob];
+            let scales = &self.scales;
+            if nd >= 512 {
+                let nthreads = std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(4);
+                let chunk_rows = nd.div_ceil(nthreads).max(64);
+                std::thread::scope(|s| {
+                    for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
+                        let r0 = ci * chunk_rows;
+                        let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                        let dist_slice = &distinct[r0..r1];
+                        let raw_slice = &rows[r0 * rb..r1 * rb];
+                        s.spawn(move || {
+                            for (i, &r) in dist_slice.iter().enumerate() {
+                                dequant_int8row(
+                                    &raw_slice[i * rb..(i + 1) * rb],
+                                    scales[r as usize],
+                                    &mut dec_chunk[i * ob..(i + 1) * ob],
+                                );
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (k, &r) in distinct.iter().enumerate() {
+                    dequant_int8row(
+                        &rows[k * rb..(k + 1) * rb],
+                        scales[r as usize],
+                        &mut dec[k * ob..(k + 1) * ob],
+                    );
+                }
+            }
             for (p, r) in ids.iter().enumerate() {
                 let k = first[r] as usize;
-                dequant_int8row(
-                    &rows[k * rb..(k + 1) * rb],
-                    self.scales[*r as usize],
-                    &mut staged[p * ob..(p + 1) * ob],
-                );
+                staged[p * ob..(p + 1) * ob].copy_from_slice(&dec[k * ob..(k + 1) * ob]);
+            }
+        } else if self.index.kind == PleSourceKind::FitqPackedRow {
+            // Native FITQ packedrow: trellis-decode each DISTINCT row once (parallelized for wide
+            // prefills) into bf16, then scatter into staged.
+            let code = self
+                .index
+                .packed_code
+                .ok_or_else(|| PleError::Index("packedrow PLE missing code".into()))?;
+            let unit = self.index.packed_unit;
+            let nd = distinct.len();
+            let mut dec = vec![0u8; nd * ob];
+            let scales = &self.scales;
+            if nd >= 16 {
+                let nthreads = std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(4);
+                let chunk_rows = nd.div_ceil(nthreads).max(4);
+                std::thread::scope(|s| {
+                    for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
+                        let r0 = ci * chunk_rows;
+                        let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                        let dist_slice = &distinct[r0..r1];
+                        let raw_slice = &rows[r0 * rb..r1 * rb];
+                        s.spawn(move || {
+                            for (i, &r) in dist_slice.iter().enumerate() {
+                                crate::fitq::decode_packedrow_bf16(
+                                    code,
+                                    unit,
+                                    &raw_slice[i * rb..(i + 1) * rb],
+                                    scales[r as usize],
+                                    &mut dec_chunk[i * ob..(i + 1) * ob],
+                                );
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (k, &r) in distinct.iter().enumerate() {
+                    crate::fitq::decode_packedrow_bf16(
+                        code,
+                        unit,
+                        &rows[k * rb..(k + 1) * rb],
+                        scales[r as usize],
+                        &mut dec[k * ob..(k + 1) * ob],
+                    );
+                }
+            }
+            for (p, r) in ids.iter().enumerate() {
+                let k = first[r] as usize;
+                staged[p * ob..(p + 1) * ob].copy_from_slice(&dec[k * ob..(k + 1) * ob]);
             }
         } else {
             for (p, r) in ids.iter().enumerate() {
@@ -1192,6 +1600,12 @@ impl PleTier {
             } else if i.kind == PleSourceKind::FitqInt8Row {
                 format!(
                     " | FITQ int8row in place (FITQ by Morrowmake, Apache-2.0), {} B row scales in RAM, staged bf16",
+                    self.scales.len() * 2
+                )
+            } else if i.kind == PleSourceKind::FitqPackedRow {
+                format!(
+                    " | FITQ packedrow ({:?}) in place (FITQ by Morrowmake, Apache-2.0), {} B row scales in RAM, staged bf16",
+                    i.packed_code,
                     self.scales.len() * 2
                 )
             } else {
@@ -1248,5 +1662,82 @@ mod fn55c_tests {
             .to_string();
         assert!(e.contains("short read: 648 of 1024"), "{e}");
         assert!(dio::preadv_exact(&f, &mut buf, 1024).is_err());
+    }
+
+    #[test]
+    fn fitq_packedrow_ple_gather_and_resident_match_decode_tensor_bf16() {
+        let scratch = saber_test_scratch::ScratchDir::new("saber-fitq-ple-packedrow");
+        let fp = scratch.path().join("model.fitq");
+        let unit = 0.120_198_84_f32;
+        let rows_per_shard = 4usize;
+        let d = 128usize;
+        let rb = crate::fitq::packedrow_row_bytes(crate::fitq::FitqCode::T4, d);
+        assert_eq!(rb, 64);
+
+        let mut tensors = Vec::new();
+        for sh in 0..2usize {
+            let mut streams = vec![0u8; rows_per_shard * rb];
+            for (i, b) in streams.iter_mut().enumerate() {
+                *b = ((sh * 97 + i * 31 + 7) % 251) as u8;
+            }
+            let scales: Vec<u8> = (0..rows_per_shard)
+                .flat_map(|r| crate::fitq::f32_to_f16(0.25 * (sh * 4 + r + 1) as f32).to_le_bytes())
+                .collect();
+            let nm: &'static str = Box::leak(
+                format!(
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{sh}.weight"
+                )
+                .into_boxed_str(),
+            );
+            tensors.push((
+                nm,
+                serde_json::json!({
+                    "kind": "packedrow",
+                    "layer": 1,
+                    "role": "table",
+                    "shape": [rows_per_shard, d],
+                    "code": "t4",
+                    "unit": unit,
+                    "centre": 28.5,
+                    "L": 32,
+                    "kS": 16,
+                    "V": 4
+                }),
+                vec![("scale", scales), ("streams", streams)],
+            ));
+        }
+        crate::fitq::tests::write_synthetic_fitq(&fp, tensors, serde_json::Map::new());
+        let fq = crate::fitq::FitqFile::open(&fp).unwrap();
+        let idx = PleIndex::from_fitq(&fq, 2, 2).unwrap();
+        assert_eq!(idx.kind, PleSourceKind::FitqPackedRow);
+        assert_eq!(idx.row_bytes, 64);
+        assert_eq!(idx.out_row_bytes(), 256);
+
+        let ref0 = fq
+            .decode_tensor_bf16(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+            )
+            .unwrap();
+        let ref1 = fq
+            .decode_tensor_bf16(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight",
+            )
+            .unwrap();
+
+        let ids = [0u64, 5, 3, 7];
+        let mut staged_direct = vec![0u8; ids.len() * 256];
+        let mut tier = PleTier::new(idx.clone(), OpenMode::Buffered, 2, 16).unwrap();
+        tier.gather(&ids, &mut staged_direct).unwrap();
+
+        let mut staged_res = vec![0u8; ids.len() * 256];
+        let mut tier_res = PleTier::new(idx, OpenMode::Buffered, 2, 0).unwrap();
+        tier_res.make_resident().unwrap();
+        tier_res.gather(&ids, &mut staged_res).unwrap();
+
+        assert_eq!(staged_direct, staged_res);
+        assert_eq!(&staged_direct[0..256], &ref0[0..256]);
+        assert_eq!(&staged_direct[256..512], &ref1[256..512]);
+        assert_eq!(&staged_direct[512..768], &ref0[3 * 256..4 * 256]);
+        assert_eq!(&staged_direct[768..1024], &ref1[3 * 256..4 * 256]);
     }
 }

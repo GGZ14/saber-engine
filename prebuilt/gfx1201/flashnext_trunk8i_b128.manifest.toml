@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_trunk8i_b128"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_trunk8i_b128.hip"
-source_sha256 = "a5d73a1daa131ca374b805c1bdc70fc72147d249b30d87fb79d3302ae44f9305"
+source_sha256 = "2ef8563e7ed430cffae9db8d17ddacd7da3c29bbf6a7a1f19b581c01ece93377"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "029689ab42ebff35965de12cc7b3dafc791e26c06e7a2475c19ca2aa3258c30d"
+build_hash = "bd635bd4a610e4b4501af8ad5b3096d6a0725a0f0b1a30cbbe23c9395d0969ab"
 hsaco = "flashnext_trunk8i_b128.hsaco"
-hsaco_sha256 = "674ca55cf6ded815a6d3f715c03a76e05da1d64e65b3aa7ae91e931b374b0cec"
+hsaco_sha256 = "ca90a9794788f78693324f640d3517d3dd4ff19773df946517dc98e4ffb7811a"
 
 [[kernel]]
 name = "fn111i_t8_rq8bw8_n64_m16_ldc"
@@ -919,6 +919,72 @@ offset = 80
 size = 4
 value_kind = "by_value"
 name = "ns"
+
+[[kernel]]
+name = "fn_attn_gate_r8b_t256"
+symbol = "fn_attn_gate_r8b_t256.kd"
+kernarg_segment_size = 64
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 70
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "core"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "gate"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "scales"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "hd"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "gs"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "sg"
 
 [[kernel]]
 name = "fn_gdn_norm_r8b_sig_t256"

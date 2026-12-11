@@ -89,6 +89,9 @@ pub enum KvDtype {
     Bf16,
     /// e4m3 pages at one per-tensor scale (FN68, the arm).
     Fp8,
+    /// Calibration-free online per-64-dim symmetric INT8 pages (`8,704 B` = 17 x 512 B
+    /// `O_DIRECT`-aligned: 8,192 B int8 K|V + 128 B f16 K scales + 128 B f16 V scales + 256 B pad).
+    Int8,
 }
 
 impl KvDtype {
@@ -97,14 +100,20 @@ impl KvDtype {
     pub fn elem_bytes(self) -> u64 {
         match self {
             KvDtype::Bf16 => 2,
-            KvDtype::Fp8 => 1,
+            KvDtype::Fp8 | KvDtype::Int8 => 1,
         }
     }
 
     /// K + V bytes per token per attention layer per rank (head 256, one KV head).
+    /// For `Int8`, includes the per-64-dim inline f16 scales and 512 B `O_DIRECT` page padding
+    /// (`544 B/tok * 16 = 8,704 B/page`).
     #[must_use]
     pub fn token_layer_bytes(self) -> u64 {
-        KV_TOKEN_LAYER_BYTES / 2 * self.elem_bytes()
+        match self {
+            KvDtype::Bf16 => KV_TOKEN_LAYER_BYTES,
+            KvDtype::Fp8 => KV_TOKEN_LAYER_BYTES / 2,
+            KvDtype::Int8 => 544,
+        }
     }
 
     /// The flag's spelling.
@@ -113,6 +122,7 @@ impl KvDtype {
         match self {
             KvDtype::Bf16 => "bf16",
             KvDtype::Fp8 => "fp8",
+            KvDtype::Int8 => "int8",
         }
     }
 }

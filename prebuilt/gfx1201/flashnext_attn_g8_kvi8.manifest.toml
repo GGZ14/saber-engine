@@ -1,0 +1,225 @@
+schema_version = 1
+plugin = "flashnext_attn_g8_kvi8"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_attn_g8_kvi8.hip"
+source_sha256 = "a9bc7ca49de97c662991d022f5c5e6b599ab3eff255387449724569b5ccc069a"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "80f4669b7e66303afdf06459b85ba0beb8e717e9f75785c601bb41b7339a6afe"
+hsaco = "flashnext_attn_g8_kvi8.hsaco"
+hsaco_sha256 = "db1add0290cddd81e51de25375c6b56d2dbe44d76aa5b069ccb75f6273a68d2a"
+
+[[kernel]]
+name = "fn124_qsa_attn_prefill_h256_gqa8_i8kv_skip"
+symbol = "fn124_qsa_attn_prefill_h256_gqa8_i8kv_skip.kd"
+kernarg_segment_size = 424
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 16
+vgpr_count = 240
+sgpr_count = 36
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "fn124_qsa_attn_prefill_h256_gqa8_i8kv_skipctl"
+symbol = "fn124_qsa_attn_prefill_h256_gqa8_i8kv_skipctl.kd"
+kernarg_segment_size = 424
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 52
+vgpr_count = 240
+sgpr_count = 34
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "fn_attn_decode_h256_gqa8_i8kv_nw1"
+symbol = "fn_attn_decode_h256_gqa8_i8kv_nw1.kd"
+kernarg_segment_size = 140
+kernarg_segment_align = 8
+group_segment_fixed_size = 12288
+private_segment_fixed_size = 88
+vgpr_count = 256
+sgpr_count = 30
+wavefront_size = 32
+max_flat_workgroup_size = 32
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel]]
+name = "fn_attn_decode_h256_gqa8_i8kv_nw2"
+symbol = "fn_attn_decode_h256_gqa8_i8kv_nw2.kd"
+kernarg_segment_size = 140
+kernarg_segment_align = 8
+group_segment_fixed_size = 12288
+private_segment_fixed_size = 0
+vgpr_count = 256
+sgpr_count = 30
+wavefront_size = 32
+max_flat_workgroup_size = 64
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel]]
+name = "fn_attn_decode_h256_gqa8_i8kv_nw3"
+symbol = "fn_attn_decode_h256_gqa8_i8kv_nw3.kd"
+kernarg_segment_size = 140
+kernarg_segment_align = 8
+group_segment_fixed_size = 12288
+private_segment_fixed_size = 52
+vgpr_count = 256
+sgpr_count = 30
+wavefront_size = 32
+max_flat_workgroup_size = 96
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel]]
+name = "fn_attn_decode_h256_gqa8_i8kv_nw4"
+symbol = "fn_attn_decode_h256_gqa8_i8kv_nw4.kd"
+kernarg_segment_size = 140
+kernarg_segment_align = 8
+group_segment_fixed_size = 12288
+private_segment_fixed_size = 28
+vgpr_count = 256
+sgpr_count = 40
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel]]
+name = "fn_attn_prefill_h256_gqa8_i8kv"
+symbol = "fn_attn_prefill_h256_gqa8_i8kv.kd"
+kernarg_segment_size = 136
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 32
+vgpr_count = 240
+sgpr_count = 31
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel]]
+name = "fn_qsa_attn_decode_h256_gqa8_i8kv_nw4"
+symbol = "fn_qsa_attn_decode_h256_gqa8_i8kv_nw4.kd"
+kernarg_segment_size = 176
+kernarg_segment_align = 8
+group_segment_fixed_size = 12288
+private_segment_fixed_size = 52
+vgpr_count = 256
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "fn_qsa_attn_prefill_h256_gqa8_i8kv"
+symbol = "fn_qsa_attn_prefill_h256_gqa8_i8kv.kd"
+kernarg_segment_size = 424
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 60
+vgpr_count = 240
+sgpr_count = 33
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 32
+value_kind = "by_value"
+name = "qa"

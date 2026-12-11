@@ -26,6 +26,7 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -495,6 +496,10 @@ pub struct XtierFile {
     header: XtierHeader,
     table: Vec<[u8; 32]>,
     mode: OpenMode,
+    /// Native FITQ container backing (`XtierFile::open_fitq`): zero-repack TP=2 byte-gather.
+    fitq: Option<Arc<crate::fitq::FitqFile>>,
+    /// Full expert intermediate size `I` (before TP=2 halving) when `fitq.is_some()`.
+    fitq_inter_full: u32,
 }
 
 impl XtierFile {
@@ -550,7 +555,66 @@ impl XtierFile {
             header,
             table,
             mode,
+            fitq: None,
+            fitq_inter_full: 0,
         })
+    }
+
+    /// Open a native FITQ container directly as a TP=2 `TqdMix` (tag-5) expert tier — zero disk
+    /// repacking. Every `read_record` call byte-gathers rank `rank`'s half directly out of `fitq`.
+    pub fn open_fitq(
+        fitq: Arc<crate::fitq::FitqFile>,
+        rank: u32,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
+        let p = fitq.path().display().to_string();
+        let file = File::open(fitq.path()).map_err(|source| XtierError::Io {
+            path: p.clone(),
+            source,
+        })?;
+        let ih = inter_full / 2;
+        let (sub, payload, stride) = record_layout_tqdmix(u64::from(hidden), u64::from(ih));
+        let records = u64::from(layers) * u64::from(experts);
+        let table_bytes = records * 32;
+        let data_off = dio::align_up(XTIER_HEADER + table_bytes);
+        let header = XtierHeader {
+            rank,
+            layers,
+            first_expert: 0,
+            experts,
+            stride,
+            payload,
+            sub,
+            hidden,
+            inter: ih,
+            table_off: XTIER_HEADER,
+            table_bytes,
+            data_off,
+            file_bytes: data_off + records * stride,
+            table_sha256: [0u8; 32],
+            plan_sha256: [0u8; 32],
+            split_parts: 2,
+            split_index: rank,
+            format: XtierFormat::TqdMix,
+        };
+        Ok(XtierFile {
+            path: p,
+            file,
+            header,
+            table: Vec::new(),
+            mode: OpenMode::Buffered,
+            fitq: Some(fitq),
+            fitq_inter_full: inter_full,
+        })
+    }
+
+    /// Whether this tier reads directly from a native FITQ container (zero-repack mode).
+    #[must_use]
+    pub fn is_fitq(&self) -> bool {
+        self.fitq.is_some()
     }
 
     /// The header.
@@ -600,15 +664,53 @@ impl XtierFile {
                 h.stride
             )));
         }
+        if let Some(fq) = &self.fitq {
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return fq
+                .gather_tqdmix_half_into(
+                    layer,
+                    expert,
+                    h.split_index,
+                    h.hidden,
+                    self.fitq_inter_full,
+                    dst,
+                )
+                .map_err(|e| XtierError::Format {
+                    path: self.path.clone(),
+                    what: e.to_string(),
+                });
+        }
         dio::preadv_exact(&self.file, dst, h.record_offset(i)).map_err(|source| XtierError::Io {
             path: self.path.clone(),
             source,
         })
     }
 
-    /// Whether `bytes` (one stride) is record `i` by the table.
+    /// Whether `bytes` (one stride) is record `i` by the table (or meta header for native FITQ).
     #[must_use]
     pub fn verify(&self, i: u64, bytes: &[u8]) -> bool {
+        if self.fitq.is_some() {
+            let h = &self.header;
+            let mo = h.sub[2].0 as usize;
+            if bytes.len() < mo + 16 {
+                return false;
+            }
+            let u32_at = |k: usize| {
+                u32::from_le_bytes([
+                    bytes[mo + 4 * k],
+                    bytes[mo + 4 * k + 1],
+                    bytes[mo + 4 * k + 2],
+                    bytes[mo + 4 * k + 3],
+                ])
+            };
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return u32_at(0) == layer
+                && u32_at(1) == expert
+                && u32_at(2) == h.split_index
+                && (u32_at(3) >> 24) == crate::fitq::TQDMIX_CODES_TAG;
+        }
         match self.table.get(i as usize) {
             Some(want) => {
                 let got: [u8; 32] = Sha256::digest(bytes).into();

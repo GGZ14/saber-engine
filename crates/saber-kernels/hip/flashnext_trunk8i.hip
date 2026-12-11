@@ -955,4 +955,137 @@ extern "C" __global__ __launch_bounds__(128) void fn164i_far_p8w8_n64_h2048(
   (void)k;
   i8p_gemm_n64<true>(a, as, w, ws, c, m, n, (long)ldc, &fa);
 }
+
+// Multi-M-tile plain-int8 out / o projection (MT = 2 for M in 17..32, MT = 4 for M in 33..64):
+// each workgroup reads each W8 weight tile ONCE across all MT M-tiles (2x..4x fewer weight DRAM
+// reads) and optionally fuses FN164's mixer-out all-reduce into its epilogue (`grid = [N/64, 1, 1]`).
+template <int MT, bool FAR>
+__device__ __forceinline__ void i8p_gemm_n64_mt(const unsigned char *__restrict__ A,
+                                                const float *__restrict__ As,
+                                                const unsigned char *__restrict__ W,
+                                                const float *__restrict__ Ws,
+                                                __bf16 *__restrict__ C, int M, int N, long LDC,
+                                                const FarArgs *fa) {
+  constexpr int BM = 16 * MT, BN = 64, NT = 128, KSTEP = 8, KT = I8R_K / 128, PF = 2;
+  static_assert(KT % PF == 0, "the ring divides K");
+  __shared__ float ss[BM * 16];
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int n0 = (int)blockIdx.x * BN;
+  __shared__ unsigned far_s;
+  if (FAR) i8far_begin(*fa, far_s);
+  const unsigned char *bbase = W + ((long)(n0 / 16) + wave) * (long)I8R_K * 16
+                               + (long)(lane & 15) * 16 + (long)(lane >> 4) * 8;
+  const unsigned char *abase[MT];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    const int ar = min(mt * 16 + (lane & 15), M - 1);
+    abase[mt] = A + (long)ar * I8R_K + (lane >> 4) * 8;
+  }
+  const int wcol = n0 + wave * 16 + (lane & 15);
+  const float wsv = Ws[min(wcol, N - 1)];
+  for (int i = tid; i < BM * 16; i += NT) {
+    const int r = i >> 4;
+    ss[i] = r < M ? As[(long)r * 16 + (i & 15)] : 0.f;
+  }
+  uint2_t rb[PF][KSTEP];
+  auto fetch_b = [&](int p, int kt) {
+#pragma unroll
+    for (int ks = 0; ks < KSTEP; ++ks)
+      rb[p][ks] = *(const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256);
+  };
+#pragma unroll
+  for (int p = 0; p < PF; ++p) fetch_b(p, p);
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+
+  floatx8 acc[MT];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[mt][e] = 0.f;
+
+#pragma unroll 1
+  for (int kt0 = 0; kt0 < KT; kt0 += PF) {
+#pragma unroll
+    for (int p = 0; p < PF; ++p) {
+      const int kt = kt0 + p;
+      intx8 tile[MT];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) tile[mt][e] = 0;
+#pragma unroll
+      for (int ks = 0; ks < KSTEP; ++ks) {
+        const uint2_t bv = rb[p][ks];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          const uint2_t av = *(const uint2_t *)(abase[mt] + kt * 128 + ks * 16);
+          tile[mt] = i8_wmma(av, bv, tile[mt]);
+        }
+      }
+      if (kt + PF < KT) fetch_b(p, kt + PF);
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int row = mt * 16 + i8_acc_row(lane, e);
+          acc[mt][e] = __builtin_fmaf((float)tile[mt][e], ss[row * 16 + kt], acc[mt][e]);
+        }
+      }
+    }
+  }
+  if (wcol < N) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int row = mt * 16 + i8_acc_row(lane, e);
+        if (row < M) C[(long)row * LDC + wcol] = (__bf16)(acc[mt][e] * wsv);
+      }
+    }
+  }
+  if (FAR) {
+    __shared__ __bf16 far_p[BM * BN];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int row = mt * 16 + i8_acc_row(lane, e);
+        far_p[row * BN + wave * 16 + (lane & 15)] = (__bf16)(acc[mt][e] * wsv);
+      }
+    }
+    i8far_exchange<BM, NT>(far_p, 0, M, *fa, far_s);
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128) void fn111i_t8_p8w8_n64_mt2_ldc(
+    const unsigned char *__restrict__ a, const float *__restrict__ as,
+    const unsigned char *__restrict__ w, const float *__restrict__ ws, __bf16 *__restrict__ c, int m,
+    int n, int k, int ldc) {
+  (void)k;
+  i8p_gemm_n64_mt<2, false>(a, as, w, ws, c, m, n, (long)ldc, nullptr);
+}
+extern "C" __global__ __launch_bounds__(128) void fn164i_far_p8w8_n64_mt2_h2048(
+    const unsigned char *__restrict__ a, const float *__restrict__ as,
+    const unsigned char *__restrict__ w, const float *__restrict__ ws, __bf16 *__restrict__ c, int m,
+    int n, int k, int ldc, FarArgs fa) {
+  (void)k;
+  i8p_gemm_n64_mt<2, true>(a, as, w, ws, c, m, n, (long)ldc, &fa);
+}
+extern "C" __global__ __launch_bounds__(128) void fn111i_t8_p8w8_n64_mt4_ldc(
+    const unsigned char *__restrict__ a, const float *__restrict__ as,
+    const unsigned char *__restrict__ w, const float *__restrict__ ws, __bf16 *__restrict__ c, int m,
+    int n, int k, int ldc) {
+  (void)k;
+  i8p_gemm_n64_mt<4, false>(a, as, w, ws, c, m, n, (long)ldc, nullptr);
+}
+extern "C" __global__ __launch_bounds__(128) void fn164i_far_p8w8_n64_mt4_h2048(
+    const unsigned char *__restrict__ a, const float *__restrict__ as,
+    const unsigned char *__restrict__ w, const float *__restrict__ ws, __bf16 *__restrict__ c, int m,
+    int n, int k, int ldc, FarArgs fa) {
+  (void)k;
+  i8p_gemm_n64_mt<4, true>(a, as, w, ws, c, m, n, (long)ldc, &fa);
+}
 #endif

@@ -1509,6 +1509,40 @@ impl HipThread {
         })
     }
 
+    /// Non-blocking hardware SDMA device-to-device copy (`hipMemcpyDeviceToDeviceNoCU`) between
+    /// bare device addresses (including IPC-imported peer addresses), using zero CUs.
+    pub fn memcpy_d2d_nocu_addr_async(
+        &self,
+        dst: DeviceAddr,
+        src: DeviceAddr,
+        bytes: u64,
+        stream: &Stream,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst == DeviceAddr::NULL || src == DeviceAddr::NULL {
+            return Err(Error::Invalid(
+                "D2D-NoCU copy with a null device address".to_owned(),
+            ));
+        }
+        let st = stream.raw;
+        self.run_with(Deps::on1(Name::Stream(st)), move |lib, ctx| {
+            // SAFETY: both device ranges are live for the duration of the async copy on `st`
+            // (caller owns local `src` and peer-visible IPC `dst`, and synchronises via events/flags).
+            unsafe {
+                lib.memcpy_async(
+                    ctx,
+                    dst.as_ptr(),
+                    src.as_ptr().cast_const(),
+                    bytes,
+                    MemcpyKind::DeviceToDeviceNoCU,
+                    st.as_ptr(),
+                )
+            }
+        })
+    }
+
     /// Blocking device-to-host copy out of the middle of an allocation.
     ///
     /// The read-back form of [`HipThread::memcpy_h2d_at`], and the only way to audit one record

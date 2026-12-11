@@ -3902,13 +3902,26 @@ fn device_err<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> Forward
     move |e| ForwardError::Device(format!("{what}: {e}"))
 }
 
-/// The pack file for a rank, whether `pack` names the directory or the file.
+/// The pack file for a rank, whether `pack` names the directory, a `.pack` file, or a `.fitq`.
 fn pack_file(pack: &Path, rank: u32) -> PathBuf {
+    if saber_mem::fitq::is_fitq_source(pack) {
+        return pack.to_path_buf();
+    }
     if pack.is_dir() {
         pack.join(format!("rank{rank}.pack"))
     } else {
         pack.to_path_buf()
     }
+}
+
+/// Open either a legacy `SBRPACK1` pack or a native `.fitq` container for `(rank, world)`.
+fn open_pack_reader(
+    pack: &Path,
+    rank: u32,
+    world: u32,
+    target_fallback: Option<&Path>,
+) -> Result<PackReader, saber_mem::pack::PackError> {
+    PackReader::open_for_rank(pack, rank, world, target_fallback)
 }
 fn thread_main(
     cfg: &EngineConfig,
@@ -5269,7 +5282,7 @@ fn run(
         // `head.rerank.w`); with no pack, the form that pairs with the target's head.
         let rerank = match cfg.draft_pack.as_ref() {
             Some(d) => crate::head_share::drafter_rerank_kind(
-                &PackReader::open(&pack_file(d, cfg.rank))
+                &open_pack_reader(d, cfg.rank, cfg.world, Some(&cfg.pack))
                     .map_err(device_err("opening the drafter pack for its rerank head"))?,
             ),
             None => cfg.head.rerank().unwrap_or_default(),
@@ -5356,12 +5369,12 @@ fn run(
             if let Some(dp) = cfg.draft_pack.as_ref() {
                 let tfile = pack_file(&cfg.pack, cfg.rank);
                 let dfile = pack_file(dp, cfg.rank);
-                let treader = PackReader::open(&tfile).map_err(device_err(
-                    "opening the target pack for the shared embedding",
-                ))?;
-                let dreader = PackReader::open(&dfile).map_err(device_err(
-                    "opening the drafter pack for the shared embedding",
-                ))?;
+                let treader = open_pack_reader(&cfg.pack, cfg.rank, cfg.world, None).map_err(
+                    device_err("opening the target pack for the shared embedding"),
+                )?;
+                let dreader = open_pack_reader(dp, cfg.rank, cfg.world, Some(&cfg.pack)).map_err(
+                    device_err("opening the drafter pack for the shared embedding"),
+                )?;
                 let s = crate::head_share::share_embed(
                     crate::head_share::HeadRecord::of(&treader, crate::head_share::TARGET_EMBED)
                         .as_ref(),
@@ -6180,7 +6193,8 @@ fn run(
     }
     let file = pack_file(&cfg.pack, cfg.rank);
     let t_pack = Instant::now();
-    let reader = PackReader::open(&file).map_err(device_err("opening the pack"))?;
+    let reader = open_pack_reader(&cfg.pack, cfg.rank, cfg.world, None)
+        .map_err(device_err("opening the pack"))?;
     // ---- THE HEAD THE RUN PLANS AGAINST THE PACK'S (workstreams N5, N6) ------------------------
     //
     // `cfg.head` was resolved against this pack at `spawn` / `run_worker` (the default is the
@@ -6203,10 +6217,10 @@ fn run(
     // checked against, and the drafter's KIND must match; a refusal names the record.
     let shared_head =
         if cfg.head.rerank().is_some() && draft_tier.is_some() && cfg.draft_pack.is_some() {
-            let dir = cfg.draft_pack.as_ref().map(|d| pack_file(d, cfg.rank));
-            let dreader = dir
+            let dreader = cfg
+                .draft_pack
                 .as_ref()
-                .map(|p| PackReader::open(p))
+                .map(|p| open_pack_reader(p, cfg.rank, cfg.world, Some(&cfg.pack)))
                 .transpose()
                 .map_err(device_err("opening the drafter pack for the shared head"))?;
             let shared = crate::head_share::share_head(
@@ -6334,10 +6348,17 @@ fn run(
     // engine is the allocator of record for both, so it is the one that states the capacity.
     // P27-11: the streamed tower's slab + its out rows' copy + its input staging.
     let vision_host = if cfg.vision_lazy && cfg.vision_max_patches > 0 {
-        Some(crate::vision::streamed_host_bytes(
-            &reader,
-            cfg.vision_max_patches,
-        )?)
+        if let Some(fq) = reader.fitq_source() {
+            Some(crate::vision::streamed_host_bytes_fitq(
+                fq.fitq(),
+                cfg.vision_max_patches,
+            )?)
+        } else {
+            Some(crate::vision::streamed_host_bytes(
+                &reader,
+                cfg.vision_max_patches,
+            )?)
+        }
     } else {
         None
     };
@@ -6418,12 +6439,16 @@ fn run(
                     ForwardError::Device(format!("the byte ledger refused {what}: {e}"))
                 })?;
         }
-        let t = crate::vision::boot_vision_streamed(
-            hip,
-            &pack_file(&cfg.pack, cfg.rank),
-            cfg.vision_max_patches,
-            lent,
-        )?;
+        let t = if let Some(fq) = reader.fitq_source() {
+            crate::vision::boot_vision_streamed_fitq(hip, fq.fitq(), cfg.vision_max_patches, lent)?
+        } else {
+            crate::vision::boot_vision_streamed(
+                hip,
+                &pack_file(&cfg.pack, cfg.rank),
+                cfg.vision_max_patches,
+                lent,
+            )?
+        };
         let st = t.exec.streamed().ok_or_else(|| {
             ForwardError::Device("vision lazy: the tower booted resident".to_owned())
         })?;
@@ -6457,13 +6482,17 @@ fn run(
         }
         let rules = saber_kernels::vision::VisionRules::prod()
             .map_err(|e| ForwardError::Device(format!("vision rules: {e}")))?;
-        let (w, arena_bytes) =
-            crate::vision::vision_demand(&reader, &rules, cfg.vision_max_patches)?;
+        let (w_span, arena_bytes) = if let Some(fq) = reader.fitq_source() {
+            crate::vision::vision_demand_fitq(fq.fitq(), &rules, cfg.vision_max_patches)?
+        } else {
+            let (w, a) = crate::vision::vision_demand(&reader, &rules, cfg.vision_max_patches)?;
+            (w.span, a)
+        };
         bill(
             &mut budget,
             &mut ledger,
             cfg.rank,
-            w.span,
+            w_span,
             "engine.vision.weights",
         )?;
         bill(
@@ -6473,13 +6502,17 @@ fn run(
             arena_bytes,
             "engine.vision.arena",
         )?;
-        let t = crate::vision::boot_vision(
-            hip,
-            &pack_file(&cfg.pack, cfg.rank),
-            cfg.rank,
-            cfg.world,
-            cfg.vision_max_patches,
-        )?;
+        let t = if let Some(fq) = reader.fitq_source() {
+            crate::vision::boot_vision_in_fitq(hip, fq.fitq(), cfg.vision_max_patches, rules, None)?
+        } else {
+            crate::vision::boot_vision(
+                hip,
+                &pack_file(&cfg.pack, cfg.rank),
+                cfg.rank,
+                cfg.world,
+                cfg.vision_max_patches,
+            )?
+        };
         tracing::info!(
             records = t.records,
             weight_bytes = t.weight_bytes,
@@ -7737,7 +7770,7 @@ fn run(
         // and the record is bound to the TARGET's address below. Without it, one window = the
         // whole pack, as before.
         let windows = {
-            let dreader = PackReader::open(&pack_file(dir, cfg.rank))
+            let dreader = open_pack_reader(dir, cfg.rank, cfg.world, Some(&cfg.pack))
                 .map_err(device_err("opening the drafter pack's table"))?;
             let ends: Vec<(u64, u64)> = dreader
                 .records()
@@ -7765,7 +7798,7 @@ fn run(
         let mut sinks: Vec<HipSink<'_>> = Vec::new();
         let (mut up_bytes, mut up_wall) = (0u64, Duration::ZERO);
         for (start_record, span) in windows.iter().copied() {
-            let up = Upload::open(
+            let up = Upload::open_with_target(
                 dir,
                 cfg.rank,
                 UploadConfig {
@@ -7784,6 +7817,7 @@ fn run(
                     expect_tp: Some(cfg.world),
                     ..UploadConfig::default()
                 },
+                Some(&cfg.pack),
             )
             .map_err(device_err("opening the drafter pack"))?;
             let uplan = up.plan();
@@ -7886,7 +7920,7 @@ fn run(
         // table is held to `check_rope_rows`.
         let (rope_rows, rope_buf) = {
             let rope = DraftRope::qwen38_dflash2(cfg.max_ctx);
-            let dreader = PackReader::open(&pack_file(dir, cfg.rank))
+            let dreader = open_pack_reader(dir, cfg.rank, cfg.world, Some(&cfg.pack))
                 .map_err(device_err("opening the drafter pack for its rope table"))?;
             let ix = dreader.index_of(DraftRope::RECORD).ok_or_else(|| {
                 ForwardError::Device(format!(

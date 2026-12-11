@@ -87,7 +87,13 @@ if $CTR ps --format '{{.Names}}' | grep -qE '^saber-(fn|ink|cons|hf)'; then
   echo "a saber hold container is running (an agent holds the cards); stop it or wait" >&2; exit 1
 fi
 if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE ":$PORT\$"; then echo "port $PORT is already in use" >&2; exit 1; fi
-[ -f "$PACK/manifest.json" ] || { echo "no pack at $PACK (tools/fetch_packs.sh inkling; SABER_NVME=$NVME)" >&2; exit 1; }
+is_fitq_src() {
+  local p="$1"
+  [ -f "$p" ] && [[ "$p" == *.fitq ]] && return 0
+  [ -d "$p" ] && [ ! -f "$p/manifest.json" ] && compgen -G "$p/*.fitq" >/dev/null && return 0
+  return 1
+}
+[ -f "$PACK/manifest.json" ] || is_fitq_src "$PACK" || { echo "no pack or .fitq at $PACK (tools/fetch_packs.sh inkling; SABER_NVME=$NVME)" >&2; exit 1; }
 # the layout from the GPU count (KFD topology nodes with a GPU id), unless INK_TP says
 TP=${INK_TP:-auto}
 if [ "$TP" = auto ]; then
@@ -100,8 +106,8 @@ case "$TP" in
   2) DEVS=${HIP_DEVICES:-0,1} ;;
   1) DEVS=${DEVICE:-0}
      [[ "$DEVS" =~ ^[0-9]+$ ]] || { echo "DEVICE=$DEVS: TP=1 serves on ONE HIP device index" >&2; exit 2; }
-     # the one-card view: <pack>/tp1 (the published layout), or INK_PACK naming a view directly
-     if ! grep -q '"layout": "tp1-view"' "$PACK/manifest.json"; then
+     # Native .fitq serves TP=1 directly from the same container; legacy packs use the tp1/ view.
+     if ! is_fitq_src "$PACK" && ! grep -q '"layout": "tp1-view"' "$PACK/manifest.json"; then
        [ -f "$PACK/tp1/manifest.json" ] || { echo "$PACK has no tp1/ (the one-card view): re-run tools/fetch_packs.sh inkling" >&2; exit 1; }
        PACK=$PACK/tp1
      fi ;;
@@ -121,10 +127,20 @@ BIN=$REPO/.cache/target-container/release/saber
 # the pack at its own path; the storage root's models/ and saber-packs/ (a pack without base/ reads the
 # recorded checkpoint, a maintainer's pack links its trunk8/ overlay there), read-only
 mkdir -p "$OUT" || { echo "cannot create $OUT" >&2; exit 1; }
-MNT=(-v "$PACK":"$PACK":ro -v "$OUT":/out)
+PACK_MNT=$([ -f "$PACK" ] && dirname "$PACK" || echo "$PACK")
+MNT=(-v "$PACK_MNT":"$PACK_MNT":ro -v "$OUT":/out)
 # a one-card view reads its TP=2 pack's files (its manifest's `blobs`): mount that root too
 [ "$TP" = 1 ] && [ "$(basename "$PACK")" = tp1 ] && MNT+=(-v "$(dirname "$PACK")":"$(dirname "$PACK")":ro)
 for d in "$NVME/models" "$NVME/saber-packs"; do [ -d "$d" ] && MNT+=(-v "$d":"$d":ro); done
+# Auto-mount any explicit --ink-dflash2-path outside $NVME/models
+_prev=""
+for _a in "$@"; do
+  if [ "$_prev" = "--ink-dflash2-path" ] && [ -e "$_a" ]; then
+    _dd=$([ -f "$_a" ] && dirname "$_a" || echo "$_a")
+    MNT+=(-v "$_dd":"$_dd":ro)
+  fi
+  _prev="$_a"
+done
 # INK51: the DFlash2 drafter pack beside the TP=2 pack (the engine's auto-discovery path)
 PROOT=$PACK; [ "$TP" = 1 ] && [ "$(basename "$PACK")" = tp1 ] && PROOT=$(dirname "$PACK")
 DF2=$(dirname "$PROOT")/inkling-2-mini-dflash2
@@ -150,7 +166,7 @@ $CTR logs "$CNAME" 2>&1 | grep -E '^inkpaths' | head -1
 # INK-ROTF: the rotated prefill trunk's state (bound overlay records, or the loud stand-down to `--ink-num none`)
 $CTR logs "$CNAME" 2>&1 | grep -E '^INKROT (boot|FALLBACK)' | cut -c1-240
 $CTR logs "$CNAME" 2>&1 | grep -E '^(INKNSLOT boot|INKNSLOT het)' | head -2 | cut -c1-240
-if [ "$TP" = 2 ] && ! [ -f "$PACK/inkrot-h256/manifest.json" ]; then
+if [ "$TP" = 2 ] && ! is_fitq_src "$PACK" && ! [ -f "$PACK/inkrot-h256/manifest.json" ]; then
   echo "== NOTE: no rotation overlay at $PACK/inkrot-h256: serving --ink-num none (see the INK-ROTF note at the top of $0)" >&2
 fi
 echo "== $(date '+%T') serving after ${i} s: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT/v1  (model Inkling-2-Mini)"

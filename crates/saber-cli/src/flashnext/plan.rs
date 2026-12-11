@@ -742,6 +742,7 @@ fn dry_run_cc_glue(
             e.moe_sync = DRY_MOE_SYNC;
             if t8 && head8 {
                 e.t8_head = Some((1 << 30, 1 << 30));
+                e.t8_head_sg = rules.hc.i8r.then_some(1 << 30);
                 // FN61g: `w8-head` drops the bf16 head (every post reads the W8 head)
                 e.head_bf16_dropped = true;
             }
@@ -1044,6 +1045,7 @@ pub fn dry_run_mtp_recs(
             e.moe_sync = DRY_MOE_SYNC;
             if head8 {
                 e.t8_head = Some((1 << 30, 1 << 30));
+                e.t8_head_sg = rules.hc.i8r.then_some(1 << 30);
                 e.head_bf16_dropped = true;
             }
             em(&mut e);

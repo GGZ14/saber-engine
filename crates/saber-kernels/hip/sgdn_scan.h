@@ -346,6 +346,306 @@ __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16*
   }
 }
 
+// QW4-W2: 32-wide V-quarter twin (`gridDim.x = 4`, 64 WGs at H=16 on 64-CU gfx1201 = 100% CU utilization).
+// Every WMMA chain, rounding, and epilogue expression is bit-exact to `chunk_scan` above.
+constexpr int kScanVP32 = 36;
+struct ScanLds32 {
+  u16 k[kChunk][kScanKP];
+  u16 a[kChunk][kScanCP];
+  u16 s[32][kScanKP];
+  u16 w[32][kScanCP];
+  union {
+    u16 dv[kChunk][kScanVP32];
+    u16 dp[32][kScanCP];
+  } d;
+  float ge[kChunk], gv[kChunk], rs[kChunk], bt[kChunk];
+};
+
+template <int KIND, int GATE>
+__device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const u16* __restrict__ k,
+                                               const u16* __restrict__ v, const u16* __restrict__ a_mat,
+                                               const float* __restrict__ gcs, const float* __restrict__ beta,
+                                               const void* __restrict__ h0v, u16* __restrict__ o, void* __restrict__ htv,
+                                               const int* __restrict__ cu, int H, int Hg, float scale) {
+  typedef typename StateElem<KIND>::type ST;
+  __shared__ __attribute__((aligned(16))) ScanLds32 L;
+  const int bv = blockIdx.x, hv = blockIdx.y, nq = blockIdx.z;
+  const int v0 = 32 * bv;
+  const int hq = hv / (H / Hg);
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int c = lane & 15, h = lane >> 4;
+  const int mt = wave >> 1;            // token tile 0..3
+  const int vt = wave & 1;             // this wave's single v tile 0..1 (inside the 32-wide V quarter)
+  const int ptb = 2 * vt;              // P / sA j-tile pair 0,1 or 2,3
+  const int kt0 = 2 * (wave >> 1);     // state tiles: k tiles kt0, kt0+1 x v tile vt
+  const int tb = cu[nq], te = cu[nq + 1];
+
+  const ST* h0 = (const ST*)h0v + ((long)nq * H + hv) * kDim * kDim;
+  f32x8 St[2];
+#pragma unroll
+  for (int kt = 0; kt < 2; ++kt) {
+    const int KT = kt0 + kt;
+    float tmp[8];
+    state_load<KIND, 8>(tmp, h0 + (long)(v0 + 16 * vt + c) * kDim + 16 * KT + 8 * h);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) St[kt][e] = tmp[e];
+    u16* sp = &L.s[16 * vt + c][16 * KT + 8 * h];
+    *(u32x2*)sp = u32x2{away16x2(St[kt][0], St[kt][1]), away16x2(St[kt][2], St[kt][3])};
+    *(u32x2*)(sp + 4) = u32x2{away16x2(St[kt][4], St[kt][5]), away16x2(St[kt][6], St[kt][7])};
+  }
+
+  const long kpitch = (long)Hg * kDim, vpitch = (long)H * kDim;
+  const u16* kbase = k + (long)hq * kDim;
+  const u16* vbase = v + (long)hv * kDim + v0;
+  u32x4 pk[4], pv;
+  float pg = 0.0f, pb = 0.0f, pg0 = 0.0f, pgl = 0.0f;
+  auto stage_load = [&](int cs) {
+    const int lim = min(kChunk, te - cs) - 1;
+    pg0 = gcs[(long)cs * H + hv];
+    pgl = gcs[(long)(cs + lim) * H + hv];
+    if (tid <= lim) {
+      pg = gcs[(long)(cs + tid) * H + hv];
+      pb = beta[(long)(cs + tid) * H + hv];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int s = tid + 256 * i, r = min(s >> 4, lim), sg = s & 15;
+      pk[i] = *(const u32x4*)(kbase + (long)(cs + r) * kpitch + 8 * sg);
+    }
+    {
+      const int r = min(tid >> 2, lim), sg = tid & 3;
+      pv = *(const u32x4*)(vbase + (long)(cs + r) * vpitch + 8 * sg);
+    }
+  };
+  if (tb < te) stage_load(tb);
+  lds_sync();
+
+  for (int c0 = tb; c0 < te; c0 += kChunk) {
+    const int nval = min(kChunk, te - c0), lim = nval - 1;
+    const float gl = pgl;
+    const float cref = 0.5f * (pg0 + gl);
+    const bool gok = tid < nval;
+    const float ggr = gok ? pg : 0.0f;
+    const float btr = gok ? pb : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int s = tid + 256 * i, r = s >> 4, sg = s & 15;
+      u16* dst = &L.k[r][8 * sg];
+      *(u32x2*)dst = u32x2{pk[i].x, pk[i].y};
+      *(u32x2*)(dst + 4) = u32x2{pk[i].z, pk[i].w};
+    }
+    {
+      const int r = tid >> 2, sg = tid & 3;
+      u16* dst = &L.d.dv[r][8 * sg];
+      *(u32x2*)dst = u32x2{pv.x, pv.y};
+      *(u32x2*)(dst + 4) = u32x2{pv.z, pv.w};
+    }
+    // QW4-W8b: issue this chunk's Q prologue (2-step ring) alongside next-chunk K/V staging,
+    // and add WMMA/DS/VMEM sched_group_barrier hints (100% bit-exact, 1.11x faster on 8k).
+    const int qi = min(16 * mt + c, lim);
+    const u16* qrow = q + ((long)(c0 + qi) * Hg + hq) * kDim;
+    bf16x8 fq0 = frag_row(qrow, h);
+    bf16x8 fq1 = frag_row(qrow + 16, h);
+    if (c0 + kChunk < te) stage_load(c0 + kChunk);
+    if (tid < kChunk) {
+      const bool ok = gok;
+      L.bt[tid] = btr;
+      L.ge[tid] = E(ggr);
+      if constexpr (GATE == kGateSplit) {
+        L.gv[tid] = ok ? E(fminf(cref - ggr, 80.0f)) : 0.0f;
+        L.rs[tid] = ok ? scale * E(fminf(ggr - cref, 80.0f)) : 0.0f;
+      } else {
+        L.gv[tid] = ok ? E(gl - ggr) : 0.0f;
+        L.rs[tid] = ggr;
+      }
+    }
+    lds_sync();
+
+    f32x8 U = zero8(), O = zero8(), P[2] = {zero8(), zero8()};
+#pragma unroll
+    for (int sk = 0; sk < 8; ++sk) {
+      const bf16x8 fq = (sk & 1) ? fq1 : fq0;
+      if (sk + 2 < 8) {
+        const bf16x8 fqn = frag_row(qrow + 16 * (sk + 2), h);
+        if (sk & 1) fq1 = fqn; else fq0 = fqn;
+      }
+      const bf16x8 fk = frag_row(&L.k[16 * mt + c][16 * sk], h);
+      const bf16x8 fs = frag_row(&L.s[16 * vt + c][16 * sk], h);
+      const bf16x8 fk0 = frag_row(&L.k[16 * ptb + c][16 * sk], h);
+      const bf16x8 fk1 = frag_row(&L.k[16 * (ptb + 1) + c][16 * sk], h);
+      U = wmma(fk, fs, U);
+      O = wmma(fs, fq, O);
+      P[0] = wmma(fk0, fq, P[0]);
+      P[1] = wmma(fk1, fq, P[1]);
+      if (sk & 1) {
+        __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);
+        __builtin_amdgcn_sched_group_barrier(0x100, 8, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+      }
+    }
+
+    bf16x8 fa6[4];
+    {
+      const int ai = min(16 * mt + c, lim);
+      const u16* arow = a_mat + ((long)(c0 + ai) * H + hv) * kChunk;
+#pragma unroll
+      for (int sk = 0; sk < 4; ++sk) fa6[sk] = frag_row(arow + 16 * sk, h);
+    }
+
+    const float og = scale * L.ge[16 * mt + c];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) O[e] = O[e] * og;
+    {
+      const int vv = 16 * vt + c;
+      float wv[8];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int t = 16 * mt + 8 * h + e;
+        wv[e] = L.bt[t] * (bf(L.d.dv[t][vv]) - L.ge[t] * U[e]);
+      }
+      u16* wp = &L.w[vv][16 * mt + 8 * h];
+      *(u32x2*)wp = u32x2{away16x2(wv[0], wv[1]), away16x2(wv[2], wv[3])};
+      *(u32x2*)(wp + 4) = u32x2{away16x2(wv[4], wv[5]), away16x2(wv[6], wv[7])};
+    }
+    {
+      const int ii = 16 * mt + c;
+      float av[2][8];
+      if constexpr (GATE == kGateSplit) {
+        const float ri = L.rs[ii];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const int j = 16 * (ptb + i) + 8 * h + e;
+            av[i][e] = (j <= ii) ? P[i][e] * ri : 0.0f;
+          }
+      } else {
+        const float ri = L.rs[ii];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const int j = 16 * (ptb + i) + 8 * h + e;
+            av[i][e] = (j <= ii) ? P[i][e] * (scale * E(fminf(ri - L.rs[j], 0.0f))) : 0.0f;
+          }
+      }
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        u16* ap = &L.a[ii][16 * (ptb + i) + 8 * h];
+        *(u32x2*)ap = u32x2{away16x2(av[i][0], av[i][1]), away16x2(av[i][2], av[i][3])};
+        *(u32x2*)(ap + 4) = u32x2{away16x2(av[i][4], av[i][5]), away16x2(av[i][6], av[i][7])};
+      }
+    }
+    lds_sync();
+
+    {
+      f32x8 Vp = zero8();
+#pragma unroll
+      for (int sk = 0; sk < 4; ++sk)
+        Vp = wmma(fa6[sk], frag_row(&L.w[16 * vt + c][16 * sk], h), Vp);
+      float dv[8];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        if constexpr (GATE == kGateSplit) dv[e] = Vp[e] * L.gv[16 * mt + 8 * h + e];
+        else dv[e] = Vp[e];
+      }
+      u16* dp = &L.d.dp[16 * vt + c][16 * mt + 8 * h];
+      *(u32x2*)dp = u32x2{away16x2(dv[0], dv[1]), away16x2(dv[2], dv[3])};
+      *(u32x2*)(dp + 4) = u32x2{away16x2(dv[4], dv[5]), away16x2(dv[6], dv[7])};
+    }
+    lds_sync();
+
+#pragma unroll
+    for (int sk = 0; sk < 4; ++sk) {
+      const bf16x8 fa = frag_row(&L.a[16 * mt + c][16 * sk], h);
+      O = wmma(frag_row(&L.d.dp[16 * vt + c][16 * sk], h), fa, O);
+    }
+    {
+      const int ti = 16 * mt + c;
+      if (ti < nval) {
+        u16* op = o + ((long)(c0 + ti) * H + hv) * kDim + v0 + 16 * vt + 8 * h;
+        *(u32x4*)op = u32x4{away16x2(O[0], O[1]), away16x2(O[2], O[3]),
+                            away16x2(O[4], O[5]), away16x2(O[6], O[7])};
+      }
+    }
+
+    if constexpr (GATE == kGateExactW) {
+      const int vv = 16 * vt + c;
+      const u16* dp = &L.d.dp[vv][16 * mt + 8 * h];
+      const u32x2 r0 = *(const u32x2*)dp, r1 = *(const u32x2*)(dp + 4);
+      const u32 raw[4] = {r0.x, r0.y, r1.x, r1.y};
+      u32 wv[4];
+#pragma unroll
+      for (int e2 = 0; e2 < 4; ++e2) {
+        const int t = 16 * mt + 8 * h + 2 * e2;
+        const u32 lo = rne16(bf_lo(raw[e2]) * L.gv[t]);
+        const u32 hi = rne16(bf_hi(raw[e2]) * L.gv[t + 1]);
+        wv[e2] = lo | (hi << 16);
+      }
+      u16* wp = &L.w[vv][16 * mt + 8 * h];
+      *(u32x2*)wp = u32x2{wv[0], wv[1]};
+      *(u32x2*)(wp + 4) = u32x2{wv[2], wv[3]};
+      lds_sync();
+    }
+    {
+      float ec, lam;
+      if constexpr (GATE == kGateSplit) { ec = E(cref); lam = E(gl - cref); }
+      else { ec = E(gl); lam = 1.0f; }
+#pragma unroll
+      for (int kt = 0; kt < 2; ++kt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) St[kt][e] = St[kt][e] * ec;
+#pragma unroll
+      for (int sk = 0; sk < 4; ++sk) {
+        const int vv = 16 * vt + c;
+        bf16x8 fv;
+        if constexpr (GATE == kGateSplit) {
+          fv = frag_row(&L.d.dp[vv][16 * sk], h);
+        } else if constexpr (GATE == kGateExactW) {
+          fv = frag_row(&L.w[vv][16 * sk], h);
+        } else {
+          const bf16x8 raw = frag_row(&L.d.dp[vv][16 * sk], h);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const int t = 16 * sk + 8 * (e >> 2) + 4 * h + (e & 3);
+            fv[e] = (short)rne16(bf((u16)raw[e]) * L.gv[t]);
+          }
+        }
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+          const bf16x8 fk = frag_col(&L.k[16 * sk][16 * (kt0 + kt) + c], kScanKP, h);
+          St[kt] = wmma(fk, fv, St[kt]);
+        }
+      }
+      if constexpr (GATE == kGateSplit) {
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) St[kt][e] = St[kt][e] * lam;
+      }
+      (void)lam;
+#pragma unroll
+      for (int kt = 0; kt < 2; ++kt) {
+        const int KT = kt0 + kt;
+        u16* sp = &L.s[16 * vt + c][16 * KT + 8 * h];
+        *(u32x2*)sp = u32x2{away16x2(St[kt][0], St[kt][1]), away16x2(St[kt][2], St[kt][3])};
+        *(u32x2*)(sp + 4) = u32x2{away16x2(St[kt][4], St[kt][5]), away16x2(St[kt][6], St[kt][7])};
+      }
+    }
+    lds_sync();
+  }
+
+  ST* ht = (ST*)htv + ((long)nq * H + hv) * kDim * kDim;
+#pragma unroll
+  for (int kt = 0; kt < 2; ++kt) {
+    const int KT = kt0 + kt;
+    float tmp[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) tmp[e] = St[kt][e];
+    state_store<KIND, 8>(ht + (long)(v0 + 16 * vt + c) * kDim + 16 * KT + 8 * h, tmp);
+  }
+}
+
 }  // namespace sgdn
 
 // One scan symbol: the parameter list is the kernarg ABI (names, order, sizes), shared by every object.
@@ -354,4 +654,11 @@ __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16*
       sgdn::cbf q, sgdn::cbf k, sgdn::cbf v, sgdn::cbf a_mat, sgdn::cf32 gcs, sgdn::cf32 beta, sgdn::cany h0,  \
       sgdn::wbf o, sgdn::wany ht, sgdn::ci32 cu, int h, int hg, float scale) {                                \
     sgdn::chunk_scan<KIND, GATE>(q, k, v, a_mat, gcs, beta, h0, o, ht, cu, h, hg, scale);                      \
+  }
+
+#define SGDN_SCAN_V32_KERNEL(NAME, KIND, GATE)                                                                 \
+  extern "C" __global__ __launch_bounds__(256) void NAME(                                                     \
+      sgdn::cbf q, sgdn::cbf k, sgdn::cbf v, sgdn::cbf a_mat, sgdn::cf32 gcs, sgdn::cf32 beta, sgdn::cany h0,  \
+      sgdn::wbf o, sgdn::wany ht, sgdn::ci32 cu, int h, int hg, float scale) {                                \
+    sgdn::chunk_scan_v32<KIND, GATE>(q, k, v, a_mat, gcs, beta, h0, o, ht, cu, h, hg, scale);                  \
   }

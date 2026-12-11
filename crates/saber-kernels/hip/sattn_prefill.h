@@ -12,10 +12,10 @@ namespace sattn {
 
 enum class Skip { None, Wave, HalfVote };
 
-template <int GQA_, bool KV8_, bool QK8_, bool PV8_, bool LIST_, Skip SK_, bool VAHEAD_ = true>
+template <int GQA_, bool KV8_, bool QK8_, bool PV8_, bool LIST_, Skip SK_, bool VAHEAD_ = true, bool I8_ = false>
 struct PrefillSpec {
   static constexpr int GQA = GQA_;
-  static constexpr bool KV8 = KV8_, QK8 = QK8_, PV8 = PV8_, LIST = LIST_;
+  static constexpr bool KV8 = KV8_, QK8 = QK8_, PV8 = PV8_, LIST = LIST_, I8 = I8_;
   static constexpr Skip SK = SK_;
   static constexpr int kWaves = 24, kRows = 384, kBQ = 384 / GQA, kTile = 48;
   // QSA list masks: rows of one CTA in the kbits plane ([cta][k / 8][kBitRows]); 32 holds kBQ <= 32
@@ -123,6 +123,18 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
   // V staging: wave w's n-th job = key group w % 6 (8 keys, one page) x dim block w / 6 + 4 n; lane (g, i)
   const int vg = lane >> 3, vi = lane & 7;
   const int vkg = wv % 6, vdb = wv / 6;
+  auto scale_at = [&](int tile, int page_in_tile, int k, int off_bytes, int grp) -> float {
+    const int kc = min(k, last);
+    if constexpr (S::LIST) {
+      const int s = slots[kc];
+      const uint8_t* pb = hb + (long)(s >> 4) * a.page_stride * EB;
+      return (float)(*(const _Float16*)(pb + off_bytes + (s & 15) * 8 + grp * 2));
+    } else {
+      const int pg = btrow[min(3 * tile + page_in_tile, last_page)];
+      const uint8_t* pb = hb + (long)pg * a.page_stride * EB;
+      return (float)(*(const _Float16*)(pb + off_bytes + (kc & 15) * 8 + grp * 2));
+    }
+  };
   auto v_src = [&](int tile, int n) -> const uint8_t* {
     const int db = vdb + 4 * n;
     const int d0 = S::KV8 ? 64 * db + 16 * vg : 32 * db + 8 * vg;
@@ -135,23 +147,37 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
   float m_ref = kFloor, off = 0.0f - kFloor, l = 0.0f;
 
   u32x4 vreg[S::kVPerWave];
+  float vsc_reg[S::kVPerWave];
   if constexpr (S::kVAhead) {
     if (ntiles > 0) {
 #pragma unroll
-      for (int n = 0; n < S::kVPerWave; ++n) vreg[n] = load_tr16(v_src(0, n));
+      for (int n = 0; n < S::kVPerWave; ++n) {
+        vreg[n] = load_tr16(v_src(0, n));
+        if constexpr (S::I8)
+          vsc_reg[n] = scale_at(0, vkg >> 1, 8 * vkg + vi, kVScaleOff, vdb + 4 * n);
+      }
     }
   }
 
   for (int tile = 0; tile < ntiles; ++tile) {
     lds_sync();
-    // K fetch (global -> registers)
-    const uint8_t* ksrc = run_addr(tile, wv >> 3, tile * 48 + kk, 16 * kch);
+    // K fetch (global -> registers); for I8 with !kVAhead, defer K load until after V->LDS so
+    // kraw0 + ksc aren't live across V's dequantize/transpose (keeps VGPRs <= 240, 0 spills).
     u32x4 kraw0, kraw1;
-    kraw0 = ld16(ksrc);
-    if constexpr (!S::KV8) kraw1 = ld16(ksrc + 16);
+    float ksc = 1.0f;
+    if constexpr (!(S::I8 && !S::kVAhead)) {
+      const uint8_t* ksrc = run_addr(tile, wv >> 3, tile * 48 + kk, 16 * kch);
+      kraw0 = ld16(ksrc);
+      if constexpr (!S::KV8) kraw1 = ld16(ksrc + 16);
+      if constexpr (S::I8) ksc = scale_at(tile, wv >> 3, tile * 48 + kk, kKScaleOff, kch >> 2);
+    }
     if constexpr (!S::kVAhead) {
 #pragma unroll
-      for (int n = 0; n < S::kVPerWave; ++n) vreg[n] = load_tr16(v_src(tile, n));
+      for (int n = 0; n < S::kVPerWave; ++n) {
+        vreg[n] = load_tr16(v_src(tile, n));
+        if constexpr (S::I8)
+          vsc_reg[n] = scale_at(tile, vkg >> 1, tile * 48 + 8 * vkg + vi, kVScaleOff, vdb + 4 * n);
+      }
     }
     sched_fence();
     // V -> LDS (transposed)
@@ -165,6 +191,28 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
         if constexpr (S::PV8) {
           *lds_ptr((u32x2*)&sm.v[d * VR + 8 * kg]) = ev;
           *lds_ptr((u32x2*)&sm.v[(d + 1) * VR + 8 * kg]) = od;
+        } else if constexpr (S::I8) {
+          // Stream two f16 pairs at a time via __shfl (no 8-VGPR sv[8] live across both stores)
+          // to stay strictly within 256 VGPRs with 0 B scratch spills.
+          const int base_lane = 8 * vg;
+          const float vsc = vsc_reg[n];
+          auto store_i8x8 = [&](u32x2 raw, int row_d) {
+            u32x2 lo, hi;
+            lo.x = rtz_pair(i8_byte(raw.x, 0) * __shfl(vsc, base_lane + 0, 32),
+                            i8_byte(raw.x, 8) * __shfl(vsc, base_lane + 1, 32));
+            lo.y = rtz_pair(i8_byte(raw.x, 16) * __shfl(vsc, base_lane + 2, 32),
+                            i8_byte(raw.x, 24) * __shfl(vsc, base_lane + 3, 32));
+            *lds_ptr((u32x2*)&sm.v[row_d * VR + 8 * kg]) = lo;
+            sched_fence();
+            hi.x = rtz_pair(i8_byte(raw.y, 0) * __shfl(vsc, base_lane + 4, 32),
+                            i8_byte(raw.y, 8) * __shfl(vsc, base_lane + 5, 32));
+            hi.y = rtz_pair(i8_byte(raw.y, 16) * __shfl(vsc, base_lane + 6, 32),
+                            i8_byte(raw.y, 24) * __shfl(vsc, base_lane + 7, 32));
+            *lds_ptr((u32x2*)&sm.v[row_d * VR + 8 * kg + 4]) = hi;
+          };
+          store_i8x8(ev, d);
+          sched_fence();
+          store_i8x8(od, d + 1);
         } else {
           *lds_ptr((f16x8*)&sm.v[d * VR + 8 * kg]) = e4m3x8_to_f16(ev);
           sched_fence();
@@ -177,8 +225,18 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
     }
     sched_fence();
     // K -> LDS
+    if constexpr (S::I8 && !S::kVAhead) {
+      const uint8_t* ksrc = run_addr(tile, wv >> 3, tile * 48 + kk, 16 * kch);
+      kraw0 = ld16(ksrc);
+      ksc = scale_at(tile, wv >> 3, tile * 48 + kk, kKScaleOff, kch >> 2);
+      sched_fence();
+    }
     if constexpr (S::QK8) {
       *lds_ptr((u32x4*)&sm.k[kk * KR + 16 * kch]) = kraw0;
+    } else if constexpr (S::I8) {
+      *lds_ptr((f16x8*)&sm.k[kk * KR + 16 * kch]) = i8x8_to_f16_s((u32x2){kraw0.x, kraw0.y}, ksc);
+      sched_fence();
+      *lds_ptr((f16x8*)&sm.k[kk * KR + 16 * kch + 8]) = i8x8_to_f16_s((u32x2){kraw0.z, kraw0.w}, ksc);
     } else if constexpr (S::KV8) {
       // two 8-dim halves, fenced apart: keeps the f32 temporaries of the widen to one half at a time
       *lds_ptr((f16x8*)&sm.k[kk * KR + 16 * kch]) = e4m3x8_to_f16((u32x2){kraw0.x, kraw0.y});
@@ -192,7 +250,11 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
     if constexpr (S::kVAhead) {
       if (tile + 1 < ntiles) {
 #pragma unroll
-        for (int n = 0; n < S::kVPerWave; ++n) vreg[n] = load_tr16(v_src(tile + 1, n));
+        for (int n = 0; n < S::kVPerWave; ++n) {
+          vreg[n] = load_tr16(v_src(tile + 1, n));
+          if constexpr (S::I8)
+            vsc_reg[n] = scale_at(tile + 1, vkg >> 1, (tile + 1) * 48 + 8 * vkg + vi, kVScaleOff, vdb + 4 * n);
+        }
       }
     }
 

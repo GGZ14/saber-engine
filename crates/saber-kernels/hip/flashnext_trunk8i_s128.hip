@@ -322,3 +322,155 @@ I8S_SFX(fn86i_t8_rq8gw8_sfx_n128_m1_ldc, 1, true, 2, 2)
 I8S_SFX(fn86i_t8_rq8gw8_sfx_n128_m4_ldc, 4, true, 2, 2)
 I8S_SFX(fn86i_t8_rq8gw8_sfx_n128_m8_ldc, 8, true, 2, 2)
 I8S_SFX(fn86i_t8_rq8gw8_sfx_n128_m16_ldc, 16, true, 2, 2)
+
+// QW4-W8c: Low-LDS (4.5 KiB vs 34 KiB -> 4x occupancy), BN=64 (64 blocks on N8=4096 -> full GPU),
+// NT weight ring, 100% bit-exact to fn86i_t8_rq8gw8_sfx_n128_m16_ldc (same had_128 + i8s_pack16 +
+// i8s_wmma + fma order + fn86_bgemm_m16_ldc_part suffix).
+template <int MR, int NF, bool NT>
+__device__ __forceinline__ void i8s_gemm_ring_n64(
+    const __bf16 *__restrict__ A, const float *__restrict__ sg,
+    const unsigned char *__restrict__ W, const float *__restrict__ Ws,
+    __bf16 *__restrict__ C, int M, int N, int K, long LDC, int bx, int by) {
+  constexpr int BM = 16, BN = 64 * NF, BK = 128, LDA = BK + 8, KSTEP = 8;
+  __shared__ unsigned char sA[2][BM * LDA];  // 4,352 B
+  __shared__ float sAs[2][BM];               // 128 B
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+  const int n0 = bx * BN, m0 = by * BM;
+  if (m0 >= M) return;
+  const int nr = min(MR, M - m0);
+  const int ktiles = K / BK;
+
+  const unsigned char *bbase = W + ((long)(n0 / 16) + wave) * (long)K * 16
+                               + (long)(lane & 15) * 16 + (long)(lane >> 4) * 8;
+  const long fstride = 4L * (long)K * 16;
+
+  int wcol[NF];
+  float wsv[NF];
+#pragma unroll
+  for (int f = 0; f < NF; ++f) {
+    wcol[f] = n0 + (wave + 4 * f) * 16 + (lane & 15);
+    wsv[f] = Ws[min(wcol[f], N - 1)];
+  }
+
+  const int sr = tid >> 3;   // 0..15
+  const int sc8 = tid & 7;   // 0..7
+  const bool slive = sr < nr;
+  const int srow = m0 + (slive ? sr : 0);
+
+  bf16x8v xa, xb;
+  float4 sgv[4];
+  auto fetch_a = [&](int kt) {
+    const int j0 = kt * BK + sc8 * 16;
+    const __bf16 *p = A + (long)srow * K + j0;
+    xa = *(const bf16x8v *)p;
+    xb = *(const bf16x8v *)(p + 8);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) sgv[e] = *(const float4 *)(sg + j0 + e * 4);
+  };
+  auto put_a = [&](int buf) {
+    if (!slive) return;
+    float v[16];
+#pragma unroll
+    for (int e = 0; e < 16; e += 4) {
+      const float4 s4 = sgv[e >> 2];
+      v[e]     = (float)(e < 8 ? xa[e]     : xb[e - 8]) * s4.x;
+      v[e + 1] = (float)(e < 8 ? xa[e + 1] : xb[e - 7]) * s4.y;
+      v[e + 2] = (float)(e < 8 ? xa[e + 2] : xb[e - 6]) * s4.z;
+      v[e + 3] = (float)(e < 8 ? xa[e + 3] : xb[e - 5]) * s4.w;
+    }
+    i8s_fwht128_t16(v);
+#pragma unroll
+    for (int e = 0; e < 16; ++e) v[e] *= 0.08838834764831845f;
+    float am = 0.f;
+#pragma unroll
+    for (int e = 0; e < 16; ++e) am = fmaxf(am, fabsf(v[e]));
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1) am = fmaxf(am, __shfl_xor(am, d, 32));
+    const float s = am / 127.f;
+    *(uint4_t *)(&sA[buf][sr * LDA + sc8 * 16]) = i8s_pack16(v, s);
+    if (sc8 == 0) sAs[buf][sr] = s;
+  };
+
+  uint2_t b0[NF][KSTEP], b1[NF][KSTEP];
+  auto fetch_b = [&](uint2_t (&dst)[NF][KSTEP], int kt) {
+#pragma unroll
+    for (int f = 0; f < NF; ++f)
+#pragma unroll
+      for (int ks = 0; ks < KSTEP; ++ks) {
+        const uint2_t *bp = (const uint2_t *)(bbase + f * fstride + ((long)kt * KSTEP + ks) * 256);
+        if constexpr (NT) dst[f][ks] = __builtin_nontemporal_load(bp);
+        else dst[f][ks] = *bp;
+      }
+  };
+
+  floatx8 acc[NF];
+#pragma unroll
+  for (int f = 0; f < NF; ++f)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[f][e] = 0.f;
+
+  fetch_a(0);
+  fetch_b(b0, 0);
+  put_a(0);
+  i8s_wg_sync();
+
+  const int ar = min(lane & 15, MR - 1);
+  const int kh = (lane >> 4) * 8;
+
+  for (int kt = 0; kt < ktiles; ++kt) {
+    const int buf = kt & 1;
+    const bool more = kt + 1 < ktiles;
+    if (more) {
+      fetch_a(kt + 1);
+      if (buf == 0) fetch_b(b1, kt + 1);
+      else fetch_b(b0, kt + 1);
+    }
+    intx8 tile[NF];
+#pragma unroll
+    for (int f = 0; f < NF; ++f)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) tile[f][e] = 0;
+    const unsigned char *ap = &sA[buf][ar * LDA + kh];
+#pragma unroll
+    for (int ks = 0; ks < KSTEP; ++ks) {
+      const uint2_t av = *(const uint2_t *)(ap + ks * 16);
+#pragma unroll
+      for (int f = 0; f < NF; ++f)
+        tile[f] = i8s_wmma(av, (buf == 0) ? b0[f][ks] : b1[f][ks], tile[f]);
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int rr = i8s_acc_row(lane, e);
+      const float as = (rr < nr) ? sAs[buf][rr] : 0.f;
+#pragma unroll
+      for (int f = 0; f < NF; ++f) acc[f][e] = __builtin_fmaf((float)tile[f][e], as, acc[f][e]);
+    }
+    if (more) {
+      put_a(buf ^ 1);
+      i8s_wg_sync();
+    }
+  }
+
+#pragma unroll
+  for (int f = 0; f < NF; ++f)
+    if (wcol[f] < N) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int row = m0 + i8s_acc_row(lane, e);
+        if (row < M) C[(long)row * LDC + wcol[f]] = (__bf16)(acc[f][e] * wsv[f]);
+      }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void fn86i_t8_rq8gw8_sfx_n64_m16_ldc(
+    const __bf16 *__restrict__ a, const float *__restrict__ sg,
+    const unsigned char *__restrict__ w8, const float *__restrict__ ws8,
+    __bf16 *__restrict__ c, int m, int n8, int k, int ldc, int nbx8,
+    const __bf16 *__restrict__ w16, __bf16 *__restrict__ cs, int ns) {
+  const int bx = (int)blockIdx.x, by = (int)blockIdx.y;
+  if (bx < nbx8) {
+    i8s_gemm_ring_n64<16, 1, true>(a, sg, w8, ws8, c, m, n8, k, (long)ldc, bx, by);
+    return;
+  }
+  fn86_bgemm_m16_ldc_part(a, w16, cs, m, ns, k, ldc, bx - nbx8, by);
+}

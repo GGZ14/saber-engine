@@ -69,6 +69,8 @@ pub enum MemcpyKind {
     DeviceToDevice = 3,
     /// `hipMemcpyDefault` -- inferred from the pointers' address ranges.
     Default = 4,
+    /// `hipMemcpyDeviceToDeviceNoCU` -- hardware SDMA copy with zero CU contention (ROCm HIP).
+    DeviceToDeviceNoCU = 1024,
 }
 
 /// `hipStreamCreateWithFlags` flags.
