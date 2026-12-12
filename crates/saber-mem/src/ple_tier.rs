@@ -89,6 +89,32 @@ pub enum PleSourceKind {
     /// trellis-packed rows (`t2`..`t6`, e.g. `t4` at 64 B/row for `row_dim = 128`, cutting host RAM
     /// in half vs `int8row`) + one fp16 scale a row; staged rows are decoded to bf16 on the fly.
     FitqPackedRow,
+    /// Native EXL3 `exl3_ngram_trellis` table (`ngram_embedding.safetensors`): K-bit tail-biting
+    /// `mul1` ring + inline fp16 scale + per-head fp16 bias; staged rows are decoded to bf16 on the fly.
+    Exl3NgramTrellis,
+}
+
+/// Metadata required to decode [`PleSourceKind::Exl3NgramTrellis`] rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exl3NgramSpec {
+    /// Bits per weight in the ring (`K`, typically 4).
+    pub k_bits: u32,
+    /// Codebook family (typically `Mul1`).
+    pub codebook: crate::exl3::Exl3Codebook,
+    /// Monotonic head row offsets (`[rows_per_token]`), mapping any global row id to its head.
+    pub head_offsets: Vec<u64>,
+    /// Per-head bias vectors (`[rows_per_token][row_dim]` flattened, f32).
+    pub head_bias: Vec<f32>,
+}
+
+impl Exl3NgramSpec {
+    /// Return the bias slice `[row_dim]` for global row `r`.
+    #[inline]
+    #[must_use]
+    pub fn bias_for_row(&self, r: u64, row_dim: usize) -> &[f32] {
+        let h = self.head_offsets.partition_point(|&o| o <= r).saturating_sub(1);
+        &self.head_bias[h * row_dim..(h + 1) * row_dim]
+    }
 }
 
 /// The gate a gated source must pass.
@@ -137,6 +163,8 @@ pub struct PleIndex {
     pub packed_code: Option<crate::fitq::FitqCode>,
     /// Quantization unit for [`PleSourceKind::FitqPackedRow`] (`0.0` for all other kinds).
     pub packed_unit: f32,
+    /// EXL3 n-gram ring spec for [`PleSourceKind::Exl3NgramTrellis`] (`None` for all other kinds).
+    pub exl3_ngram: Option<Exl3NgramSpec>,
 }
 
 impl PleIndex {
@@ -173,9 +201,9 @@ impl PleIndex {
             PleSourceKind::CkptBf16 => "ckpt_bf16",
             PleSourceKind::QwenFp8 => "qwen_fp8",
             PleSourceKind::FitqInt8Row => "fitq_int8row",
-            PleSourceKind::FitqPackedRow => {
+            PleSourceKind::FitqPackedRow | PleSourceKind::Exl3NgramTrellis => {
                 return Err(bad(
-                    "fitq_packedrow PLE is opened directly from .fitq via PleIndex::from_fitq"
+                    "trellis PLE is opened directly via PleIndex::from_fitq or PleIndex::from_exl3"
                         .into(),
                 ));
             }
@@ -187,7 +215,7 @@ impl PleIndex {
         let want = match kind {
             PleSourceKind::CkptBf16 => u64::from(row_dim) * 2,
             PleSourceKind::QwenFp8 | PleSourceKind::FitqInt8Row => u64::from(row_dim),
-            PleSourceKind::FitqPackedRow => unreachable!(),
+            PleSourceKind::FitqPackedRow | PleSourceKind::Exl3NgramTrellis => unreachable!(),
         };
         if row_bytes != want {
             return Err(bad(format!(
@@ -236,7 +264,7 @@ impl PleIndex {
                         .as_str()
                         .ok_or_else(|| bad("fitq_int8row: no file".into()))?,
                 ),
-                PleSourceKind::FitqPackedRow => unreachable!(),
+                PleSourceKind::FitqPackedRow | PleSourceKind::Exl3NgramTrellis => unreachable!(),
             };
             if kind == PleSourceKind::FitqInt8Row {
                 scale_offsets.push(
@@ -261,9 +289,10 @@ impl PleIndex {
             });
         }
         let table_scale = match kind {
-            PleSourceKind::CkptBf16 | PleSourceKind::FitqInt8Row | PleSourceKind::FitqPackedRow => {
-                1.0
-            }
+            PleSourceKind::CkptBf16
+            | PleSourceKind::FitqInt8Row
+            | PleSourceKind::FitqPackedRow
+            | PleSourceKind::Exl3NgramTrellis => 1.0,
             PleSourceKind::QwenFp8 => s["table_scale"]["value"]
                 .as_f64()
                 .ok_or_else(|| bad("qwen_fp8.table_scale.value missing".into()))?
@@ -282,6 +311,7 @@ impl PleIndex {
             scale_offsets,
             packed_code: None,
             packed_unit: 0.0,
+            exl3_ngram: None,
         })
     }
 
@@ -407,6 +437,162 @@ impl PleIndex {
             scale_offsets,
             packed_code,
             packed_unit,
+            exl3_ngram: None,
+        })
+    }
+
+    /// Build a [`PleSourceKind::Exl3NgramTrellis`] index directly from `ngram_embedding.safetensors`
+    /// in an EXL3 checkpoint directory (zero `ple_index.json` needed).
+    pub fn from_exl3(
+        ngram_path: &Path,
+        nshards: u32,
+        rows_per_token: u32,
+    ) -> Result<PleIndex, PleError> {
+        use std::os::unix::fs::FileExt as _;
+        let st = crate::exl3::open_safetensors_file(ngram_path, 0)
+            .map_err(|e| PleError::Index(e.to_string()))?;
+        let fmt = st
+            .metadata
+            .get("format")
+            .map(String::as_str)
+            .unwrap_or("");
+        if fmt != "exl3_ngram_trellis" {
+            return Err(PleError::Index(format!(
+                "{}: expected format `exl3_ngram_trellis`, got `{fmt}`",
+                ngram_path.display()
+            )));
+        }
+        let k_bits: u32 = st
+            .metadata
+            .get("K")
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| PleError::Index("exl3_ngram_trellis: missing metadata K".into()))?;
+        let row_dim: u32 = st
+            .metadata
+            .get("row_dim")
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                PleError::Index("exl3_ngram_trellis: missing metadata row_dim".into())
+            })?;
+        let cb_name = st
+            .metadata
+            .get("codebook")
+            .map(String::as_str)
+            .unwrap_or("mul1");
+        let codebook = match cb_name {
+            "mul1" => crate::exl3::Exl3Codebook::Mul1,
+            "mcg" => crate::exl3::Exl3Codebook::Mcg,
+            "3inst" => crate::exl3::Exl3Codebook::Inst3,
+            other => {
+                return Err(PleError::Index(format!(
+                    "exl3_ngram_trellis: unsupported codebook `{other}`"
+                )));
+            }
+        };
+        let pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let io = |e: std::io::Error| PleError::Io(e.to_string());
+
+        let hb_t = st.tensors.get(&format!("{pfx}.head_bias")).ok_or_else(|| {
+            PleError::Index(format!("{pfx}.head_bias missing"))
+        })?;
+        let mut hb_raw = vec![0u8; hb_t.len as usize];
+        st.file.read_exact_at(&mut hb_raw, hb_t.offset).map_err(io)?;
+        let head_bias: Vec<f32> = match hb_t.dtype {
+            crate::exl3::StDtype::F16 => hb_raw
+                .chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect(),
+            crate::exl3::StDtype::Bf16 => hb_raw
+                .chunks_exact(2)
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+                .collect(),
+            crate::exl3::StDtype::F32 => hb_raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            other => {
+                return Err(PleError::Index(format!(
+                    "{pfx}.head_bias: unsupported dtype {other:?}"
+                )));
+            }
+        };
+        if head_bias.len() != (rows_per_token as usize) * (row_dim as usize) {
+            return Err(PleError::Index(format!(
+                "{pfx}.head_bias len {} != {} * {}",
+                head_bias.len(),
+                rows_per_token,
+                row_dim
+            )));
+        }
+
+        let ho_t = st
+            .tensors
+            .get(&format!("{pfx}.head_offsets"))
+            .ok_or_else(|| PleError::Index(format!("{pfx}.head_offsets missing")))?;
+        let mut ho_raw = vec![0u8; ho_t.len as usize];
+        st.file.read_exact_at(&mut ho_raw, ho_t.offset).map_err(io)?;
+        let head_offsets: Vec<u64> = ho_raw
+            .chunks_exact(8)
+            .map(|c| {
+                i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as u64
+            })
+            .collect();
+        if head_offsets.len() != rows_per_token as usize {
+            return Err(PleError::Index(format!(
+                "{pfx}.head_offsets len {} != {rows_per_token}",
+                head_offsets.len()
+            )));
+        }
+
+        let want_words = 1 + u64::from(row_dim) * u64::from(k_bits) / 16;
+        let row_bytes = want_words * 2;
+        let mut shards = Vec::with_capacity(nshards as usize);
+        let mut rows_per_shard = 0u64;
+        for k in 0..nshards {
+            let nm = format!("{pfx}.shard_{k}.trellis");
+            let t = st
+                .tensors
+                .get(&nm)
+                .ok_or_else(|| PleError::Index(format!("{nm} missing")))?;
+            if t.dtype != crate::exl3::StDtype::I16 || t.shape.len() != 2 || t.shape[1] != want_words {
+                return Err(PleError::Index(format!(
+                    "{nm}: expected I16 [R, {want_words}], got {:?} {:?}",
+                    t.dtype, t.shape
+                )));
+            }
+            if k == 0 {
+                rows_per_shard = t.shape[0];
+            } else if t.shape[0] != rows_per_shard {
+                return Err(PleError::Index(format!(
+                    "{nm}: rows {} != {rows_per_shard}",
+                    t.shape[0]
+                )));
+            }
+            shards.push(PleShard {
+                file: 0,
+                offset: t.offset,
+            });
+        }
+        let rows = rows_per_shard * u64::from(nshards);
+        Ok(PleIndex {
+            rows,
+            rows_per_shard,
+            row_dim,
+            rows_per_token,
+            kind: PleSourceKind::Exl3NgramTrellis,
+            row_bytes,
+            files: vec![ngram_path.to_path_buf()],
+            shards,
+            table_scale: 1.0,
+            scale_offsets: Vec::new(),
+            packed_code: None,
+            packed_unit: 0.0,
+            exl3_ngram: Some(Exl3NgramSpec {
+                k_bits,
+                codebook,
+                head_offsets,
+                head_bias,
+            }),
         })
     }
 
@@ -436,9 +622,9 @@ impl PleIndex {
     #[must_use]
     pub fn out_row_bytes(&self) -> u64 {
         match self.kind {
-            PleSourceKind::FitqInt8Row | PleSourceKind::FitqPackedRow => {
-                u64::from(self.row_dim) * 2
-            }
+            PleSourceKind::FitqInt8Row
+            | PleSourceKind::FitqPackedRow
+            | PleSourceKind::Exl3NgramTrellis => u64::from(self.row_dim) * 2,
             _ => self.row_bytes,
         }
     }
@@ -1058,6 +1244,18 @@ impl PleTier {
     /// From here a gather copies rows from the mapping: no row cache, no drive reads (a page the
     /// kernel evicted since is a major fault, counted as an NVMe read). Returns (bytes, seconds).
     pub fn make_resident(&mut self) -> Result<(u64, f64), PleError> {
+        self.make_resident_rank(0, 1)
+    }
+
+    /// Rank-partitioned variant of [`Self::make_resident`]: each rank opens the same read-only
+    /// file mappings and faults its disjoint `rank / world` byte slice into the shared OS page
+    /// cache, avoiding cross-rank page-folio lock contention on cold boots while doubling NVMe
+    /// read concurrency. Returns `(total_table_bytes, seconds)`.
+    pub fn make_resident_rank(
+        &mut self,
+        rank: usize,
+        world: usize,
+    ) -> Result<(u64, f64), PleError> {
         let io = |e: std::io::Error| PleError::Io(e.to_string());
         let t = Instant::now();
         let maps = self
@@ -1067,14 +1265,36 @@ impl PleTier {
             .map(|f| dio::RoMap::open(f).map_err(io))
             .collect::<Result<Vec<_>, _>>()?;
         let span = self.index.rows_per_shard * self.index.row_bytes;
-        let mut bytes = 0;
-        for sh in &self.index.shards {
-            bytes += maps[sh.file as usize]
-                .populate(sh.offset, span)
-                .map_err(io)?;
+        let w = world.max(1);
+        let r = rank.min(w - 1);
+        let mut total_bytes = 0u64;
+        if self.index.shards.len() >= w {
+            for (si, sh) in self.index.shards.iter().enumerate() {
+                total_bytes += span;
+                if si % w == r {
+                    maps[sh.file as usize]
+                        .populate(sh.offset, span)
+                        .map_err(io)?;
+                }
+            }
+        } else {
+            const PAGE: u64 = 4096;
+            for sh in &self.index.shards {
+                total_bytes += span;
+                let chunk = (span / w as u64) & !(PAGE - 1);
+                let lo = sh.offset + chunk * r as u64;
+                let hi = if r + 1 == w {
+                    sh.offset + span
+                } else {
+                    sh.offset + chunk * (r + 1) as u64
+                };
+                if hi > lo {
+                    maps[sh.file as usize].populate(lo, hi - lo).map_err(io)?;
+                }
+            }
         }
         self.res = Some(maps);
-        Ok((bytes, t.elapsed().as_secs_f64()))
+        Ok((total_bytes, t.elapsed().as_secs_f64()))
     }
 
     /// FN121: keep a log of every drive batch ([`Self::take_read_log`]); off by default.
@@ -1276,7 +1496,9 @@ impl PleTier {
             let nthreads = std::thread::available_parallelism()
                 .map(|n| n.get().min(8))
                 .unwrap_or(4);
-            if index.kind == PleSourceKind::FitqPackedRow || index.kind == PleSourceKind::FitqInt8Row
+            if index.kind == PleSourceKind::FitqPackedRow
+                || index.kind == PleSourceKind::FitqInt8Row
+                || index.kind == PleSourceKind::Exl3NgramTrellis
             {
                 let need = nd * ob;
                 if self.dec_buf.len() < need {
@@ -1291,6 +1513,17 @@ impl PleTier {
                 } else {
                     None
                 };
+                let exl3_ng = if index.kind == PleSourceKind::Exl3NgramTrellis {
+                    Some(
+                        index
+                            .exl3_ngram
+                            .as_ref()
+                            .ok_or_else(|| PleError::Index("exl3 PLE missing spec".into()))?,
+                    )
+                } else {
+                    None
+                };
+                let row_dim_u = index.row_dim as usize;
                 if nd >= 16 {
                     let chunk_rows = nd.div_ceil(nthreads).max(4);
                     std::thread::scope(|s| {
@@ -1307,7 +1540,15 @@ impl PleTier {
                                         + (r % index.rows_per_shard) * index.row_bytes)
                                         as usize;
                                     let src = &maps[sh.file as usize].bytes()[b..b + rb];
-                                    if let Some((code, unit)) = packed {
+                                    if let Some(ng) = exl3_ng {
+                                        crate::exl3::decode_exl3_ngram_row_bf16(
+                                            src,
+                                            ng.k_bits,
+                                            ng.codebook,
+                                            ng.bias_for_row(r, row_dim_u),
+                                            &mut dec_chunk[i * ob..(i + 1) * ob],
+                                        );
+                                    } else if let Some((code, unit)) = packed {
                                         crate::fitq::decode_packedrow_bf16(
                                             code,
                                             unit,
@@ -1337,7 +1578,15 @@ impl PleTier {
                         let b =
                             (sh.offset + (r % index.rows_per_shard) * index.row_bytes) as usize;
                         let src = &maps[sh.file as usize].bytes()[b..b + rb];
-                        if let Some((code, unit)) = packed {
+                        if let Some(ng) = exl3_ng {
+                            crate::exl3::decode_exl3_ngram_row_bf16(
+                                src,
+                                ng.k_bits,
+                                ng.codebook,
+                                ng.bias_for_row(r, row_dim_u),
+                                &mut dec[k * ob..(k + 1) * ob],
+                            );
+                        } else if let Some((code, unit)) = packed {
                             crate::fitq::decode_packedrow_bf16(
                                 code,
                                 unit,
@@ -1548,6 +1797,54 @@ impl PleTier {
                         unit,
                         &rows[k * rb..(k + 1) * rb],
                         scales[r as usize],
+                        &mut dec[k * ob..(k + 1) * ob],
+                    );
+                }
+            }
+            for (p, r) in ids.iter().enumerate() {
+                let k = first[r] as usize;
+                staged[p * ob..(p + 1) * ob].copy_from_slice(&dec[k * ob..(k + 1) * ob]);
+            }
+        } else if self.index.kind == PleSourceKind::Exl3NgramTrellis {
+            let ng = self
+                .index
+                .exl3_ngram
+                .as_ref()
+                .ok_or_else(|| PleError::Index("exl3 PLE missing spec".into()))?;
+            let row_dim_u = self.index.row_dim as usize;
+            let nd = distinct.len();
+            let mut dec = vec![0u8; nd * ob];
+            if nd >= 16 {
+                let nthreads = std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(4);
+                let chunk_rows = nd.div_ceil(nthreads).max(4);
+                std::thread::scope(|s| {
+                    for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
+                        let r0 = ci * chunk_rows;
+                        let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                        let dist_slice = &distinct[r0..r1];
+                        let raw_slice = &rows[r0 * rb..r1 * rb];
+                        s.spawn(move || {
+                            for (i, &r) in dist_slice.iter().enumerate() {
+                                crate::exl3::decode_exl3_ngram_row_bf16(
+                                    &raw_slice[i * rb..(i + 1) * rb],
+                                    ng.k_bits,
+                                    ng.codebook,
+                                    ng.bias_for_row(r, row_dim_u),
+                                    &mut dec_chunk[i * ob..(i + 1) * ob],
+                                );
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (k, &r) in distinct.iter().enumerate() {
+                    crate::exl3::decode_exl3_ngram_row_bf16(
+                        &rows[k * rb..(k + 1) * rb],
+                        ng.k_bits,
+                        ng.codebook,
+                        ng.bias_for_row(r, row_dim_u),
                         &mut dec[k * ob..(k + 1) * ob],
                     );
                 }

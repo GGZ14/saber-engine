@@ -354,6 +354,13 @@ pub enum QuantConfig {
     /// QW4-WP1: an unquantized BF16 checkpoint (Qwen4-35B-A3B: no `quantization_config`). Saber's
     /// own pack builder makes every quantized record from it (MACaQ experts, trunk8, hc8).
     Bf16,
+    /// Native EXL3 v2 trellis-quantized checkpoint (`quant_method: "exl3"`).
+    Exl3 {
+        /// ExLlamaV3 converter version string (e.g., `"1.7.1"`).
+        version: String,
+        /// Default codebook name reported in `quantization_config` (e.g., `"mul1"`, `"mcg"`).
+        codebook: String,
+    },
 }
 
 /// One ModelOpt `quantized_layers` algorithm.
@@ -455,7 +462,7 @@ impl QuantConfig {
     pub fn modelopt_layer(&self, module: &str) -> Option<&ModeloptLayer> {
         match self {
             QuantConfig::ModelOpt { layers, .. } => layers.iter().find(|l| l.module == module),
-            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 => None,
+            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 | QuantConfig::Exl3 { .. } => None,
         }
     }
     /// Whether a ModelOpt `ignore` glob covers a module path.
@@ -463,7 +470,7 @@ impl QuantConfig {
     pub fn modelopt_ignored(&self, module: &str) -> bool {
         match self {
             QuantConfig::ModelOpt { ignore, .. } => ignore.iter().any(|g| glob_match(g, module)),
-            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 => false,
+            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 | QuantConfig::Exl3 { .. } => false,
         }
     }
     /// FN144: the FP4-Local checkpoint (ModelOpt with CSF-coded NVFP4 routed experts).
@@ -473,7 +480,7 @@ impl QuantConfig {
             QuantConfig::ModelOpt { layers, .. } => layers
                 .iter()
                 .any(|l| l.encoding == ScaleEncoding::Csf && l.module.ends_with(".mlp.experts")),
-            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 => false,
+            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 | QuantConfig::Exl3 { .. } => false,
         }
     }
 }
@@ -1030,9 +1037,10 @@ impl Qwen4ExpConfig {
             cfg.quant = match q.str("quant_method")? {
                 "quark" => cfg.parse_quark(&mut q)?,
                 "modelopt" => parse_modelopt(&mut q)?,
+                "exl3" => parse_exl3(&mut q)?,
                 other => {
                     return Err(err(format!(
-                        "quantization_config.quant_method: `{other}` (quark or modelopt)"
+                        "quantization_config.quant_method: `{other}` (quark, modelopt, or exl3)"
                     )))
                 }
             };
@@ -1407,6 +1415,36 @@ fn parse_modelopt(q: &mut Fields<'_>) -> Result<QuantConfig, ModelError> {
         ignore,
         layers,
     })
+}
+
+fn parse_exl3(q: &mut Fields<'_>) -> Result<QuantConfig, ModelError> {
+    let version = q
+        .optional("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let codebook = q
+        .optional("codebook")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mul1")
+        .to_string();
+    // Acknowledge EXL3 converter metadata keys (per-tensor K/codebook are read authoritatively
+    // from each tensor's safetensors header and `.mul1`/`.mcg` markers).
+    for k in [
+        "bits",
+        "avg_bits",
+        "head_bits",
+        "mtp_bits",
+        "out_scales",
+        "calibration",
+        "measurement",
+        "exl3_version",
+        "bpw",
+        "ngram_bits",
+    ] {
+        q.ack(k);
+    }
+    Ok(QuantConfig::Exl3 { version, codebook })
 }
 
 fn is_prime_u64(n: u64) -> bool {

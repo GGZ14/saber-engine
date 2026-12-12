@@ -282,9 +282,14 @@ extern "C" __global__ __launch_bounds__(256) void fn_i8r_rot_q8_b128(
     float *__restrict__ qs, __bf16 *__restrict__ xr, int K) {
   const long row = blockIdx.y;
   const int kb = blockIdx.x * 2048 + threadIdx.x * 8;
-  float v[8];
-#pragma unroll
-  for (int e = 0; e < 8; ++e) v[e] = (float)x[row * K + kb + e] * signs[kb + e];
+  union { uint4 u4; __bf16 h[8]; } vx;
+  vx.u4 = *reinterpret_cast<const uint4 *>(x + row * K + kb);
+  const float4 s0 = *reinterpret_cast<const float4 *>(signs + kb);
+  const float4 s1 = *reinterpret_cast<const float4 *>(signs + kb + 4);
+  float v[8] = {
+    (float)vx.h[0] * s0.x, (float)vx.h[1] * s0.y, (float)vx.h[2] * s0.z, (float)vx.h[3] * s0.w,
+    (float)vx.h[4] * s1.x, (float)vx.h[5] * s1.y, (float)vx.h[6] * s1.z, (float)vx.h[7] * s1.w,
+  };
   i8r::rot8_b128(v, q + row * K + kb, qs + row * (K / 128) + kb / 128);
   (void)xr;
 }

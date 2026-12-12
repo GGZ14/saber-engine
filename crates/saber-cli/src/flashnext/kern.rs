@@ -201,10 +201,38 @@ pub fn plugins_fmt(fmt: saber_mem::xtier::XtierFormat) -> anyhow::Result<Vec<&'s
     plugins_fmt_t46(fmt, false)
 }
 
+/// Native EXL3 kernel specialization level selected from checkpoint routed-expert metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exl3KernelSpec {
+    /// Universal `exl3_moe` / `exl3_moe_back` (`mul1`, `mcg`, `3inst`, arbitrary bitrates).
+    Universal,
+    /// Specialized `exl3_mul1` / `exl3_mul1_back` (all routed experts `mul1`, arbitrary bitrates).
+    Mul1,
+    /// Specialized `exl3_k4` / `exl3_k4_back` (all routed experts `mul1 K=4`).
+    K4,
+}
+
 /// Same as [`plugins_fmt`] with optional `{t4, t6}` specialization (`tqd46` / `tqd46_back`).
 pub fn plugins_fmt_t46(
     fmt: saber_mem::xtier::XtierFormat,
     t46: bool,
+) -> anyhow::Result<Vec<&'static str>> {
+    plugins_fmt_spec(
+        fmt,
+        t46,
+        if t46 {
+            Exl3KernelSpec::K4
+        } else {
+            Exl3KernelSpec::Universal
+        },
+    )
+}
+
+/// Same as [`plugins_fmt`] with explicit FITQ `{t4, t6}` and EXL3 specialization tiers.
+pub fn plugins_fmt_spec(
+    fmt: saber_mem::xtier::XtierFormat,
+    t46: bool,
+    exl3_spec: Exl3KernelSpec,
 ) -> anyhow::Result<Vec<&'static str>> {
     let mut v = plugins()?;
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
@@ -218,6 +246,28 @@ pub fn plugins_fmt_t46(
                 saber_kernels::moe::PLUGIN_TQDMIX,
                 saber_kernels::moe::PLUGIN_TQDMIX_BACK,
             )
+        };
+        for p in v.iter_mut() {
+            if *p == saber_kernels::moe::PLUGIN_TQD4 {
+                *p = front;
+            } else if *p == saber_kernels::moe::PLUGIN_TQD4_BACK {
+                *p = back;
+            }
+        }
+    } else if fmt == saber_mem::xtier::XtierFormat::Exl3 {
+        let (front, back) = match exl3_spec {
+            Exl3KernelSpec::K4 => (
+                saber_kernels::moe::PLUGIN_EXL3_K4,
+                saber_kernels::moe::PLUGIN_EXL3_K4_BACK,
+            ),
+            Exl3KernelSpec::Mul1 => (
+                saber_kernels::moe::PLUGIN_EXL3_MUL1,
+                saber_kernels::moe::PLUGIN_EXL3_MUL1_BACK,
+            ),
+            Exl3KernelSpec::Universal => (
+                saber_kernels::moe::PLUGIN_EXL3,
+                saber_kernels::moe::PLUGIN_EXL3_BACK,
+            ),
         };
         for p in v.iter_mut() {
             if *p == saber_kernels::moe::PLUGIN_TQD4 {
@@ -245,6 +295,24 @@ pub fn plugin_aliases_t46(
     fmt: saber_mem::xtier::XtierFormat,
     t46: bool,
 ) -> &'static [(&'static str, &'static str)] {
+    plugin_aliases_spec(
+        fmt,
+        t46,
+        if t46 {
+            Exl3KernelSpec::K4
+        } else {
+            Exl3KernelSpec::Universal
+        },
+    )
+}
+
+/// Same as [`plugin_aliases`] with explicit FITQ `{t4, t6}` and EXL3 specialization tiers.
+#[must_use]
+pub fn plugin_aliases_spec(
+    fmt: saber_mem::xtier::XtierFormat,
+    t46: bool,
+    exl3_spec: Exl3KernelSpec,
+) -> &'static [(&'static str, &'static str)] {
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
         if t46 {
             &[
@@ -268,6 +336,39 @@ pub fn plugin_aliases_t46(
                     saber_kernels::moe::PLUGIN_TQD4_BACK,
                 ),
             ]
+        }
+    } else if fmt == saber_mem::xtier::XtierFormat::Exl3 {
+        match exl3_spec {
+            Exl3KernelSpec::K4 => &[
+                (
+                    saber_kernels::moe::PLUGIN_EXL3_K4,
+                    saber_kernels::moe::PLUGIN_TQD4,
+                ),
+                (
+                    saber_kernels::moe::PLUGIN_EXL3_K4_BACK,
+                    saber_kernels::moe::PLUGIN_TQD4_BACK,
+                ),
+            ],
+            Exl3KernelSpec::Mul1 => &[
+                (
+                    saber_kernels::moe::PLUGIN_EXL3_MUL1,
+                    saber_kernels::moe::PLUGIN_TQD4,
+                ),
+                (
+                    saber_kernels::moe::PLUGIN_EXL3_MUL1_BACK,
+                    saber_kernels::moe::PLUGIN_TQD4_BACK,
+                ),
+            ],
+            Exl3KernelSpec::Universal => &[
+                (
+                    saber_kernels::moe::PLUGIN_EXL3,
+                    saber_kernels::moe::PLUGIN_TQD4,
+                ),
+                (
+                    saber_kernels::moe::PLUGIN_EXL3_BACK,
+                    saber_kernels::moe::PLUGIN_TQD4_BACK,
+                ),
+            ],
         }
     } else {
         &[]

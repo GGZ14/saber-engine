@@ -89,6 +89,10 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     ("tqdmix", "-ffp-contract=off"),
     // Specialized {t4, t6}-only twin of tqd4 (tools/gen_tqd46.py) builds as its parent.
     ("tqd46", "-ffp-contract=off"),
+    // Native EXL3 v2 routed-expert bodies (tools/gen_exl3_moe.py) build with contraction off.
+    ("exl3_moe", "-ffp-contract=off"),
+    ("exl3_mul1", "-ffp-contract=off"),
+    ("exl3_k4", "-ffp-contract=off"),
     // Multi-rot_in FITQ expert glue (rot_in in {128, 512} cross-rank H512 butterfly).
     ("tqd_rot", "-ffp-contract=off"),
     // FN5: the HC kernels' host reference (tools/capture/fn5/hc_ref.py) reproduces every fp32

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context};
 use saber_kernels::manifest::sha256_hex;
+use saber_mem::exl3::Exl3Ckpt;
 use saber_mem::fitq::FitqFile;
 
 /// The overlay index format the pack tool writes.
@@ -275,6 +276,367 @@ impl Overlay {
                 rot: rot.to_string(),
             },
             zero_req,
+            total_rec,
+        ))
+    }
+
+    /// Native EXL3 v2: build rank `rank`'s in-memory `trunk8i` overlay (all target layers'
+    /// GDN/QSA projections + shared `lm_head` + input signs) directly from `exl3` in parallel
+    /// across CPU threads — zero disk repack.
+    pub fn from_exl3(
+        exl3: &Arc<Exl3Ckpt>,
+        rank: u32,
+        rot: &str,
+    ) -> anyhow::Result<(Self, usize)> {
+        let g = super::boot_geom();
+        let nl = g.layers;
+        let hk: u32 = match rot {
+            "had128" => 128,
+            "had2048" => 2048,
+            other => anyhow::bail!("trunk8i from_exl3: unsupported rot {other}"),
+        };
+        let r = rank as usize;
+        let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
+        let vd = (g.gdn_v_heads * g.gdn_v_dim) as usize;
+        let h = g.hidden as usize;
+        let hkd = kd / 2;
+        let hvd = vd / 2;
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            b
+        };
+        let slice_cols = |q: &[u8], n: usize, k: usize, c0: usize, c_len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * c_len);
+            for row in 0..n {
+                let a = row * k + c0;
+                out.extend_from_slice(&q[a..a + c_len]);
+            }
+            out
+        };
+
+        let mut mem = HashMap::new();
+        let mut total_rec = 0usize;
+
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(16))
+            .unwrap_or(8);
+
+        enum Exl3TrunkJob {
+            HeadChunk {
+                idx: usize,
+                row_lo: usize,
+                row_hi: usize,
+            },
+            HeadFull,
+            Layer(u32),
+        }
+
+        let half_v = (g.vocab as usize) / 2;
+        let head_split = half_v >= 128 && half_v % 128 == 0 && exl3.has_trellis("lm_head");
+        let mut jobs: Vec<Exl3TrunkJob> = Vec::with_capacity(nl as usize + 16);
+        let head_nchunks = if head_split {
+            let nblk = half_v / 128;
+            let nc = nblk.min(16);
+            let base_row = r * half_v;
+            let mut b0 = 0usize;
+            for idx in 0..nc {
+                let take = (nblk - b0).div_ceil(nc - idx);
+                let row_lo = base_row + b0 * 128;
+                let row_hi = base_row + (b0 + take) * 128;
+                jobs.push(Exl3TrunkJob::HeadChunk {
+                    idx,
+                    row_lo,
+                    row_hi,
+                });
+                b0 += take;
+            }
+            nc
+        } else {
+            jobs.push(Exl3TrunkJob::HeadFull);
+            0
+        };
+        // LPT ordering: heavy full-attention layers (`l % 4 == 3`) before lighter GDN layers.
+        for l in (0..nl).filter(|l| l % 4 == 3) {
+            jobs.push(Exl3TrunkJob::Layer(l));
+        }
+        for l in (0..nl).filter(|l| l % 4 != 3) {
+            jobs.push(Exl3TrunkJob::Layer(l));
+        }
+
+        let q_full = (g.attn_heads * 2 * g.head_dim) as usize;
+        let kv_full = (g.attn_kv_heads * g.head_dim) as usize;
+        let q_rng = ((q_full / 2) % 128 == 0).then_some((r * (q_full / 2), (r + 1) * (q_full / 2)));
+        let kv_rng =
+            ((kv_full / 2) % 128 == 0).then_some((r * (kv_full / 2), (r + 1) * (kv_full / 2)));
+        let gdn_aligned = hkd % 128 == 0 && hvd % 128 == 0;
+
+        type HeadPiece = (usize, Vec<u8>, Vec<f32>, Option<Vec<f32>>);
+        type ChunkOut = (Vec<(String, Vec<u8>)>, Vec<HeadPiece>, usize);
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let jobs_ref = &jobs;
+        let next_ref = &next_job;
+        let parts: Vec<anyhow::Result<ChunkOut>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..n_workers.min(jobs.len()).max(1))
+                .map(|_| {
+                    let ck = Arc::clone(exl3);
+                    scope.spawn(move || -> anyhow::Result<ChunkOut> {
+                        let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+                        let mut hpieces: Vec<HeadPiece> = Vec::new();
+                        let mut tot = 0usize;
+                        loop {
+                            let ji = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if ji >= jobs_ref.len() {
+                                break;
+                            }
+                            match jobs_ref[ji] {
+                                Exl3TrunkJob::HeadChunk {
+                                    idx,
+                                    row_lo,
+                                    row_hi,
+                                } => {
+                                    let (qi, sc, sg) = ck.read_trunk_i8_aligned_rows(
+                                        "lm_head.weight",
+                                        None,
+                                        hk,
+                                        Some((row_lo, row_hi)),
+                                    )?;
+                                    let pw = super::mtp8::preshuffle(&qi, row_hi - row_lo, h);
+                                    hpieces.push((idx, pw, sc, (idx == 0).then_some(sg)));
+                                    if idx == 0 {
+                                        tot += 1;
+                                    }
+                                }
+                                Exl3TrunkJob::HeadFull => {
+                                    let row_rng = (half_v % 128 == 0)
+                                        .then_some((r * half_v, (r + 1) * half_v));
+                                    let (qi, sc, sg) = ck.read_trunk_i8_aligned_rows(
+                                        "lm_head.weight",
+                                        None,
+                                        hk,
+                                        row_rng,
+                                    )?;
+                                    tot += 1;
+                                    let (w_half, s_half) = if row_rng.is_some() {
+                                        (&qi[..], &sc[..])
+                                    } else {
+                                        (
+                                            &qi[r * half_v * h..(r + 1) * half_v * h],
+                                            &sc[r * half_v..(r + 1) * half_v],
+                                        )
+                                    };
+                                    out.push((
+                                        "lm_head.weight.i8r.w".into(),
+                                        super::mtp8::preshuffle(w_half, half_v, h),
+                                    ));
+                                    out.push(("lm_head.weight.i8r.ws".into(), f32_bytes(s_half)));
+                                    out.push(("signs.head.in".into(), f32_bytes(&sg)));
+                                }
+                                Exl3TrunkJob::Layer(l) => {
+                                    let pre = format!("model.language_model.layers.{l}");
+                                    if l % 4 == 3 {
+                                        let q_nm = format!("{pre}.self_attn.q_proj.weight");
+                                        let k_nm = format!("{pre}.self_attn.k_proj.weight");
+                                        let v_nm = format!("{pre}.self_attn.v_proj.weight");
+                                        let o_nm = format!("{pre}.self_attn.o_proj.weight");
+                                        let (qq, qs, sg_in) =
+                                            ck.read_trunk_i8_aligned_rows(&q_nm, None, hk, q_rng)?;
+                                        let (kq, ks, _) = ck.read_trunk_i8_aligned_rows(
+                                            &k_nm,
+                                            Some(&sg_in),
+                                            hk,
+                                            kv_rng,
+                                        )?;
+                                        let (vq, vs, _) = ck.read_trunk_i8_aligned_rows(
+                                            &v_nm,
+                                            Some(&sg_in),
+                                            hk,
+                                            kv_rng,
+                                        )?;
+                                        tot += 3;
+                                        for (nm, qm, sm, pre_sliced) in [
+                                            (&q_nm, &qq, &qs, q_rng.is_some()),
+                                            (&k_nm, &kq, &ks, kv_rng.is_some()),
+                                            (&v_nm, &vq, &vs, kv_rng.is_some()),
+                                        ] {
+                                            let (hn, wh, sh) = if pre_sliced {
+                                                (sm.len(), &qm[..], &sm[..])
+                                            } else {
+                                                let hn = sm.len() / 2;
+                                                (
+                                                    hn,
+                                                    &qm[r * hn * h..(r + 1) * hn * h],
+                                                    &sm[r * hn..(r + 1) * hn],
+                                                )
+                                            };
+                                            out.push((
+                                                format!("{nm}.i8r.w"),
+                                                super::mtp8::preshuffle(wh, hn, h),
+                                            ));
+                                            out.push((format!("{nm}.i8r.ws"), f32_bytes(sh)));
+                                        }
+                                        out.push((group_in(l, true), f32_bytes(&sg_in)));
+                                        let (oq, os, sg_out) =
+                                            ck.read_trunk_i8_aligned(&o_nm, None, hk)?;
+                                        tot += 1;
+                                        let k_full = sg_out.len();
+                                        let hk_r = k_full / 2;
+                                        let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
+                                        out.push((
+                                            format!("{o_nm}.i8r.w"),
+                                            super::mtp8::preshuffle(&oh, os.len(), hk_r),
+                                        ));
+                                        out.push((format!("{o_nm}.i8r.ws"), f32_bytes(&os)));
+                                        out.push((
+                                            group_out(l, true),
+                                            f32_bytes(&sg_out[r * hk_r..(r + 1) * hk_r]),
+                                        ));
+                                    } else {
+                                        let qkv_nm = format!("{pre}.linear_attn.in_proj_qkv.weight");
+                                        let z_nm = format!("{pre}.linear_attn.in_proj_z.weight");
+                                        let out_nm = format!("{pre}.linear_attn.out_proj.weight");
+                                        let n_half = 2 * hkd + 2 * hvd;
+                                        let mut qm = Vec::with_capacity(n_half * h);
+                                        let mut sm = Vec::with_capacity(n_half);
+                                        let sg_in = if gdn_aligned {
+                                            let (qq, qs, sg) = ck.read_trunk_i8_aligned_rows(
+                                                &qkv_nm,
+                                                None,
+                                                hk,
+                                                Some((r * hkd, (r + 1) * hkd)),
+                                            )?;
+                                            let (kq, ks, _) = ck.read_trunk_i8_aligned_rows(
+                                                &qkv_nm,
+                                                Some(&sg),
+                                                hk,
+                                                Some((kd + r * hkd, kd + (r + 1) * hkd)),
+                                            )?;
+                                            let (vq, vs, _) = ck.read_trunk_i8_aligned_rows(
+                                                &qkv_nm,
+                                                Some(&sg),
+                                                hk,
+                                                Some((2 * kd + r * hvd, 2 * kd + (r + 1) * hvd)),
+                                            )?;
+                                            let (zq, zs, _) = ck.read_trunk_i8_aligned_rows(
+                                                &z_nm,
+                                                Some(&sg),
+                                                hk,
+                                                Some((r * hvd, (r + 1) * hvd)),
+                                            )?;
+                                            qm.extend_from_slice(&qq);
+                                            qm.extend_from_slice(&kq);
+                                            qm.extend_from_slice(&vq);
+                                            qm.extend_from_slice(&zq);
+                                            sm.extend_from_slice(&qs);
+                                            sm.extend_from_slice(&ks);
+                                            sm.extend_from_slice(&vs);
+                                            sm.extend_from_slice(&zs);
+                                            sg
+                                        } else {
+                                            let (qkv_q, qkv_s, sg) =
+                                                ck.read_trunk_i8_aligned(&qkv_nm, None, hk)?;
+                                            let (z_q, z_s, _) =
+                                                ck.read_trunk_i8_aligned(&z_nm, Some(&sg), hk)?;
+                                            qm.extend_from_slice(
+                                                &qkv_q[(r * hkd) * h..((r + 1) * hkd) * h],
+                                            );
+                                            qm.extend_from_slice(
+                                                &qkv_q
+                                                    [(kd + r * hkd) * h..(kd + (r + 1) * hkd) * h],
+                                            );
+                                            qm.extend_from_slice(
+                                                &qkv_q[(2 * kd + r * hvd) * h
+                                                    ..(2 * kd + (r + 1) * hvd) * h],
+                                            );
+                                            qm.extend_from_slice(
+                                                &z_q[(r * hvd) * h..((r + 1) * hvd) * h],
+                                            );
+                                            sm.extend_from_slice(&qkv_s[r * hkd..(r + 1) * hkd]);
+                                            sm.extend_from_slice(
+                                                &qkv_s[kd + r * hkd..kd + (r + 1) * hkd],
+                                            );
+                                            sm.extend_from_slice(
+                                                &qkv_s[2 * kd + r * hvd..2 * kd + (r + 1) * hvd],
+                                            );
+                                            sm.extend_from_slice(&z_s[r * hvd..(r + 1) * hvd]);
+                                            sg
+                                        };
+                                        tot += 2;
+                                        let src_m = format!("layer.{l}.gdn.in_proj_qkvz.w");
+                                        out.push((
+                                            format!("{src_m}.i8r.w"),
+                                            super::mtp8::preshuffle(&qm, n_half, h),
+                                        ));
+                                        out.push((format!("{src_m}.i8r.ws"), f32_bytes(&sm)));
+                                        out.push((group_in(l, false), f32_bytes(&sg_in)));
+
+                                        let (oq, os, sg_out) =
+                                            ck.read_trunk_i8_aligned(&out_nm, None, hk)?;
+                                        tot += 1;
+                                        let k_full = sg_out.len();
+                                        let hk_r = k_full / 2;
+                                        let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
+                                        out.push((
+                                            format!("{out_nm}.i8r.w"),
+                                            super::mtp8::preshuffle(&oh, os.len(), hk_r),
+                                        ));
+                                        out.push((format!("{out_nm}.i8r.ws"), f32_bytes(&os)));
+                                        out.push((
+                                            group_out(l, false),
+                                            f32_bytes(&sg_out[r * hk_r..(r + 1) * hk_r]),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok((out, hpieces, tot))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("trunk8i from_exl3 worker panicked"))
+                .collect()
+        });
+
+        let mut head_pieces: Vec<HeadPiece> = Vec::with_capacity(head_nchunks);
+        for res in parts {
+            let (kvs, hps, t) = res?;
+            total_rec += t;
+            for (k, v) in kvs {
+                mem.insert(k, v);
+            }
+            head_pieces.extend(hps);
+        }
+        if head_split {
+            head_pieces.sort_by_key(|p| p.0);
+            let mut hw = Vec::with_capacity(half_v * h);
+            let mut hs = Vec::with_capacity(half_v);
+            let mut hsg: Option<Vec<f32>> = None;
+            for (_, pw, sc, sg) in head_pieces {
+                hw.extend_from_slice(&pw);
+                hs.extend_from_slice(&sc);
+                if let Some(s) = sg {
+                    hsg = Some(s);
+                }
+            }
+            mem.insert("lm_head.weight.i8r.w".into(), hw);
+            mem.insert("lm_head.weight.i8r.ws".into(), f32_bytes(&hs));
+            if let Some(sg) = hsg {
+                mem.insert("signs.head.in".into(), f32_bytes(&sg));
+            }
+        }
+        Ok((
+            Self {
+                pack: exl3.dir().to_path_buf(),
+                recs: HashMap::new(),
+                mem: Some(mem),
+                source_pack: String::new(),
+                rot: rot.to_string(),
+            },
             total_rec,
         ))
     }

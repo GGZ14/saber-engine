@@ -1690,7 +1690,7 @@ pub struct FnFlags {
     /// IS THE DEFAULT = `macaq` whenever the boot is `--fn-experts tp2` on a pack carrying the MACaQ
     /// tier (the launcher's served pack `qwen38-flashnext-macaq-tp2-trunk8`), `mxfp4` on any other
     /// pack / form; `mxfp4` = the rollback (`FN_EXPERTS_FMT=mxfp4 tools/serve_flashnext.sh`).
-    #[arg(long, default_value = super::xtp2::DEFAULT_FN_EXPERTS_FMT, value_parser = ["auto", "mxfp4", "nvfp4", "macaq", "tqd4", "tqdmix"])]
+    #[arg(long, default_value = super::xtp2::DEFAULT_FN_EXPERTS_FMT, value_parser = ["auto", "mxfp4", "nvfp4", "macaq", "tqd4", "tqdmix", "exl3"])]
     pub fn_experts_fmt: String,
     /// Flash-Next (MACFN5 / MACFN6): the TARGET's shared expert under `--fn-experts-fmt macaq` --
     /// `auto` (THE DEFAULT since MACFN6: `int4` when the MACaQ expert path is selected, `mxfp4`
@@ -3528,6 +3528,36 @@ impl FnFlags {
             }
             return f;
         }
+        // Native EXL3 v2: when `--pack` is an EXL3 safetensors directory without `manifest.json`,
+        // resolve all EXL3-native defaults automatically (zero pack prep).
+        if saber_mem::exl3::is_exl3_source(pack) {
+            f.fn_experts = "tp2".to_string();
+            if f.fn_experts_fmt == "auto" {
+                f.fn_experts_fmt = "exl3".to_string();
+            }
+            if f.fn_trunk == "bf16" {
+                f.fn_trunk = "w8i-hc8-head".to_string();
+            }
+            if f.fn_i8r_rot == "had2048" {
+                f.fn_i8r_rot = "had128".to_string();
+            }
+            if f.fn_ple_fmt.is_none() {
+                f.fn_ple_fmt = Some("exl3".to_string());
+            }
+            if f.fn_draft_pack.is_some() && f.fn_spec == super::df2spec::DEFAULT_FN_SPEC {
+                f.fn_spec = super::df2spec::SPEC_DFLASH2.to_string();
+            }
+            if f.fn_mtp_arg.is_none() {
+                f.fn_mtp = FnMtp::Off;
+            }
+            if f.fn_kv_dtype == "fp8"
+                && f.fn_kv_scales.is_none()
+                && !pack.join(super::kvscale::PACK_FILE).is_file()
+            {
+                f.fn_kv_dtype = "int8".to_string();
+            }
+            return f;
+        }
         if f.fn_experts_fmt == "auto" {
             let has = |file: &str| (0..2u32).all(|r| pack.join(format!("rank{r}/{file}")).exists());
             f.fn_experts_fmt = if f.experts_tp2() && has(super::xtp2::XGeom::MACAQ_FILE) {
@@ -3745,6 +3775,9 @@ impl FnFlags {
         } else if self.fn_experts_fmt == "tqdmix" {
             // FITQ-I2: a FITQ file's routed experts (tag 5, `tools/pack/fitq_import.py`), OPT-IN only
             saber_mem::xtier::XtierFormat::TqdMix
+        } else if self.fn_experts_fmt == "exl3" {
+            // Native EXL3 v2 routed experts (tag 6, zero-repack safetensors)
+            saber_mem::xtier::XtierFormat::Exl3
         } else {
             saber_mem::xtier::XtierFormat::Mxfp4E8m0
         }
@@ -3752,13 +3785,15 @@ impl FnFlags {
 
     /// MACFN5: the shared expert on its MACaQ int4 records (`--fn-macaq-shared int4`, or `auto` --
     /// the default since MACFN6 -- under `--fn-experts-fmt macaq`).
-    /// FITQ-I2: the tqd route family -- pack v2's tag-4 t4 tier or a FITQ import's tag-5 mixed-code tier (the
-    /// same route; the tag-5 boot loads the generic-by-code `tqdmix` objects in place of `tqd4`).
+    /// FITQ-I2: the tqd route family -- pack v2's tag-4 t4 tier, FITQ's tag-5 mixed-code tier,
+    /// or native EXL3's tag-6 trellis tier (all share the tqd4 route and load their own kernels).
     #[must_use]
     pub fn tqd_family(&self) -> bool {
         matches!(
             self.experts_fmt(),
-            saber_mem::xtier::XtierFormat::TqdT4 | saber_mem::xtier::XtierFormat::TqdMix
+            saber_mem::xtier::XtierFormat::TqdT4
+                | saber_mem::xtier::XtierFormat::TqdMix
+                | saber_mem::xtier::XtierFormat::Exl3
         )
     }
 
@@ -3766,8 +3801,11 @@ impl FnFlags {
     pub fn macaq_shared(&self) -> bool {
         match self.fn_macaq_shared.as_str() {
             "int4" => true,
-            // TQD-B: a tqd4 pack's shared expert IS MACFN5's int4 half (pack v1's `experts.shq.xtier`)
-            "auto" => matches!(self.fn_experts_fmt.as_str(), "macaq" | "tqd4" | "tqdmix"),
+            // TQD-B: a tqd4/tqdmix/exl3 pack's shared expert IS MACFN5's int4 half
+            "auto" => matches!(
+                self.fn_experts_fmt.as_str(),
+                "macaq" | "tqd4" | "tqdmix" | "exl3"
+            ),
             _ => false,
         }
     }
@@ -4181,7 +4219,8 @@ pub fn ple_source_kind(f: &FnFlags) -> anyhow::Result<PleSourceKind> {
     match f.fn_ple_fmt.as_deref() {
         None | Some("bf16") => Ok(PleSourceKind::CkptBf16),
         Some("int8row") => Ok(PleSourceKind::FitqInt8Row),
-        Some(x) => anyhow::bail!("--fn-ple-fmt bf16 | int8row, not {x:?}"),
+        Some("exl3") => Ok(PleSourceKind::Exl3NgramTrellis),
+        Some(x) => anyhow::bail!("--fn-ple-fmt bf16 | int8row | exl3, not {x:?}"),
     }
 }
 
@@ -4190,7 +4229,9 @@ pub fn ple_source_kind(f: &FnFlags) -> anyhow::Result<PleSourceKind> {
 #[must_use]
 pub fn ple_cache_rows(f: &FnFlags, idx: &PleIndex) -> u32 {
     let rb = match idx.kind {
-        PleSourceKind::FitqInt8Row | PleSourceKind::FitqPackedRow => idx.row_bytes,
+        PleSourceKind::FitqInt8Row
+        | PleSourceKind::FitqPackedRow
+        | PleSourceKind::Exl3NgramTrellis => idx.row_bytes,
         _ => geo_ple_row_bytes(),
     };
     ((f.xtier.ple_cache_mib << 20) / rb) as u32
@@ -4299,6 +4340,15 @@ pub fn main(
         ms if ms > 0 && f.fn_rank == 0 => {
             if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
                 let (k, line) = super::keepalive::start_drive(&fp, ms)?;
+                println!("{line}");
+                Some(vec![k])
+            } else if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+                let target = if mdir.join("ngram_embedding.safetensors").is_file() {
+                    mdir.join("ngram_embedding.safetensors")
+                } else {
+                    mdir.join("config.json")
+                };
+                let (k, line) = super::keepalive::start_drive(&target, ms)?;
                 println!("{line}");
                 Some(vec![k])
             } else {
@@ -5485,7 +5535,7 @@ pub(super) fn boot_pool_reader(
     x: &XtierFlags,
     rank: usize,
 ) -> anyhow::Result<Option<saber_hsa::NvmeVram>> {
-    if xt.is_fitq() {
+    if xt.is_fitq() || xt.is_exl3() {
         return Ok(None);
     }
     let (try_pool, must) = x.boot_fill_pool();
@@ -6496,6 +6546,7 @@ pub fn plan_boot(
                 saber_mem::xtier::XtierFormat::MacaqI4RowTsh
                     | saber_mem::xtier::XtierFormat::TqdT4
                     | saber_mem::xtier::XtierFormat::TqdMix
+                    | saber_mem::xtier::XtierFormat::Exl3
             ),
         "--fn-macaq-shared int4 needs --fn-experts-fmt macaq (the token int8 row and the MACaQ \
          cells are that route's)"
@@ -6634,7 +6685,7 @@ pub fn plan_boot_at(
         "--fn-arena-borrow on runs in the worker form without the poison arms (they write the \
          whole arena, the lent tail included)"
     );
-    let is_fitq = saber_mem::fitq::is_fitq_source(pack);
+    let is_fitq = saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack);
     let pj = if is_fitq {
         String::new()
     } else {
@@ -6971,6 +7022,7 @@ pub fn plan_boot_at(
             saber_mem::xtier::XtierFormat::MacaqI4RowTsh
                 | saber_mem::xtier::XtierFormat::TqdT4
                 | saber_mem::xtier::XtierFormat::TqdMix
+                | saber_mem::xtier::XtierFormat::Exl3
         ) {
             let b = mq3_region_bytes(f);
             println!(

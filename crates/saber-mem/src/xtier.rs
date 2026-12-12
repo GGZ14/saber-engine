@@ -91,6 +91,16 @@ pub const SUB_NAMES_TQD4: [&str; 6] = [
     "signs",
 ];
 
+/// Sub-record names of an EXL3 v2 routed-expert TP=2 half record (`XtierFormat::Exl3`, tag 6).
+pub const SUB_NAMES_EXL3: [&str; 6] = [
+    "gate_up.trellis",
+    "gate_up.scales",
+    "meta",
+    "down.trellis",
+    "down.scales",
+    "aux",
+];
+
 /// FN144: a tier file's record format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XtierFormat {
@@ -115,6 +125,9 @@ pub enum XtierFormat {
     /// record's streams sit at the sub-record's start and the rest is zero (never read). v2 tag 5. No
     /// engine route yet (the generic-by-code bodies are FITQ-M §4 step 2): every boot refuses it by name.
     TqdMix,
+    /// Native EXL3 v2 routed-expert TP=2 half records (`trellis` + `suh`/`svh`, `mul1`/`mcg`/`3inst`,
+    /// K ∈ 2..=8). v2 tag 6.
+    Exl3,
 }
 
 impl XtierFormat {
@@ -127,6 +140,7 @@ impl XtierFormat {
             XtierFormat::MacaqI4RowTsh => 3,
             XtierFormat::TqdT4 => 4,
             XtierFormat::TqdMix => 5,
+            XtierFormat::Exl3 => 6,
         }
     }
     /// The manifest / log spelling.
@@ -138,6 +152,7 @@ impl XtierFormat {
             XtierFormat::MacaqI4RowTsh => "MACAQ_I4ROW_TSH",
             XtierFormat::TqdT4 => "TQD_T4",
             XtierFormat::TqdMix => "TQD_MIX",
+            XtierFormat::Exl3 => "EXL3",
         }
     }
     /// The format of a v2 tag.
@@ -149,6 +164,7 @@ impl XtierFormat {
             3 => Some(XtierFormat::MacaqI4RowTsh),
             4 => Some(XtierFormat::TqdT4),
             5 => Some(XtierFormat::TqdMix),
+            6 => Some(XtierFormat::Exl3),
             _ => None,
         }
     }
@@ -160,6 +176,7 @@ impl XtierFormat {
             XtierFormat::Nvfp4E4m3G16 => SUB_NAMES_NVFP4,
             XtierFormat::MacaqI4RowTsh => SUB_NAMES_MACAQ,
             XtierFormat::TqdT4 | XtierFormat::TqdMix => SUB_NAMES_TQD4,
+            XtierFormat::Exl3 => SUB_NAMES_EXL3,
         }
     }
     /// `(sub, payload, stride)` of a record of this format.
@@ -171,6 +188,7 @@ impl XtierFormat {
             XtierFormat::MacaqI4RowTsh => record_layout_macaq(hidden, inter),
             XtierFormat::TqdT4 => record_layout_tqd4(hidden, inter),
             XtierFormat::TqdMix => record_layout_tqdmix(hidden, inter),
+            XtierFormat::Exl3 => record_layout_exl3(hidden, inter),
         }
     }
 }
@@ -358,6 +376,7 @@ impl XtierHeader {
                     XtierFormat::MacaqI4RowTsh => "macaq (no engine route yet: MACFN3)",
                     XtierFormat::TqdT4 => "tqd4 (no engine route yet: TQD-B)",
                     XtierFormat::TqdMix => "tqdmix (FITQ-I2: opt-in, --fn-experts-fmt tqdmix)",
+                    XtierFormat::Exl3 => "exl3 (native EXL3 v2, --fn-experts-fmt exl3)",
                 }
             ))
         }
@@ -498,7 +517,9 @@ pub struct XtierFile {
     mode: OpenMode,
     /// Native FITQ container backing (`XtierFile::open_fitq`): zero-repack TP=2 byte-gather.
     fitq: Option<Arc<crate::fitq::FitqFile>>,
-    /// Full expert intermediate size `I` (before TP=2 halving) when `fitq.is_some()`.
+    /// Native EXL3 checkpoint backing (`XtierFile::open_exl3`): zero-repack TP=2 byte-gather.
+    exl3: Option<Arc<crate::exl3::Exl3Ckpt>>,
+    /// Full expert intermediate size `I` (before TP=2 halving) when `fitq.is_some()` or `exl3.is_some()`.
     fitq_inter_full: u32,
 }
 
@@ -556,6 +577,7 @@ impl XtierFile {
             table,
             mode,
             fitq: None,
+            exl3: None,
             fitq_inter_full: 0,
         })
     }
@@ -607,6 +629,60 @@ impl XtierFile {
             table: Vec::new(),
             mode: OpenMode::Buffered,
             fitq: Some(fitq),
+            exl3: None,
+            fitq_inter_full: inter_full,
+        })
+    }
+
+    /// Open a native EXL3 v2 checkpoint directly as a TP=2 `Exl3` (tag-6) expert tier — zero disk
+    /// repacking. Every `read_record` call byte-gathers rank `rank`'s half directly out of `exl3`.
+    pub fn open_exl3(
+        exl3: Arc<crate::exl3::Exl3Ckpt>,
+        rank: u32,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
+        let p = exl3.dir().display().to_string();
+        let cfg_p = exl3.dir().join("config.json");
+        let file = File::open(&cfg_p).map_err(|source| XtierError::Io {
+            path: cfg_p.display().to_string(),
+            source,
+        })?;
+        let ih = inter_full / 2;
+        let (sub, payload, stride) = record_layout_exl3(u64::from(hidden), u64::from(ih));
+        let records = u64::from(layers) * u64::from(experts);
+        let table_bytes = records * 32;
+        let data_off = dio::align_up(XTIER_HEADER + table_bytes);
+        let header = XtierHeader {
+            rank,
+            layers,
+            first_expert: 0,
+            experts,
+            stride,
+            payload,
+            sub,
+            hidden,
+            inter: ih,
+            table_off: XTIER_HEADER,
+            table_bytes,
+            data_off,
+            file_bytes: data_off + records * stride,
+            table_sha256: [0u8; 32],
+            plan_sha256: [0u8; 32],
+            split_parts: 2,
+            split_index: rank,
+            format: XtierFormat::Exl3,
+        };
+        Ok(XtierFile {
+            path: p,
+            file,
+            header,
+            table: Vec::new(),
+            mode: OpenMode::Buffered,
+            fitq: None,
+            exl3: Some(exl3),
             fitq_inter_full: inter_full,
         })
     }
@@ -615,6 +691,12 @@ impl XtierFile {
     #[must_use]
     pub fn is_fitq(&self) -> bool {
         self.fitq.is_some()
+    }
+
+    /// Whether this tier reads directly from a native EXL3 checkpoint (zero-repack mode).
+    #[must_use]
+    pub fn is_exl3(&self) -> bool {
+        self.exl3.is_some()
     }
 
     /// The header.
@@ -681,6 +763,23 @@ impl XtierFile {
                     what: e.to_string(),
                 });
         }
+        if let Some(ex) = &self.exl3 {
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return ex
+                .gather_exl3_into(
+                    layer,
+                    expert,
+                    h.split_index,
+                    h.hidden,
+                    self.fitq_inter_full,
+                    dst,
+                )
+                .map_err(|e| XtierError::Format {
+                    path: self.path.clone(),
+                    what: e.to_string(),
+                });
+        }
         dio::preadv_exact(&self.file, dst, h.record_offset(i)).map_err(|source| XtierError::Io {
             path: self.path.clone(),
             source,
@@ -710,6 +809,27 @@ impl XtierFile {
                 && u32_at(1) == expert
                 && u32_at(2) == h.split_index
                 && (u32_at(3) >> 24) == crate::fitq::TQDMIX_CODES_TAG;
+        }
+        if self.exl3.is_some() {
+            let h = &self.header;
+            let mo = h.sub[2].0 as usize;
+            if bytes.len() < mo + 16 {
+                return false;
+            }
+            let u32_at = |k: usize| {
+                u32::from_le_bytes([
+                    bytes[mo + 4 * k],
+                    bytes[mo + 4 * k + 1],
+                    bytes[mo + 4 * k + 2],
+                    bytes[mo + 4 * k + 3],
+                ])
+            };
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return u32_at(0) == layer
+                && u32_at(1) == expert
+                && (u32_at(2) & 0x7FFF_FFFF) == h.split_index
+                && (u32_at(3) >> 24) == crate::exl3::EXL3_META_TAG;
         }
         match self.table.get(i as usize) {
             Some(want) => {
@@ -852,6 +972,29 @@ pub fn record_layout_tqdmix(hidden: u64, inter: u64) -> ([(u64, u64); 6], u64, u
         hidden * inter * 6 / 8,
         hidden * 2,
         (4 * inter).div_ceil(32) * 4 + hidden.div_ceil(32) * 4 + (2 * inter).div_ceil(32) * 4,
+    ];
+    let mut sub = [(0u64, 0u64); 6];
+    let mut off = 0u64;
+    for (i, &len) in lens.iter().enumerate() {
+        sub[i] = (off, len);
+        off = (off + len).div_ceil(SUB_ALIGN) * SUB_ALIGN;
+    }
+    let payload = sub[5].0 + sub[5].1;
+    let stride = payload.div_ceil(DIO_ALIGN as u64) * DIO_ALIGN as u64;
+    (sub, payload, stride)
+}
+
+/// Fixed-stride layout for [`XtierFormat::Exl3`] (tag 6, sized up to K=6 bpw per projection;
+/// compact VRAM mode packs variable K tightly via [`crate::exl3::Exl3Ckpt::compact_exl3_plan`]).
+#[must_use]
+pub fn record_layout_exl3(hidden: u64, inter: u64) -> ([(u64, u64); 6], u64, u64) {
+    let lens = [
+        2 * inter * hidden * 6 / 8, // gate + up trellis up to 6 bpw
+        hidden * 4,                 // gate.suh [H] + up.suh [H] (f16)
+        32,                         // meta <8I
+        hidden * inter * 6 / 8,     // down trellis up to 6 bpw
+        hidden * 2,                 // down.svh [H] (f16)
+        (inter * 3 + hidden) * 2,   // gate.svh_half + up.svh_half + down.suh_half + down.svh (f16)
     ];
     let mut sub = [(0u64, 0u64); 6];
     let mut off = 0u64;
@@ -1096,10 +1239,10 @@ mod tests {
             .unwrap_err()
             .contains("TQD_MIX"));
         assert!(back.require_format(XtierFormat::TqdMix).is_ok());
-        // control: tag 6 is unknown and refused by name
+        // control: tag 7 is unknown and refused by name (tag 6 is XtierFormat::Exl3)
         let mut bad = b.clone();
-        bad[XTIER_FORMAT_OFF..XTIER_FORMAT_OFF + 4].copy_from_slice(&6u32.to_le_bytes());
-        assert!(XtierHeader::parse("t6", &bad).is_err());
+        bad[XTIER_FORMAT_OFF..XTIER_FORMAT_OFF + 4].copy_from_slice(&7u32.to_le_bytes());
+        assert!(XtierHeader::parse("t7", &bad).is_err());
     }
 
     #[test]

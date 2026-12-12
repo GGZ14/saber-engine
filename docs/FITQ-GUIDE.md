@@ -10,13 +10,16 @@ Use the unified launcher [`tools/serve.sh`](../tools/serve.sh). It auto-detects 
 # List all discovered .fitq models under $SABER_NVME/models
 tools/serve.sh list
 
-# Serve Qwen 4 MoE + auto-discovered FitQ D-Flash 2 drafter (zero repack)
-tools/serve.sh --model /mnt/nvme/models/fitq-qwen4/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake
+# Pull our flagship FITQ v1.0.3 Qwen4-35B-A3B target + anchored D-Flash 2 t6 drafter
+tools/fetch_packs.sh qwen4
 
-# Serve Qwen 4 MoE with explicit drafter and native FitQ Vision Tower
+# Serve Qwen 4 MoE + auto-discovered FitQ D-Flash 2 drafter (zero repack)
+tools/serve_qwen4.sh
+
+# Or launch any .fitq model directly with the unified launcher:
 tools/serve.sh \
-  --model /mnt/nvme/models/fitq-qwen4/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake \
-  --drafter /mnt/nvme/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake \
+  --model /mnt/nvme/models/fitq-qwen4/Qwen4-35B-A3B-FITQ \
+  --drafter /mnt/nvme/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6 \
   --vision lazy
 
 # Serve Dense 27B (Qwen3.8-27B / qwen3_5) directly from .fitq (TP=2 or TP=1)
@@ -46,15 +49,15 @@ Every Saber model plane reads `.fitq` directly in Rust (`crates/saber-mem/src/fi
 
 ---
 
-## Measured Performance (Dual Radeon AI PRO R9700, 2×32 GiB)
+## Measured Performance (Dual Radeon AI PRO R9700, 2×32 GiB, 210 W cap)
 
 Hermetic native `.fitq` boot (zero base pack, zero safetensors, zero disk repack):
-- **Target:** `Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake` (41.15 GiB `.fitq`, 32,196 tensors)
-- **Drafter:** `Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake` (0.49 GiB `.fitq`, zero-requant `plain8`)
-- **Cold boot to serving:** ~37 s (`160 ms` header + signature verification, `0.4 s` 20.48 GiB PLE load, `0.8 s` TP=2 D-Flash 2 load, `10,240/10,240` experts VRAM-resident)
-- **Code generation:** **561.7 tok/s**
-- **512-token Rust generation:** **288.9 tok/s**
-- **8-way concurrent (2,048 tokens):** **821.5 tok/s aggregate** (**102.7 tok/s/user**)
+- **Target:** [`Launch80/Qwen4-35B-A3B-FITQ`](https://huggingface.co/Launch80/Qwen4-35B-A3B-FITQ) (`32.74 GB` on disk, `20.22 GiB` text GPU weights, `0.0147` pooled KL, `95.92%` Top-1 / `99.92%` Top-5 vs BF16)
+- **Drafter:** [`Launch80/Qwen4-35B-A3B-DFlash2-FITQ-t6`](https://huggingface.co/Launch80/Qwen4-35B-A3B-DFlash2-FITQ-t6) (`469 MB` on disk, `0.437 GiB` GPU weights, anchored `t6` D-Flash 2)
+- **Cold boot to serving:** ~46 s (`10,240/10,240` experts VRAM-resident, PLE resident)
+- **Single-stream decode (`b=1`):** **395–445 tok/s** (`10.2–10.5 ms` update p50; math `520 tok/s`, JSON `485 tok/s`, code `441 tok/s`)
+- **8-way concurrent (`c=8`):** **861.9 tok/s aggregate** (**135.0 tok/s** median per-request decode)
+- **Cold-cache prefill:** **12,152 tok/s** (`2k`) · **14,958 tok/s** (`8k`) · **14,831 tok/s** (`16k`) · **14,761 tok/s** (`32k`) · **13,988 tok/s** (`64k`)
 
 ---
 

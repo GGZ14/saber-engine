@@ -165,18 +165,17 @@ __device__ __forceinline__ void rot8_b128(float v[8], signed char *__restrict__ 
       v[e] = up ? o - v[e] : v[e] + o;
     }
   }
-#pragma unroll
-  for (int e = 0; e < 8; ++e) v[e] *= 0.08838834764831845f;
   float a = 0.f;
 #pragma unroll
   for (int e = 0; e < 8; ++e) a = fmaxf(a, fabsf(v[e]));
 #pragma unroll
   for (int d = 1; d < 16; d <<= 1) a = fmaxf(a, dxor(a, d));
-  const float s = a / 127.f;
+  const float s = a * 0.0006959712413253421f;  // a * (1 / (127 * sqrt(128)))
+  const float inv = a > 0.f ? __fdiv_rn(127.f, a) : 0.f;
   unsigned int w0 = 0, w1 = 0;
 #pragma unroll
   for (int e = 0; e < 8; ++e) {
-    float c = s > 0.f ? rintf(v[e] / s) : 0.f;
+    float c = rintf(v[e] * inv);
     c = fminf(fmaxf(c, -127.f), 127.f);
     const unsigned int bb = ((unsigned int)((int)c) & 0xffu) << ((e & 3) * 8);
     if (e < 4) w0 |= bb; else w1 |= bb;

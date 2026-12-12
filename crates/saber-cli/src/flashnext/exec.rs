@@ -219,6 +219,9 @@ pub struct Dims {
     /// shared-only tables, the routed tiles run `tqd4`'s bodies + glue ([`Emitter::moe_experts`]).
     /// False for the MTP layer.
     pub xtq: bool,
+    /// Native EXL3 v2 (`--fn-experts-fmt exl3`, with [`Self::xtq`]): routed gate_up reads raw BF16
+    /// `mx.bi` directly (fusing `had128(bi * suh)` per expert inside `exl3_moe`). False for MTP.
+    pub xexl3: bool,
 }
 
 impl Dims {
@@ -277,6 +280,7 @@ impl Dims {
             xmq: false,
             xmq_sh: false,
             xtq: false,
+            xexl3: false,
         })
     }
     /// FN150: the dims of the NVFP4 expert records (`--fn-experts-fmt nvfp4`).
@@ -310,6 +314,18 @@ impl Dims {
             "--fn-experts-fmt tqd4 rides the MACaQ shared expert's route"
         );
         Dims { xtq: true, ..self }
+    }
+    /// Native EXL3 v2: [`Self::experts_tqd4`] with raw BF16 gate_up input (`mx.bi`).
+    #[must_use]
+    pub fn experts_exl3(self) -> Dims {
+        assert!(
+            self.xtq,
+            "--fn-experts-fmt exl3 rides the tqd4 route"
+        );
+        Dims {
+            xexl3: true,
+            ..self
+        }
     }
     /// FN152: [`Self::experts_nvfp4`] on FN150's route (FN148's plain cells only): the control.
     #[must_use]
@@ -360,6 +376,7 @@ impl Dims {
             xmq: false,
             xmq_sh: false,
             xtq: false,
+            xexl3: false,
             ..self
         }
     }
@@ -4560,7 +4577,11 @@ impl<'d> Emitter<'d> {
                                 Arg::P(o + 2 * dm.conv),
                                 l(zs),
                                 Arg::P(nw),
-                                Arg::P(nrm),
+                                Arg::P(if self.rules.hc.i8r_b128 && self.layer != self.tap_layer {
+                                    0
+                                } else {
+                                    nrm
+                                }),
                                 Arg::P(q8),
                                 Arg::P(s8),
                                 Arg::I(dm.zn as i32),
@@ -5384,7 +5405,11 @@ impl<'d> Emitter<'d> {
                         vec![
                             Arg::P(core),
                             Arg::P(qk),
-                            Arg::P(gated),
+                            Arg::P(if self.layer != self.tap_layer {
+                                0
+                            } else {
+                                gated
+                            }),
                             Arg::P(q8),
                             Arg::P(s8),
                             i(n),
@@ -6939,11 +6964,23 @@ impl<'d> Emitter<'d> {
             // TQD-H (`--fn-tqd4-prefill tqdh`): the tm 4 band's gate_up on the latency-fixed body (byte-equal)
             // TQD-I (`tqdi`): at tm 4 (items <= 64 rows) the 2-n-tile twin (byte-equal)
             let (sym, thr, cols) = match moe::tqd4h_pf_symbol(g) {
-                Some(_) if em.tqd4_pf_i && tm >= 4 => (
-                    moe::TQD4I_GU_SYMBOL.to_string(),
-                    moe::TQD4H_THREADS,
-                    moe::TQD4I_GU_COLS,
-                ),
+                Some(_) if em.tqd4_pf_i && tm >= 4 => {
+                    if em.dims.xexl3 {
+                        (moe::TQD4I_GU_SYMBOL.to_string(), moe::TQD4H_THREADS, 256)
+                    } else if em.d.get(moe::TQD4I_GU_N4_SYMBOL).is_ok() {
+                        (
+                            moe::TQD4I_GU_N4_SYMBOL.to_string(),
+                            moe::TQD4H_THREADS,
+                            moe::TQD4I_GU_N4_COLS,
+                        )
+                    } else {
+                        (
+                            moe::TQD4I_GU_SYMBOL.to_string(),
+                            moe::TQD4H_THREADS,
+                            moe::TQD4I_GU_COLS,
+                        )
+                    }
+                }
                 Some(s) if em.tqd4_pf_h && tm >= 4 => (s.to_string(), moe::TQD4H_THREADS, 16),
                 _ => (moe::tqd4_symbol(g, tm as u32), moe::tqd4_threads(g), 16),
             };
@@ -6969,7 +7006,7 @@ impl<'d> Emitter<'d> {
             self,
             MoeGemm::GateUp,
             row_tok,
-            tq4.xq,
+            if self.dims.xexl3 { mx.bi } else { tq4.xq },
             tq4.xs,
             tq4.xa,
             gu,
@@ -7916,9 +7953,14 @@ impl<'d> Emitter<'d> {
                 self.taps.push((n.to_string(), a_, b_));
             }
         }
+        let back_grid = if self.dims.xexl3 {
+            moe::exl3_back_grid(m as u32, tc as u32)
+        } else {
+            moe::tqd4_back_grid(m as u32, tc as u32)
+        };
         self.run(
             moe::tqd4_back_symbol(far.is_some()),
-            [u64::from(moe::tqd4_back_grid(m as u32, tc as u32)), 1, 1],
+            [u64::from(back_grid), 1, 1],
             u64::from(moe::BackTrain::THREADS),
             args,
             Group::Moe,

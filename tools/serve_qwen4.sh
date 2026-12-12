@@ -39,7 +39,15 @@ IMG=${SABER_IMAGE:-localhost/saber-dev:latest}
 SHARED=${SABER_SHARED:-$HOME/saber-cache}
 NVME=${SABER_NVME:-/mnt/nvme}
 PORT=${PORT:-8080}
-PACK=${PACK:-$NVME/saber-packs/qwen4-35b-macaq-tp2-trunk8}
+if [ -z "${PACK+x}" ]; then
+  if [ -d "$NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ" ]; then
+    PACK="$NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ"
+  elif [ -d "$NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ-SaberOpt" ]; then
+    PACK="$NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ-SaberOpt"
+  else
+    PACK="$NVME/saber-packs/qwen4-35b-macaq-tp2-trunk8"
+  fi
+fi
 FN_TRUNK_SET=${FN_TRUNK+1}
 FN_TRUNK=${FN_TRUNK:-w8-hc8-head}
 FN_KV_SET=${FN_KV+1}
@@ -48,7 +56,9 @@ FN_ELASTIC_KV_MAX=${FN_ELASTIC_KV_MAX:-0.5}
 FN_EXPERTS=${FN_EXPERTS:-tp2}
 FN_SPEC=${FN_SPEC:-auto}
 if [ -z "${FN_DRAFT_PACK+x}" ]; then
-  if [ -d "$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-incoai-FITQ-t6" ]; then
+  if [ -d "$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6" ]; then
+    FN_DRAFT_PACK="$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6"
+  elif [ -d "$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-incoai-FITQ-t6" ]; then
     FN_DRAFT_PACK="$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-incoai-FITQ-t6"
   else
     FN_DRAFT_PACK="$NVME/saber-packs/qwen4-dflash2-incoai-w8"
@@ -99,7 +109,12 @@ is_fitq_src() {
   [ -d "$p" ] && [ ! -f "$p/manifest.json" ] && compgen -G "$p/*.fitq" >/dev/null && return 0
   return 1
 }
-if is_fitq_src "$PACK"; then
+is_exl3_src() {
+  local p="$1"
+  [ -d "$p" ] && [ ! -f "$p/manifest.json" ] && [ -f "$p/config.json" ] && grep -q '"quant_method"[[:space:]]*:[[:space:]]*"exl3"' "$p/config.json" 2>/dev/null && return 0
+  return 1
+}
+if is_fitq_src "$PACK" || is_exl3_src "$PACK"; then
   [ -z "$FN_TRUNK_SET" ] && FN_TRUNK=w8i-hc8-head
   [ -z "$FN_KV_SET" ] && [ ! -f "$PACK/kv_scales.json" ] && FN_KV=int8
   case " ${ARGS[*]:-} " in *" --fn-ple-resident "*) ;; *) ARGS+=(--fn-ple-resident) ;; esac
@@ -162,7 +177,7 @@ if [ -r "$REPO/tools/capture/p2p_mounts.sh" ]; then
   p2p_mounts P2P
 fi
 mkdir -p "$NVME/saber-kv" || { echo "cannot create $NVME/saber-kv" >&2; exit 1; }
-[ -f "$PACK/manifest.json" ] || is_fitq_src "$PACK" || { echo "no pack or .fitq at $PACK (build it: see README \"Qwen4-35B-A3B\"; SABER_NVME=$NVME)" >&2; exit 1; }
+[ -f "$PACK/manifest.json" ] || is_fitq_src "$PACK" || is_exl3_src "$PACK" || { echo "no pack, .fitq, or EXL3 dir at $PACK (download with: tools/fetch_packs.sh qwen4; SABER_NVME=$NVME)" >&2; exit 1; }
 EXTRA_MOUNTS=()
 for _p in "$PACK" "$FN_DRAFT_PACK"; do
   [ -e "$_p" ] || continue

@@ -933,6 +933,7 @@ impl Df2 {
         t8_head: (u64, u64),
         t8_head_sg: Option<(u64, bool)>,
         target_fitq: Option<&std::sync::Arc<saber_mem::fitq::FitqFile>>,
+        target_exl3: Option<&std::sync::Arc<saber_mem::exl3::Exl3Ckpt>>,
         hot_vocab_spec: &str,
         nslots: u64,
     ) -> anyhow::Result<Self> {
@@ -1532,7 +1533,7 @@ impl Df2 {
             let spec = hot_vocab_spec.trim();
             let off = spec.is_empty() || spec == "0" || spec.eq_ignore_ascii_case("off");
             let mut ids_all: Option<Vec<u32>> = None;
-            if !off && t8_head_sg.is_some() && target_fitq.is_some() {
+            if !off && t8_head_sg.is_some() && (target_fitq.is_some() || target_exl3.is_some()) {
                 if let Df2Source::Fitq(fq) = &src {
                     if let Ok(raw) = fq.read_part("hot_vocab", "data") {
                         let v: Vec<u32> = raw
@@ -1568,9 +1569,19 @@ impl Df2 {
                     }
                 }
             }
-            if let (Some(ids), Some(tfq), Some((_, b128))) = (ids_all, target_fitq, t8_head_sg) {
+            if let (Some(ids), Some((_, b128))) = (ids_all, t8_head_sg) {
                 let hk: u32 = if b128 { 128 } else { 2048 };
-                let (qi, sc, _sg, _z) = tfq.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
+                let (qi, sc) = if let Some(tfq) = target_fitq {
+                    let (qi, sc, _sg, _z) =
+                        tfq.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
+                    (qi, sc)
+                } else if let Some(texl) = target_exl3 {
+                    let (qi, sc, _sg) =
+                        texl.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
+                    (qi, sc)
+                } else {
+                    unreachable!()
+                };
                 let my_ids: Vec<u32> = ids.iter().copied().skip(r).step_by(2).collect();
                 let k_loc = my_ids.len();
                 ensure!(k_loc % 128 == 0, "hot_vocab k_loc {k_loc} % 128 != 0");
@@ -3957,6 +3968,7 @@ impl<'h> Df2Rank<'h> {
             t8_head,
             t8_head_sg,
             target_fitq,
+            recs.exl3(),
             hot_vocab_spec,
             slots as u64,
         )?;

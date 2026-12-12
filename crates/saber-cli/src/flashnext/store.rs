@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure, Context};
 use saber_kernels::manifest::sha256_hex;
+use saber_mem::exl3::Exl3Ckpt;
 use saber_mem::fitq::{bf16_bytes_to_f32_bytes, FitqFile};
 use serde_json::Value;
 
@@ -145,6 +146,8 @@ pub struct PackRecs {
     emb_i8: EmbI8,
     /// Native FITQ container (Option A zero-repack direct boot).
     fitq: Option<Arc<FitqFile>>,
+    /// Native EXL3 v2 checkpoint directory (zero-repack direct boot).
+    exl3: Option<Arc<Exl3Ckpt>>,
 }
 
 /// FITQ-I4: the int8row embedding table (its `Debug` prints the size, never the bytes).
@@ -242,6 +245,7 @@ impl PackRecs {
             emb_ram: EmbRam::default(),
             emb_i8: EmbI8::default(),
             fitq: None,
+            exl3: None,
         })
     }
 
@@ -255,6 +259,21 @@ impl PackRecs {
             emb_ram: EmbRam::default(),
             emb_i8: EmbI8::default(),
             fitq: Some(fitq),
+            exl3: None,
+        }
+    }
+
+    /// Open a native EXL3 v2 checkpoint directory directly as a zero-repack weight store.
+    pub fn open_exl3(exl3: Arc<Exl3Ckpt>, model_dir: &Path) -> PackRecs {
+        PackRecs {
+            dir: model_dir.to_path_buf(),
+            ckpt_dir: model_dir.to_path_buf(),
+            ranks: [HashMap::new(), HashMap::new()],
+            shared: HashMap::new(),
+            emb_ram: EmbRam::default(),
+            emb_i8: EmbI8::default(),
+            fitq: None,
+            exl3: Some(exl3),
         }
     }
 
@@ -262,6 +281,12 @@ impl PackRecs {
     #[must_use]
     pub fn fitq(&self) -> Option<&Arc<FitqFile>> {
         self.fitq.as_ref()
+    }
+
+    /// The underlying native EXL3 checkpoint, if this store is EXL3-backed.
+    #[must_use]
+    pub fn exl3(&self) -> Option<&Arc<Exl3Ckpt>> {
+        self.exl3.as_ref()
     }
 
     /// Load the `int8row` embedding directly from the opened FITQ container into host RAM.
@@ -305,6 +330,21 @@ impl PackRecs {
             return Ok(t.len() as u64);
         }
         let half = u64::from(EMBED_HALF) * embed_row_bytes();
+        if let Some(exl3) = &self.exl3 {
+            let (t, _) = exl3.read_bf16_bytes("model.language_model.embed_tokens.weight")?;
+            ensure!(
+                t.len() as u64 == 2 * half,
+                "EXL3 native: embed_tokens.weight is {} B != {}",
+                t.len(),
+                2 * half
+            );
+            let n = t.len() as u64;
+            self.emb_ram
+                .0
+                .set(t)
+                .map_err(|_| anyhow::anyhow!("EXL3 native: RAM embedding table set twice"))?;
+            return Ok(n);
+        }
         let mut t = vec![0u8; (2 * half) as usize];
         for r in 0..2u32 {
             let (f, off, len) = self.extent(r, "model.language_model.embed_tokens.weight")?;
@@ -394,6 +434,9 @@ impl PackRecs {
     pub fn raw(&self, rank: u32, name: &str) -> anyhow::Result<Vec<u8>> {
         if let Some(fq) = &self.fitq {
             return fitq_dense_record(fq, rank, name);
+        }
+        if let Some(exl3) = &self.exl3 {
+            return exl3_dense_record(exl3, rank, name);
         }
         let (rec, home) = self.record(rank, name)?;
         let st = &rec["storage"];
@@ -629,4 +672,87 @@ fn fitq_dense_record(fq: &FitqFile, rank: u32, name: &str) -> anyhow::Result<Vec
         return Ok(fq.read_part(name, "data")?);
     }
     Ok(fq.decode_tensor_bf16(name)?)
+}
+
+/// Native EXL3 v2 dense-record resolver: reads BF16/F16/F32/trellis tensors directly from the
+/// EXL3 checkpoint directory, slicing TP=2 tensors and quantizing HC8 mixers on the fly.
+fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, name: &str) -> anyhow::Result<Vec<u8>> {
+    let r = rank as usize;
+    let g = super::boot_geom();
+
+    // 1. HC8 mixer matrices (`<src>.hc8`): quantize BF16/F16 mixer on the fly (`hc8::quantize`).
+    if let Some(src) = name.strip_suffix(".hc8") {
+        let (raw, shape) = exl3.read_bf16_bytes(src)?;
+        ensure!(
+            shape.len() == 2,
+            "{src}: hc8 expects 2D shape {:?}",
+            shape
+        );
+        return super::hc8::quantize(&raw, shape[0] as usize, shape[1] as usize);
+    }
+
+    // 2. Merged GDN `layer.<L>.gdn.in_proj_ba.w`: concat rank r's half of `in_proj_b` + `in_proj_a`.
+    if let Some(rest) = name.strip_prefix("layer.") {
+        if let Some(ls) = rest.strip_suffix(".gdn.in_proj_ba.w") {
+            let l: u32 = ls.parse().with_context(|| format!("bad layer in {name}"))?;
+            let pre = format!("model.language_model.layers.{l}.linear_attn.");
+            let vh = g.gdn_v_heads as usize;
+            let hh = vh / 2;
+            let row_bytes = g.hidden as usize * 2;
+            let mut out = Vec::with_capacity(2 * hh * row_bytes);
+            for suf in ["in_proj_b.weight", "in_proj_a.weight"] {
+                let (raw, _) = exl3.read_bf16_bytes(&format!("{pre}{suf}"))?;
+                ensure!(raw.len() == vh * row_bytes, "{pre}{suf}: {} B", raw.len());
+                out.extend_from_slice(&raw[r * hh * row_bytes..(r + 1) * hh * row_bytes]);
+            }
+            return Ok(out);
+        }
+    }
+
+    // 3. GDN `linear_attn.conv1d.weight`: TP=2 slice of Q, K, V channel ranges.
+    if name.ends_with(".linear_attn.conv1d.weight") {
+        let (raw, _) = exl3.read_bf16_bytes(name)?;
+        let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
+        let vd = (g.gdn_v_heads * g.gdn_v_dim) as usize;
+        let ck = g.gdn_conv_kernel as usize;
+        let elem = ck * 2;
+        ensure!(
+            raw.len() == (2 * kd + vd) * elem,
+            "{name}: {} B != {} * {elem}",
+            raw.len(),
+            2 * kd + vd
+        );
+        let hkd = kd / 2;
+        let hvd = vd / 2;
+        let mut out = Vec::with_capacity((kd + hvd) * elem);
+        out.extend_from_slice(&raw[(r * hkd) * elem..((r + 1) * hkd) * elem]);
+        out.extend_from_slice(&raw[(kd + r * hkd) * elem..(kd + (r + 1) * hkd) * elem]);
+        out.extend_from_slice(&raw[(2 * kd + r * hvd) * elem..(2 * kd + (r + 1) * hvd) * elem]);
+        return Ok(out);
+    }
+
+    // 4. GDN `linear_attn.A_log` and `dt_bias`: TP=2 half widened to F32.
+    if name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias") {
+        let (vals, _) = exl3.read_f32(name)?;
+        let vh = g.gdn_v_heads as usize;
+        let hh = vh / 2;
+        ensure!(vals.len() == vh, "{name}: {} elems != {vh}", vals.len());
+        let mut out = Vec::with_capacity(hh * 4);
+        for &v in &vals[r * hh..(r + 1) * hh] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        return Ok(out);
+    }
+
+    // 5. Token embedding half (`embed_tokens.weight`) when requested by rank.
+    if name == "model.language_model.embed_tokens.weight" {
+        let (raw, _) = exl3.read_bf16_bytes(name)?;
+        let half = (EMBED_HALF as usize) * (embed_row_bytes() as usize);
+        ensure!(raw.len() == 2 * half, "{name}: {} B != {}", raw.len(), 2 * half);
+        return Ok(raw[r * half..(r + 1) * half].to_vec());
+    }
+
+    // 6. All other replicated dense tensors (norms, routers, HC inject/norm, indexer, PLE dense).
+    let (raw, _) = exl3.read_bf16_bytes(name)?;
+    Ok(raw)
 }

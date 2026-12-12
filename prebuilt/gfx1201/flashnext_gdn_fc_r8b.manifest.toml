@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_gdn_fc_r8b.hip"
 source_sha256 = "fa2e90fe097c7a139e441fe1a49e1775235b7c64cd60eda409b60f6b2562e3d6"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "50ac8d9d04cb75f96b19d4c7057ee444e47b36b431e681886a7e8eaab7549a33"
+build_hash = "5f7dc7c9b7238a68cdaaf291d0682dc9f395874760b21d7c386ce07c61092250"
 hsaco = "flashnext_gdn_fc_r8b.hsaco"
-hsaco_sha256 = "eb69994ccabd13dc79dbd77531c270bc19c3c65952085dbd554ff8cc4254dc32"
+hsaco_sha256 = "b687335c64bfc94c4e0fa0295665f88a7e3c5cec48a737f8bb9b47901230f3e7"
 
 [[kernel]]
 name = "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1"

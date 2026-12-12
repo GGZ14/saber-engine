@@ -160,7 +160,7 @@ pub fn dequant_bf16(rec: &[u8], n: usize, k: usize) -> anyhow::Result<Vec<u8>> {
 /// The bytes of `shared/hc8.pack` (the ledger's added class under `--fn-trunk w8-hc8[-head]`).
 /// For a native FITQ container (no on-disk `shared/hc8.json`), derives exact bytes from boot_geom.
 pub fn shared_bytes(pack: &Path) -> anyhow::Result<u64> {
-    if saber_mem::fitq::is_fitq_source(pack) {
+    if saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack) {
         return Ok(shared_bytes_geom());
     }
     let p = pack.join(format!("shared/{STEM}.json"));
@@ -207,7 +207,7 @@ pub fn dropped_bf16_geom() -> u64 {
 /// The bf16 target mixing matrices' bytes in `shared/dense.json` (class [`BF16_CLASS`]) -- NOT
 /// uploaded under `--fn-trunk w8-hc8[-head]`.
 pub fn dropped_bf16(pack: &Path) -> anyhow::Result<u64> {
-    if saber_mem::fitq::is_fitq_source(pack) {
+    if saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack) {
         return Ok(dropped_bf16_geom());
     }
     let mut tot = 0u64;

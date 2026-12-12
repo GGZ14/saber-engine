@@ -1110,6 +1110,10 @@ pub const TQD4I_DN_EPI_W4N2_THREADS: u32 = 128;
 pub const TQD4I_GU_SYMBOL: &str = "tqd4i_gu_pf_n2_g8";
 /// TQD-I: a [`TQD4I_GU_SYMBOL`] workgroup's output columns (2 n tiles of 16).
 pub const TQD4I_GU_COLS: u64 = 32;
+/// 4-n-tile/WG (64 cols/WG, grid.x = 8) double-buffered BK=8 compile-time-T6 prefill MoE gate_up
+/// in `tqd46_back` (16 KiB LDS = 4 WGs/CU, halves uncoalesced X loads, 100% bit-exact).
+pub const TQD4I_GU_N4_SYMBOL: &str = "tqd4i_gu_pf_n4_g8";
+pub const TQD4I_GU_N4_COLS: u64 = 64;
 /// TQD-H: a [`tqd4h_pf_symbol`] workgroup's threads (8 waves).
 pub const TQD4H_THREADS: u32 = 256;
 
@@ -1126,6 +1130,21 @@ pub const PLUGIN_TQDMIX_BACK: &str = "tqdmix_back";
 pub const PLUGIN_TQD46: &str = "tqd46";
 /// See [`PLUGIN_TQD46`].
 pub const PLUGIN_TQD46_BACK: &str = "tqd46_back";
+/// Native EXL3 v2 routed-expert bodies (`tools/gen_exl3_moe.py`), aliased onto `tqd4` / `tqd4_back`
+/// for `XtierFormat::Exl3` (tag-6) boots.
+pub const PLUGIN_EXL3: &str = "exl3_moe";
+/// See [`PLUGIN_EXL3`].
+pub const PLUGIN_EXL3_BACK: &str = "exl3_moe_back";
+/// Specialized `mul1` mixed-bitrate EXL3 v2 routed-expert bodies (`tools/gen_exl3_moe.py`), loaded
+/// when all routed experts use the `mul1` codebook across arbitrary bitrates.
+pub const PLUGIN_EXL3_MUL1: &str = "exl3_mul1";
+/// See [`PLUGIN_EXL3_MUL1`].
+pub const PLUGIN_EXL3_MUL1_BACK: &str = "exl3_mul1_back";
+/// Specialized `mul1 K=4`-only EXL3 v2 routed-expert bodies (`tools/gen_exl3_moe.py`), loaded in
+/// place of `exl3_moe` / `exl3_moe_back` when all routed experts are `mul1 K=4`.
+pub const PLUGIN_EXL3_K4: &str = "exl3_k4";
+/// See [`PLUGIN_EXL3_K4`].
+pub const PLUGIN_EXL3_K4_BACK: &str = "exl3_k4_back";
 /// Multi-rot_in FITQ expert glue (`crates/saber-kernels/hip/tqd_rot.hip`): `rot_in = 128` wave
 /// silu + `rot_in = 512` exact TP=2 cross-rank Hadamard-512 butterfly.
 pub const PLUGIN_TQD_ROT: &str = "tqd_rot";
@@ -1172,6 +1191,25 @@ pub fn tqd4_back_symbol(far: bool) -> &'static str {
 #[must_use]
 pub const fn tqd4_back_grid(tokens: u32, tiles_cap: u32) -> u32 {
     1 + 2 * tokens + tiles_cap * tqd4_back_gut(tokens) + tiles_cap * 16
+}
+/// Native EXL3 fused back-half gate_up workgroups per tile:
+/// - `T <= 1`: 8 (4 n-tiles/WG, 2 waves/n-tile split-K -> 80 WGs > 64 CUs)
+/// - `2 <= T <= 16`: 4 (8 n-tiles/WG -> keeps `b=1` DFlash-2 & `c=2` at `10.7 ms/step` with parallel shared expert)
+/// - `T > 16`: 2 (16 n-tiles/WG -> halves `had128(bi * suh)` & `gdone` atomics for `c=4`/`c=8`, `840+ agg t/s`)
+#[must_use]
+pub const fn exl3_back_gut(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        8
+    } else if tokens <= 24 {
+        4
+    } else {
+        2
+    }
+}
+/// Native EXL3 1-D grid for [`tqd4_back_symbol`] using [`exl3_back_gut`].
+#[must_use]
+pub const fn exl3_back_grid(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * exl3_back_gut(tokens) + tiles_cap * 16
 }
 
 /// TQD-B: the threads a block of [`tqd4_symbol`]'s body (32 a wave).

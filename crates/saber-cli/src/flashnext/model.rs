@@ -628,8 +628,8 @@ pub fn trunk8_layer(
             .iter()
             .map(|n| format!("{a}{n}.weight"))
             .collect();
-        // Option A native FITQ: read the indexer suffix directly without materializing dropped bf16 qkv_idx.
-        let sfx_bytes = if p.fitq().is_some() {
+        // Option A native FITQ / EXL3: read the indexer suffix directly without materializing dropped bf16 qkv_idx.
+        let sfx_bytes = if p.fitq().is_some() || p.exl3().is_some() {
             if drop {
                 Some(p.raw(rank, &format!("{a}indexer.index_qk_proj.weight"))?)
             } else {

@@ -79,6 +79,17 @@ pub fn pack_model(pack: &Path) -> anyhow::Result<Option<String>> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string));
     }
+    if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+        let cp = mdir.join("config.json");
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&cp).with_context(|| cp.display().to_string())?,
+        )
+        .with_context(|| format!("{}: not JSON", cp.display()))?;
+        return Ok(v
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string));
+    }
     let m = pack.join("manifest.json");
     if !pack.is_dir() || !m.is_file() {
         return Ok(None);
@@ -106,6 +117,14 @@ pub fn is_flashnext_pack(pack: &Path) -> anyhow::Result<bool> {
 /// `qwen4_exp` manifest without one, or `config.json` directly for a native FITQ container.
 pub fn pack_geom(pack: &Path) -> anyhow::Result<QwGeom> {
     if let Some((_fp, mdir)) = saber_mem::fitq::resolve_fitq_target(pack) {
+        let cp = mdir.join("config.json");
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(
+            &std::fs::read_to_string(&cp).with_context(|| cp.display().to_string())?,
+        )
+        .map_err(|e| anyhow::anyhow!("{}: {e}", cp.display()))?;
+        return Ok(QwGeom::from_config(&cfg));
+    }
+    if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
         let cp = mdir.join("config.json");
         let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(
             &std::fs::read_to_string(&cp).with_context(|| cp.display().to_string())?,

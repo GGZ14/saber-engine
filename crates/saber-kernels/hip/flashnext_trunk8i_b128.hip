@@ -20,7 +20,8 @@ extern "C" __global__ __launch_bounds__(256) void fn_gdn_norm_r8b_sig_t256(
 #pragma clang fp contract(fast)
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
-  x += (long)row * N; z += (long)row * zs; out += (long)row * N;
+  x += (long)row * N; z += (long)row * zs;
+  if (out) out += (long)row * N;
   q += (long)row * N; scales += (long)row * (N >> 7);
   const int g = tid;
   float sv[8];
@@ -40,13 +41,16 @@ extern "C" __global__ __launch_bounds__(256) void fn_gdn_norm_r8b_sig_t256(
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const float zz = (float)vz.h[j];
-    const float sgm = 1.f / (1.f + expf(-zz));
+    const float sgm = __builtin_amdgcn_rcpf(1.f + __expf(-zz));
     o.h[j] = (__bf16)(((sv[j] * inv) * (float)vw.h[j]) * sgm);
   }
-  ((uint4 *)out)[g] = o.u4;
-  float v[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) v[j] = (float)o.h[j] * sg[g * 8 + j];
+  if (out) ((uint4 *)out)[g] = o.u4;
+  const float4 sg0 = *reinterpret_cast<const float4 *>(sg + g * 8);
+  const float4 sg1 = *reinterpret_cast<const float4 *>(sg + g * 8 + 4);
+  float v[8] = {
+    (float)o.h[0] * sg0.x, (float)o.h[1] * sg0.y, (float)o.h[2] * sg0.z, (float)o.h[3] * sg0.w,
+    (float)o.h[4] * sg1.x, (float)o.h[5] * sg1.y, (float)o.h[6] * sg1.z, (float)o.h[7] * sg1.w,
+  };
   i8r::rot8_b128(v, q + g * 8, scales + (g >> 4));
 }
 
@@ -62,7 +66,7 @@ extern "C" __global__ __launch_bounds__(256) void fn_attn_gate_r8b_t256(
   const int tid = threadIdx.x;
   core += (long)row * n;
   gate += (long)row * gs;
-  out += (long)row * n;
+  if (out) out += (long)row * n;
   q += (long)row * n;
   scales += (long)row * (n >> 7);
   const int nv = n >> 3;
@@ -77,13 +81,16 @@ extern "C" __global__ __launch_bounds__(256) void fn_attn_gate_r8b_t256(
     vg.u4 = ((const uint4 *)(gate + (long)h * 2 * hd + hd + off))[0];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const float sig = (float)(__bf16)(1.f / (1.f + expf(-(float)vg.h[j])));
+      const float sig = (float)(__bf16)__builtin_amdgcn_rcpf(1.f + __expf(-(float)vg.h[j]));
       o.h[j] = (__bf16)((float)vc.h[j] * sig);
     }
-    ((uint4 *)out)[g] = o.u4;
-    float v[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) v[j] = (float)o.h[j] * sg[g * 8 + j];
+    if (out) ((uint4 *)out)[g] = o.u4;
+    const float4 sg0 = *reinterpret_cast<const float4 *>(sg + g * 8);
+    const float4 sg1 = *reinterpret_cast<const float4 *>(sg + g * 8 + 4);
+    float v[8] = {
+      (float)o.h[0] * sg0.x, (float)o.h[1] * sg0.y, (float)o.h[2] * sg0.z, (float)o.h[3] * sg0.w,
+      (float)o.h[4] * sg1.x, (float)o.h[5] * sg1.y, (float)o.h[6] * sg1.z, (float)o.h[7] * sg1.w,
+    };
     i8r::rot8_b128(v, q + g * 8, scales + (g >> 4));
   }
 }

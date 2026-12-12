@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "tqd46_back"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/tqd46_back.hip"
-source_sha256 = "db703095308b721c763bcfc3be34b65c43c0afd6c0170af8f0cc16ca5a352fe0"
+source_sha256 = "5ebc68496cea4c505ee1c1fa8413a50620b91462779c44bd43054a20ac45b3b3"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "5860091114a175464a5643ac428cdb027a52b83dc303cfbe0400299f7ae1446f"
+build_hash = "2c3edf5e72a335ef1be6987dfebabf9c0dfe5ba5807147b99fae49a4326d21f0"
 hsaco = "tqd46_back.hsaco"
-hsaco_sha256 = "2d4498728f8a96d995f6e6d08705cce20264786d7fa330781cbd714c3e25ae18"
+hsaco_sha256 = "108f514ac5710104982ff586248e881113123c69ec811f192c45ac47921f6626"
 
 [[kernel]]
 name = "tqd4_back_h2_far_tk"
@@ -711,8 +711,8 @@ kernarg_segment_size = 64
 kernarg_segment_align = 8
 group_segment_fixed_size = 17408
 private_segment_fixed_size = 0
-vgpr_count = 184
-sgpr_count = 45
+vgpr_count = 192
+sgpr_count = 42
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -827,6 +827,60 @@ group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 125
 sgpr_count = 62
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
+name = "tqd4i_gu_pf_n4_g8"
+symbol = "tqd4i_gu_pf_n4_g8.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 16384
+private_segment_fixed_size = 0
+vgpr_count = 166
+sgpr_count = 63
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

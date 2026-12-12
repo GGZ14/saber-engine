@@ -150,6 +150,9 @@ pub fn ckpt_of(pack: &Path, flag: Option<&Path>) -> anyhow::Result<(PathBuf, Ckp
     if let Some((_, mdir)) = saber_mem::fitq::resolve_fitq_target(pack) {
         return Ok((mdir, CkptFrom::Recorded));
     }
+    if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+        return Ok((mdir, CkptFrom::Recorded));
+    }
     let env = std::env::var_os("SABER_NVME").map(PathBuf::from);
     resolve_ckpt(pack, &recorded_ckpt(pack)?, flag, env.as_deref())
 }
@@ -158,7 +161,7 @@ pub fn ckpt_of(pack: &Path, flag: Option<&Path>) -> anyhow::Result<(PathBuf, Ckp
 /// is where the manifest recorded it, else the resolved directory.
 #[must_use]
 pub fn ple_root(pack: &Path, ckpt: &Path) -> Option<PathBuf> {
-    if saber_mem::fitq::is_fitq_source(pack) {
+    if saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack) {
         return None;
     }
     match recorded_ckpt(pack) {

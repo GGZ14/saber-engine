@@ -36,6 +36,7 @@
 pub mod device_mover;
 pub mod dio;
 pub mod elastic;
+pub mod exl3;
 pub mod expert_mover;
 pub mod expert_tier;
 pub mod fitq;

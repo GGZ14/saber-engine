@@ -2550,9 +2550,26 @@ fn run_rank(
     } else {
         None
     };
-    let recs = match &fitq_file {
-        Some(fq) => PackRecs::open_fitq(Arc::clone(fq), ckpt),
-        None => PackRecs::open(pack, ckpt)?,
+    let exl3_ckpt = if fitq_file.is_none() {
+        if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+            let t_e3 = Instant::now();
+            let ck = Arc::new(saber_mem::exl3::Exl3Ckpt::open(&mdir)?);
+            println!(
+                "exl3 rank{rank}: native EXL3 v2 checkpoint {} opened in {:.0} ms",
+                mdir.display(),
+                t_e3.elapsed().as_secs_f64() * 1e3
+            );
+            Some(ck)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let recs = match (&fitq_file, &exl3_ckpt) {
+        (Some(fq), _) => PackRecs::open_fitq(Arc::clone(fq), ckpt),
+        (_, Some(ck)) => PackRecs::open_exl3(Arc::clone(ck), ckpt),
+        (None, None) => PackRecs::open(pack, ckpt)?,
     };
     // FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ int8row embedding in host RAM
     if super::run::ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
@@ -2567,10 +2584,9 @@ fn run_rank(
             t.elapsed().as_secs_f64() * 1e3
         );
     }
-    // FN121 (`--fn-ple-prefetch embed`) / QW4-DF2 Phase 2b: keep the token-embedding table in host
-    // RAM so every DFlash2 `draft_b` and decode step gathers embeddings from RAM instead of opening
-    // checkpoint shards per step (skipped if FitQ int8row embedding is already loaded).
-    if (f.ple_form()?.embed || super::df2spec::drafter(f))
+    // FN121 (`--fn-ple-prefetch embed`) / QW4-DF2 Phase 2b / native EXL3: keep the token-embedding
+    // table in host RAM so every DFlash2 `draft_b` and decode step gathers embeddings from RAM.
+    if (f.ple_form()?.embed || super::df2spec::drafter(f) || recs.exl3().is_some())
         && super::run::ple_source_kind(f)? != PleSourceKind::FitqInt8Row
     {
         let t = Instant::now();
@@ -2585,6 +2601,23 @@ fn run_rank(
         && fitq_file
             .as_ref()
             .is_some_and(|fq| fq.routed_codes_subset_t46());
+    let exl3_spec = if f.experts_fmt() == saber_mem::xtier::XtierFormat::Exl3 {
+        exl3_ckpt.as_ref().map_or(
+            super::kern::Exl3KernelSpec::Universal,
+            |ck| {
+                let g = super::boot_geom();
+                if ck.routed_all_mul1_k4(g.layers, g.experts) {
+                    super::kern::Exl3KernelSpec::K4
+                } else if ck.routed_all_mul1(g.layers, g.experts) {
+                    super::kern::Exl3KernelSpec::Mul1
+                } else {
+                    super::kern::Exl3KernelSpec::Universal
+                }
+            },
+        )
+    } else {
+        super::kern::Exl3KernelSpec::Universal
+    };
     if t46 {
         decls.overlay_manifest(
             prebuilt,
@@ -2594,15 +2627,39 @@ fn run_rank(
         println!(
             "fitq rank{rank}: all routed experts in {{t4, t6}} -- loading specialized tqd46 / tqd46_back kernels (106 VGPR, occ-12, w4n2 down-epi)"
         );
+    } else if f.experts_fmt() == saber_mem::xtier::XtierFormat::Exl3 {
+        let (front, back, desc) = match exl3_spec {
+            super::kern::Exl3KernelSpec::K4 => (
+                saber_kernels::moe::PLUGIN_EXL3_K4,
+                saber_kernels::moe::PLUGIN_EXL3_K4_BACK,
+                "all routed experts mul1 K=4 -- loading specialized exl3_k4 / exl3_k4_back (106 VGPR occ-12, GUT=2, RSRC, 256-col grid=2 prefill, w4n2 down-epi)",
+            ),
+            super::kern::Exl3KernelSpec::Mul1 => (
+                saber_kernels::moe::PLUGIN_EXL3_MUL1,
+                saber_kernels::moe::PLUGIN_EXL3_MUL1_BACK,
+                "all routed experts mul1 (mixed bitrate) -- loading specialized exl3_mul1 / exl3_mul1_back (107 VGPR occ-12, GUT=2, 256-col grid=2 prefill, w4n2 down-epi)",
+            ),
+            super::kern::Exl3KernelSpec::Universal => (
+                saber_kernels::moe::PLUGIN_EXL3,
+                saber_kernels::moe::PLUGIN_EXL3_BACK,
+                "loading universal EXL3 v2 MoE kernels (exl3_moe / exl3_moe_back: mul1/mcg/3inst + fused had128 + fused P2P AR)",
+            ),
+        };
+        decls.overlay_manifest(prebuilt, front, saber_kernels::moe::PLUGIN_TQD4)?;
+        decls.overlay_manifest(prebuilt, back, saber_kernels::moe::PLUGIN_TQD4_BACK)?;
+        println!("exl3 rank{rank}: {desc}");
     }
     let lc = LoadCounters::new();
     let ps = PluginSet::load_named(
         hip,
         prebuilt,
-        &super::kern::plugins_fmt_t46(f.experts_fmt(), t46)?,
+        &super::kern::plugins_fmt_spec(f.experts_fmt(), t46, exl3_spec)?,
         &lc,
     )?;
-    let table = ps.functions_as(hip, super::kern::plugin_aliases_t46(f.experts_fmt(), t46))?;
+    let table = ps.functions_as(
+        hip,
+        super::kern::plugin_aliases_spec(f.experts_fmt(), t46, exl3_spec),
+    )?;
     // FN51: the table covers the pools' context (byte-identical rows below 65,536)
     let cs = rope_table(super::run::rope_pos(super::run::pools_ctx(f, prompts)));
     let mut dev = RankDev::new(hip, rank, dr.sizes, &cs)?;
@@ -2733,7 +2790,7 @@ fn run_rank(
     // kernel path, the HC weight bytes a step (every mix reads its down + up once a step)
     if f.hc8() {
         let pk = recs.dir.as_path();
-        let (b8, b16) = if recs.fitq().is_some() {
+        let (b8, b16) = if recs.fitq().is_some() || recs.exl3().is_some() {
             (
                 super::hc8::shared_bytes_geom(),
                 super::hc8::dropped_bf16_geom(),
@@ -2789,6 +2846,17 @@ fn run_rank(
                 let (ov, zr, tot) = super::trunk8i::Overlay::from_fitq(fq, rank, &f.fn_i8r_rot)?;
                 println!(
                     "fni8r rank{rank}: native FITQ trunk8i ({}, {} records, zero-requant {zr}/{tot}) \
+                     built in memory in {:.2} s (zero disk repack)",
+                    ov.rot,
+                    ov.records(),
+                    t_ov.elapsed().as_secs_f64()
+                );
+                Some(ov)
+            } else if let Some(ck) = recs.exl3() {
+                let t_ov = Instant::now();
+                let (ov, tot) = super::trunk8i::Overlay::from_exl3(ck, rank, &f.fn_i8r_rot)?;
+                println!(
+                    "fni8r rank{rank}: native EXL3 trunk8i ({}, {} records, {tot} trellis projections) \
                      built in memory in {:.2} s (zero disk repack)",
                     ov.rot,
                     ov.records(),
@@ -2926,6 +2994,14 @@ fn run_rank(
                 super::xtp2::shared_macaq_halves_from_fitq(fq, &mut owned, hip, &dev.stream, rank)?;
             println!(
                 "fnshq rank{rank}: native FITQ shared expert int4 half {rank} of {nl} layers \
+                 built in memory (tsh=1.0, Had32 Layout-17) in {:.2} s",
+                t.elapsed().as_secs_f64()
+            );
+        } else if let Some(ck) = recs.exl3() {
+            shared =
+                super::xtp2::shared_macaq_halves_from_exl3(ck, &mut owned, hip, &dev.stream, rank)?;
+            println!(
+                "fnshq rank{rank}: native EXL3 shared expert int4 half {rank} of {nl} layers \
                  built in memory (tsh=1.0, Had32 Layout-17) in {:.2} s",
                 t.elapsed().as_secs_f64()
             );
@@ -3189,6 +3265,17 @@ fn run_rank(
             g.moe_inter,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?
+    } else if let Some(ck) = recs.exl3() {
+        let g = super::boot_geom();
+        XtierFile::open_exl3(
+            Arc::clone(ck),
+            rank,
+            g.layers,
+            g.experts,
+            g.hidden,
+            g.moe_inter,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?
     } else {
         XtierFile::open(&pack.join(xg.file(rank)), OpenMode::Direct)
             .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -3227,7 +3314,7 @@ fn run_rank(
         tp.band_slots = cap;
         tp.bounce_slots = super::run::FN_MEM_VALVE_BOUNCE;
     }
-    let compact_plan = if t46
+    let compact_plan = if (t46 || recs.exl3().is_some())
         && tp.vram_slots >= h.layers * h.experts
         && tp.ram_slots == 0
         && !valve
@@ -3238,6 +3325,12 @@ fn run_rank(
                 fq.compact_tqdmix_plan(h.layers, h.experts, h.hidden, g.moe_inter)
                     .map_err(|e| anyhow::anyhow!("{e}"))?,
             )
+        } else if let Some(ck) = recs.exl3() {
+            let g = super::boot_geom();
+            Some(
+                ck.compact_exl3_plan(h.layers, h.experts, h.hidden, g.moe_inter)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            )
         } else {
             None
         }
@@ -3246,8 +3339,13 @@ fn run_rank(
     };
     let q = if let Some((_, cbytes)) = compact_plan.as_ref() {
         let padded = h.stride * u64::from(tp.vram_slots.max(1));
+        let (tag, kind) = if f.experts_fmt() == saber_mem::xtier::XtierFormat::Exl3 {
+            ("exl3", "EXL3")
+        } else {
+            ("fitq", "{t4,t6}")
+        };
         println!(
-            "fitq rank{rank}: compact {{t4,t6}} VRAM slab {:.2} GiB (vs {:.2} GiB padded; reclaimed {:.2} GiB/rank)",
+            "{tag} rank{rank}: compact {kind} VRAM slab {:.2} GiB (vs {:.2} GiB padded; reclaimed {:.2} GiB/rank)",
             *cbytes as f64 / 1_073_741_824.0,
             padded as f64 / 1_073_741_824.0,
             padded.saturating_sub(*cbytes) as f64 / 1_073_741_824.0,
@@ -3587,48 +3685,86 @@ fn run_rank(
         _ => super::run::WarmFill::Host,
     };
     let (v, ram, bad) = if let Some((entries, _)) = compact_plan.as_ref() {
-        let fq = recs
-            .fitq()
-            .ok_or_else(|| anyhow::anyhow!("compact_plan requires native FITQ"))?;
+        let fq_opt = recs.fitq();
+        let exl3_opt = recs.exl3();
+        ensure!(
+            fq_opt.is_some() || exl3_opt.is_some(),
+            "compact_plan requires native FITQ or EXL3"
+        );
         let g = super::boot_geom();
         let nrec = entries.len();
-        let batch = 64usize;
+        let batch = 32usize;
         let max_rec = h.stride as usize;
+        let half_cap = batch * max_rec;
         let st_stream = &tier.mover.queue().stream;
         let mut cursor_idx = 0usize;
+        let mut bi = 0usize;
+        let mut prev_inflight = false;
         let t_w = Instant::now();
         while cursor_idx < nrec {
             let end = (cursor_idx + batch).min(nrec);
             let count = end - cursor_idx;
+            let buf_base = (bi & 1) * half_cap;
+            let voff0 = entries[cursor_idx].0;
+            let mut rel_offs = Vec::with_capacity(count);
+            let mut batch_bytes = 0usize;
+            let mut contiguous = true;
+            for j in 0..count {
+                let (voff, _, rlen) = entries[cursor_idx + j];
+                if voff != voff0 + batch_bytes as u64 {
+                    contiguous = false;
+                }
+                rel_offs.push(batch_bytes);
+                batch_bytes += rlen as usize;
+            }
             {
-                let sb = stage.as_mut_slice();
+                let sb = &mut stage.as_mut_slice()[buf_base..buf_base + batch_bytes];
                 let nthreads = 16usize.min(count).max(1);
                 let per_t = count.div_ceil(nthreads);
                 let errs: Vec<Result<(), String>> = std::thread::scope(|s| {
                     let mut hs = Vec::new();
-                    for (ti, chunk_buf) in sb[..count * max_rec]
-                        .chunks_mut(per_t * max_rec)
-                        .enumerate()
-                    {
+                    let mut rest = sb;
+                    for ti in 0..nthreads {
                         let lo = ti * per_t;
                         let hi = (lo + per_t).min(count);
+                        if lo >= hi {
+                            break;
+                        }
+                        let chunk_start = rel_offs[lo];
+                        let chunk_end = if hi < count { rel_offs[hi] } else { batch_bytes };
+                        let (chunk_buf, next_rest) = rest.split_at_mut(chunk_end - chunk_start);
+                        rest = next_rest;
+                        let rel_ref = &rel_offs[lo..hi];
                         hs.push(s.spawn(move || -> Result<(), String> {
-                            for j in lo..hi {
+                            for (k, j) in (lo..hi).enumerate() {
                                 let idx = cursor_idx + j;
                                 let l = (idx as u32) / h.experts;
                                 let e = (idx as u32) % h.experts;
                                 let (_, sub, rlen) = &entries[idx];
-                                let off = (j - lo) * max_rec;
-                                fq.gather_tqdmix_compact_into(
-                                    l,
-                                    e,
-                                    rank,
-                                    h.hidden,
-                                    g.moe_inter,
-                                    sub,
-                                    &mut chunk_buf[off..off + *rlen as usize],
-                                )
-                                .map_err(|err| format!("{err}"))?;
+                                let off = rel_ref[k] - chunk_start;
+                                if let Some(fq) = fq_opt {
+                                    fq.gather_tqdmix_compact_into(
+                                        l,
+                                        e,
+                                        rank,
+                                        h.hidden,
+                                        g.moe_inter,
+                                        sub,
+                                        &mut chunk_buf[off..off + *rlen as usize],
+                                    )
+                                    .map_err(|err| format!("{err}"))?;
+                                } else if let Some(ck) = exl3_opt {
+                                    ck.gather_exl3_compact_into(
+                                        l,
+                                        e,
+                                        rank,
+                                        h.hidden,
+                                        g.moe_inter,
+                                        sub,
+                                        &mut chunk_buf[off..off + *rlen as usize],
+                                    )
+                                    .map_err(|err| format!("{err}"))?;
+                                }
                             }
                             Ok(())
                         }));
@@ -3639,23 +3775,44 @@ fn run_rank(
                     r.map_err(|e| anyhow::anyhow!("compact warm: {e}"))?;
                 }
             }
-            for j in 0..count {
-                let idx = cursor_idx + j;
-                let (voff, _, rlen) = entries[idx];
+            // Wait for the previous half's DMA before issuing this half's DMA (CPU gather above
+            // overlapped completely with the previous half's H2D transfer!).
+            if prev_inflight {
+                hip.sync_stream(st_stream)?;
+            }
+            if contiguous {
                 hip.memcpy_h2d_at(
                     &tier.mover.queue().vram,
-                    voff,
+                    voff0,
                     stage
-                        .slice(j * max_rec, rlen as usize)
-                        .context("compact warm stage slice")?,
+                        .slice(buf_base, batch_bytes)
+                        .context("compact warm contiguous stage slice")?,
                     st_stream,
                 )?;
+            } else {
+                for j in 0..count {
+                    let idx = cursor_idx + j;
+                    let (voff, _, rlen) = entries[idx];
+                    hip.memcpy_h2d_at(
+                        &tier.mover.queue().vram,
+                        voff,
+                        stage
+                            .slice(buf_base + rel_offs[j], rlen as usize)
+                            .context("compact warm stage slice")?,
+                        st_stream,
+                    )?;
+                }
             }
-            hip.sync_stream(st_stream)?;
+            prev_inflight = true;
+            bi += 1;
             cursor_idx = end;
         }
+        if prev_inflight {
+            hip.sync_stream(st_stream)?;
+        }
         println!(
-            "fnwarm rank{rank}: compact {{t4,t6}} upload of {nrec} records in {:.2} s",
+            "fnwarm rank{rank}: compact {} upload of {nrec} records in {:.2} s",
+            if exl3_opt.is_some() { "EXL3" } else { "{t4,t6}" },
             t_w.elapsed().as_secs_f64()
         );
         (nrec as u64, 0u64, 0u64)
@@ -3734,6 +3891,15 @@ fn run_rank(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let idx = PleIndex::from_fitq(fq, 128, 16).map_err(|e| anyhow::anyhow!("{e}"))?;
         (ph, idx)
+    } else if let Some(ck) = recs.exl3() {
+        let (mult, vsz, offs) = ck.read_ple_hash_buffers()?;
+        let ph = PleHash::from_buffers(&cfg.ple, cfg.eos_token_id, &mult, &vsz, &offs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let ng_path = ck
+            .ngram_path()
+            .context("EXL3 checkpoint missing ngram_embedding.safetensors")?;
+        let idx = PleIndex::from_exl3(ng_path, 128, 16).map_err(|e| anyhow::anyhow!("{e}"))?;
+        (ph, idx)
     } else {
         let ck = Ckpt::open(ckpt)?;
         let ph = PleHash::from_buffers(
@@ -3763,7 +3929,9 @@ fn run_rank(
     // FN121: the per-batch read log under `--fn-ple-trace`
     ple.set_read_log(f.fn_ple_trace.is_some());
     if f.fn_ple_resident {
-        let (b, t) = ple.make_resident().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (b, t) = ple
+            .make_resident_rank(rank as usize, 2)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         println!(
             "fnpleres rank{rank}: PLE table resident {:.2} GB in {t:.1} s",
             b as f64 / 1e9
@@ -3786,6 +3954,11 @@ fn run_rank(
     // FN150: the NVFP4 records' cells (the boot refuses every piece without an NVFP4 body)
     let dm = if xg.fmt == saber_mem::xtier::XtierFormat::Nvfp4E4m3G16 {
         dm.experts_nvfp4()
+    } else if xg.fmt == saber_mem::xtier::XtierFormat::Exl3 {
+        dm.experts_macaq()
+            .experts_macaq_shared()
+            .experts_tqd4()
+            .experts_exl3()
     } else if matches!(
         xg.fmt,
         saber_mem::xtier::XtierFormat::TqdT4 | saber_mem::xtier::XtierFormat::TqdMix
@@ -4166,14 +4339,21 @@ fn run_rank(
     // every layer from the pack's `rank<r>/experts.tsh` + the token producer's scratch
     let mq3 = if dm.xmq {
         use sha2::Digest;
-        let (tsh, tsh_label) = if recs.fitq().is_some() {
+        let (tsh, tsh_label) = if recs.fitq().is_some() || recs.exl3().is_some() {
             let n = (super::exec::Mq3Region::tsh_bytes() / 4) as usize;
             let mut b = Vec::with_capacity(n * 4);
             let one = 1.0f32.to_le_bytes();
             for _ in 0..n {
                 b.extend_from_slice(&one);
             }
-            (b, "native-fitq(1.0)".to_string())
+            (
+                b,
+                if recs.exl3().is_some() {
+                    "native-exl3(1.0)".to_string()
+                } else {
+                    "native-fitq(1.0)".to_string()
+                },
+            )
         } else {
             let p = pack.join(format!("rank{rank}/{}", super::xtp2::XGeom::MACAQ_TSH_FILE));
             let b = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
@@ -4204,6 +4384,11 @@ fn run_rank(
                 (
                     fq.gather_tqs(super::plan::geo_layers(), dm.h as u32)?,
                     "native-fitq".to_string(),
+                )
+            } else if recs.exl3().is_some() {
+                (
+                    vec![0u8; super::exec::Tqd4Region::tqs_bytes() as usize],
+                    "native-exl3(per-expert-suh)".to_string(),
                 )
             } else {
                 let p = pack.join(format!("rank{rank}/{}", super::xtp2::XGeom::TQD4_TQS_FILE));

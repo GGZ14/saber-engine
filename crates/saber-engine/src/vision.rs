@@ -32,6 +32,7 @@ use saber_exec::vision::{VisionExecutor, VISION_PREFIX};
 use saber_hip::{DeviceAddr, DevicePtr, HipThread};
 use saber_kernels::vision::{tower_arena, VisionRules};
 use saber_mem::dio::OpenMode;
+use saber_mem::exl3::Exl3Ckpt;
 use saber_mem::fitq::FitqFile;
 use saber_mem::ledger::{Ledger, Pool};
 use saber_mem::pack::PackReader;
@@ -407,6 +408,126 @@ pub fn boot_vision_in_fitq<'h>(
     let records = addr.len();
     let exec = VisionExecutor::new_in(hip, rules, max_patches, addr, VISION_STAGING_BYTES, areg)
         .map_err(|x| ForwardError::Device(format!("vision fitq: {x}")))?;
+    Ok(VisionTier {
+        exec,
+        records,
+        weight_bytes: span,
+        upload_s: t0.elapsed().as_secs_f64(),
+        _sink: None,
+        _owned: Some(w_buf),
+    })
+}
+
+/// Native EXL3 vision VRAM demand: `(weight_span, tower_arena)` from safetensors headers.
+///
+/// # Errors
+/// Missing `model.visual.*` tensor in the EXL3 checkpoint, or an arena the layout refuses.
+pub fn vision_demand_exl3(
+    exl3: &Exl3Ckpt,
+    rules: &VisionRules,
+    max_patches: u32,
+) -> Result<(u64, u64), ForwardError> {
+    let mut off = 0u64;
+    for name in rules.records() {
+        let len = exl3
+            .bf16_byte_len(&name)
+            .map_err(|e| ForwardError::Device(format!("vision exl3: {e}")))?;
+        off = saber_mem::pack::align_up(off + len);
+    }
+    let a = tower_arena(rules, max_patches)
+        .map_err(|e| ForwardError::Device(format!("vision arena: {e}")))?;
+    Ok((off.max(1), a.bytes.max(1)))
+}
+
+/// Boot the vision tower directly from a native EXL3 checkpoint (reading BF16/F16/trellis
+/// `model.visual.*` tensors in parallel), uploading into `regions.0` when given or a fresh VRAM
+/// buffer, and laying the tower's arena in `regions.1` when given.
+///
+/// # Errors
+/// Missing visual tensors, decode failures, VRAM allocation, H2D copy, or executor setup.
+pub fn boot_vision_in_exl3<'h>(
+    hip: &'h HipThread,
+    exl3: &Exl3Ckpt,
+    max_patches: u32,
+    rules: VisionRules,
+    regions: Option<(std::rc::Rc<DevicePtr>, std::rc::Rc<DevicePtr>)>,
+) -> Result<VisionTier<'h>, ForwardError> {
+    let t0 = std::time::Instant::now();
+    let names = rules.records();
+    let mut offsets: Vec<(String, u64, u64)> = Vec::with_capacity(names.len());
+    let mut span = 0u64;
+    for name in names {
+        let len = exl3
+            .bf16_byte_len(&name)
+            .map_err(|e| ForwardError::Device(format!("vision exl3: {e}")))?;
+        offsets.push((name, span, len));
+        span = saber_mem::pack::align_up(span + len);
+    }
+    let (wreg, areg) = regions.map_or((None, None), |(w, a)| (Some(w), Some(a)));
+    let w_buf = match wreg {
+        Some(w) => {
+            if w.len() < span {
+                return Err(ForwardError::Device(format!(
+                    "vision exl3: lent weight region ({} B) < required ({span} B)",
+                    w.len()
+                )));
+            }
+            w
+        }
+        None => std::rc::Rc::new(
+            hip.malloc(span.max(1))
+                .map_err(|x| ForwardError::Device(format!("vision exl3: malloc {span} B: {x}")))?,
+        ),
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(8)
+        .clamp(1, 16);
+    let chunk = offsets.len().div_ceil(workers);
+    let mut decoded: Vec<Result<Vec<u8>, String>> =
+        (0..offsets.len()).map(|_| Ok(Vec::new())).collect();
+    std::thread::scope(|s| {
+        for (out_chunk, meta_chunk) in decoded.chunks_mut(chunk).zip(offsets.chunks(chunk)) {
+            s.spawn(move || {
+                for (slot, (name, _, len)) in out_chunk.iter_mut().zip(meta_chunk.iter()) {
+                    *slot = exl3
+                        .read_bf16_bytes(name)
+                        .map_err(|e| format!("vision exl3: {e}"))
+                        .and_then(|(b, _)| {
+                            if b.len() as u64 != *len {
+                                Err(format!(
+                                    "vision exl3: `{name}` decoded {} B, expected {len} B",
+                                    b.len()
+                                ))
+                            } else {
+                                Ok(b)
+                            }
+                        });
+                }
+            });
+        }
+    });
+
+    let stream = hip
+        .create_stream(saber_hip::StreamFlags::NonBlocking)
+        .map_err(|x| ForwardError::Device(format!("vision exl3: stream: {x}")))?;
+    let base = w_buf.addr();
+    let mut addr: BTreeMap<String, DeviceAddr> = BTreeMap::new();
+    for ((name, off, _), res) in offsets.into_iter().zip(decoded) {
+        let bytes = res.map_err(ForwardError::Device)?;
+        hip.memcpy_h2d_at_blocking(&w_buf, off, &bytes, &stream)
+            .map_err(|x| ForwardError::Device(format!("vision exl3: H2D `{name}`: {x}")))?;
+        let da = base
+            .offset(off)
+            .ok_or_else(|| ForwardError::Device("vision exl3: device addr overflow".to_owned()))?;
+        addr.insert(name, da);
+    }
+    hip.sync_stream(&stream)
+        .map_err(|x| ForwardError::Device(format!("vision exl3: sync: {x}")))?;
+    let records = addr.len();
+    let exec = VisionExecutor::new_in(hip, rules, max_patches, addr, VISION_STAGING_BYTES, areg)
+        .map_err(|x| ForwardError::Device(format!("vision exl3: {x}")))?;
     Ok(VisionTier {
         exec,
         records,

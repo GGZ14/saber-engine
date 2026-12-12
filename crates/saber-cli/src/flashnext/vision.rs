@@ -143,12 +143,18 @@ pub fn has_vision(pack: &Path) -> bool {
             return fitq.has("model.visual.patch_embed.proj.weight");
         }
     }
+    if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+        if let Ok(exl3) = saber_mem::exl3::Exl3Ckpt::open(&mdir) {
+            return exl3.has("model.visual.patch_embed.proj.weight")
+                || exl3.has_trellis("model.visual.patch_embed.proj");
+        }
+    }
     false
 }
 
 /// Vision rules for `pack`: sets `out_hidden` from `.fitq`'s `merger.linear_fc2.weight` (e.g.
-/// 2,048 on Qwen 4 vs 2,560 on Flash-Next) or `manifest.json` (`vision_out`), falling back to
-/// `VisionRules::flashnext()`.
+/// 2,048 on Qwen 4 vs 2,560 on Flash-Next), EXL3 `config.json`, or `manifest.json` (`vision_out`),
+/// falling back to `VisionRules::flashnext()`.
 fn rules_for(pack: &Path, fitq: Option<&saber_mem::fitq::FitqFile>) -> anyhow::Result<VisionRules> {
     let mut rules = VisionRules::flashnext()?;
     if let Some(fq) = fitq {
@@ -157,6 +163,8 @@ fn rules_for(pack: &Path, fitq: Option<&saber_mem::fitq::FitqFile>) -> anyhow::R
                 rules.model.out_hidden = u32::try_from(out_h)?;
             }
         }
+    } else if saber_mem::exl3::is_exl3_source(pack) {
+        rules.model.out_hidden = super::pack_geom(pack)?.vision_out;
     } else if pack.join("manifest.json").exists() {
         rules.model.out_hidden = super::trunk4::manifest_geom(pack)?.vision_out;
     }
@@ -184,6 +192,13 @@ pub fn demand(pack: &Path, rank: u32, max_patches: u32) -> anyhow::Result<(u64, 
         return saber_engine::vision::vision_demand_fitq(&fq, &rules, max_patches)
             .map_err(|e| anyhow::anyhow!("{e}"));
     }
+    if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+        let exl3 =
+            saber_mem::exl3::Exl3Ckpt::open(&mdir).with_context(|| mdir.display().to_string())?;
+        let rules = rules_for(pack, None)?;
+        return saber_engine::vision::vision_demand_exl3(&exl3, &rules, max_patches)
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
     anyhow::bail!(
         "--fn-vision: {} is missing (and no native .fitq vision tensors found in {})",
         f.display(),
@@ -208,6 +223,13 @@ pub fn region_bytes(pack: &Path, rank: u32, max_patches: u32) -> anyhow::Result<
         let fq = saber_mem::fitq::FitqFile::open(&fp).with_context(|| fp.display().to_string())?;
         let rules = rules_for(pack, Some(&fq))?;
         return saber_engine::vision::vision_demand_fitq(&fq, &rules, max_patches)
+            .map_err(|e| anyhow::anyhow!("{e}"));
+    }
+    if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+        let exl3 =
+            saber_mem::exl3::Exl3Ckpt::open(&mdir).with_context(|| mdir.display().to_string())?;
+        let rules = rules_for(pack, None)?;
+        return saber_engine::vision::vision_demand_exl3(&exl3, &rules, max_patches)
             .map_err(|e| anyhow::anyhow!("{e}"));
     }
     anyhow::bail!(
@@ -565,6 +587,19 @@ impl<'h> FnVision<'h> {
             let tier = saber_engine::vision::boot_vision_in_fitq(
                 hip,
                 &fq,
+                max_patches,
+                rules.clone(),
+                regions,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            (rules, tier)
+        } else if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+            let exl3 = saber_mem::exl3::Exl3Ckpt::open(&mdir)
+                .with_context(|| mdir.display().to_string())?;
+            let rules = rules_for(pack, None)?;
+            let tier = saber_engine::vision::boot_vision_in_exl3(
+                hip,
+                &exl3,
                 max_patches,
                 rules.clone(),
                 regions,

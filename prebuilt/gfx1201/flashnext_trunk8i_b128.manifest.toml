@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_trunk8i_b128"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_trunk8i_b128.hip"
-source_sha256 = "2ef8563e7ed430cffae9db8d17ddacd7da3c29bbf6a7a1f19b581c01ece93377"
+source_sha256 = "69a397045e7b9be17a7c2ec4beb8dab595477e0ce6af631dcae3f891b8e09627"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "bd635bd4a610e4b4501af8ad5b3096d6a0725a0f0b1a30cbbe23c9395d0969ab"
+build_hash = "36d33794339ddc1075ab5301652578f932e39b4139913594eb907889390acfdd"
 hsaco = "flashnext_trunk8i_b128.hsaco"
-hsaco_sha256 = "ca90a9794788f78693324f640d3517d3dd4ff19773df946517dc98e4ffb7811a"
+hsaco_sha256 = "92d600277a81bdb8c82310a918c47d727706aa6e572a78bb469a2497d0aab111"
 
 [[kernel]]
 name = "fn111i_t8_rq8bw8_n64_m16_ldc"
@@ -927,8 +927,8 @@ kernarg_segment_size = 64
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 70
-sgpr_count = 38
+vgpr_count = 41
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -993,8 +993,8 @@ kernarg_segment_size = 72
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 79
-sgpr_count = 22
+vgpr_count = 30
+sgpr_count = 20
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -1065,7 +1065,7 @@ kernarg_segment_size = 44
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 23
+vgpr_count = 31
 sgpr_count = 18
 wavefront_size = 32
 max_flat_workgroup_size = 256
