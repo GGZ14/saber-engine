@@ -160,6 +160,29 @@ pub fn mtp_x4_dims(lw: &LayerW, target: Dims) -> anyhow::Result<Dims> {
     }
 }
 
+/// The form the MLP mix hands the MoE block, read at the dims that block RUNS at: the bf16 MTP
+/// experts take bf16; the MACaQ shared-expert route (`xmq_sh`, and tqd4 on top) takes bf16 and
+/// builds its own int8 row; every other train (the slab4 MTP experts included) reads the Q8 input.
+/// The slab4 MTP layer runs at [`mtp_x4_dims`] (EP: `xmq` / `xmq_sh` false), not at the target's
+/// dims: judged at the target's MACaQ dims it was handed bf16, `mx.q8` / `mx.scale` stayed 0 and
+/// the grouped W4A8 gate_up read address 0 (IllegalAddress on the first drafted request).
+#[must_use]
+pub fn moe_mix_out(lw: &LayerW, target: Dims) -> MixOut {
+    if lw.mtp && !lw.mtp_x4 {
+        return MixOut::Bf16;
+    }
+    let d = if lw.mtp {
+        mtp_x4_dims(lw, target).unwrap_or(target)
+    } else {
+        target
+    };
+    if (d.xtq || d.xmq) && d.xmq_sh {
+        MixOut::Bf16
+    } else {
+        MixOut::Q8
+    }
+}
+
 /// Per-rank dense dimensions (TP=1 or the TP=2 shard).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dims {
@@ -8606,16 +8629,9 @@ pub fn emit_layer(
         }
     } else if tp2 {
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
-        let moe_out_for = |e: &Emitter<'_>, lw: &LayerW| -> MixOut {
-            if (lw.mtp && !lw.mtp_x4) || ((e.dims.xtq || e.dims.xmq) && e.dims.xmq_sh) {
-                MixOut::Bf16
-            } else {
-                MixOut::Q8
-            }
-        };
         let twins = ems.iter().zip(lws.iter()).all(|(e, lw)| {
             e.rules
-                .mix_plan_at(MixMode::Combine, moe_out_for(e, lw), e.rm(m) as u32, m as u32)
+                .mix_plan_at(MixMode::Combine, moe_mix_out(lw, e.dims), e.rm(m) as u32, m as u32)
                 .is_ok_and(|p| has_rp_twin(&e.hc_route(&p.down.symbol)))
         });
         let ch = if rp_form && twins {
@@ -8660,13 +8676,7 @@ pub fn emit_layer(
     for r in 0..n {
         let em = &mut ems[r];
         em.rp_next = att_rp[r];
-        let moe_out = if (lws[r].mtp && !lws[r].mtp_x4)
-            || ((em.dims.xtq || em.dims.xmq) && em.dims.xmq_sh)
-        {
-            MixOut::Bf16
-        } else {
-            MixOut::Q8
-        };
+        let moe_out = moe_mix_out(&lws[r], em.dims);
         let mm = if let Some(sdma) = att_sdma[r] {
             em.mix_sdma(
                 &lws[r].mhc,
@@ -9148,6 +9158,34 @@ mod fn51e_tests {
 #[cfg(test)]
 mod qw4_dims_tests {
     use super::*;
+
+    /// The slab4 MTP layer reads the mix's Q8 input whatever the target's expert form: under the
+    /// default MACaQ shared-expert target the target layers take bf16, the MTP layer must not.
+    #[test]
+    fn slab4_mtp_layer_takes_q8_under_a_macaq_shared_target() {
+        for rank in 0..2 {
+            let target = Dims::new(2, rank)
+                .experts_tp2()
+                .experts_macaq()
+                .experts_macaq_shared();
+            let trunk = super::super::plan::fake_layer(0);
+            assert!(matches!(moe_mix_out(&trunk, target), MixOut::Bf16));
+            let mut mtp = super::super::plan::fake_layer(0);
+            mtp.mtp = true;
+            assert!(
+                matches!(moe_mix_out(&mtp, target), MixOut::Bf16),
+                "bf16 MTP experts"
+            );
+            mtp.mtp_x4 = true;
+            assert!(
+                matches!(moe_mix_out(&mtp, target), MixOut::Q8),
+                "slab4 MTP experts, EP"
+            );
+            let plain = Dims::new(2, rank);
+            assert!(matches!(moe_mix_out(&mtp, plain), MixOut::Q8));
+            assert!(matches!(moe_mix_out(&trunk, plain), MixOut::Q8));
+        }
+    }
 
     /// QW4-WP1: `Dims::new` (now `Dims::of` at Flash-Next's geometry) gives the pre-QW4 constants
     /// field for field; Qwen4-35B-A3B's shard is the plan's (docs/QWEN4-35B.md §3 #2).
