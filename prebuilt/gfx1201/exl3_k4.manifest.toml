@@ -2,9 +2,9 @@ schema_version = 1
 plugin = "exl3_k4"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/exl3_k4.hip"
-source_sha256 = "d79549b7d1c0b709a2e0f8170c830bd8d3377ec4d722ffc2719c8a7fb03eeacf"
+source_sha256 = "9696d669e289b5f1a5b78f045238c71981c8c2e52c9891e881e04e59f5f78ed2"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "d146ceec6e6620a486c7569e6920ab5345a58d1d0ccc3993e2485709514ecf4b"
+build_hash = "267decb9db7299b9dd73cc64fad90a0ca90e7d26f8230ef8f512fb4a2c556920"
 hsaco = "exl3_k4.hsaco"
 hsaco_sha256 = "9a9b0e013026b6594bf99e4d8f95d0bd5ccccf4bd245d0c14b119380abacad25"
 

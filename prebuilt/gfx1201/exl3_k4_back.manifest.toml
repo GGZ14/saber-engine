@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "exl3_k4_back"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/exl3_k4_back.hip"
-source_sha256 = "0b74b3ec17ab7f97a17c634e4743bf3433dfb52f30c0bfd93ed7c6323f359acb"
+source_sha256 = "78a74cf3e63509130a9ee831c872a5de68bed11c10eac3d3a938789a5bcaa49c"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "52d0cc3214a96d89fd44f68a53d71d515775c8a8481340e1a15c619eed8e70b0"
+build_hash = "9a34a32c5afbdc7c8a630530651a14288081668034039310511618d567c82dad"
 hsaco = "exl3_k4_back.hsaco"
-hsaco_sha256 = "6d146fa59389586050963e8fc9c5569e8b6c8a0cd3b7e16eb0f297a5753a85a2"
+hsaco_sha256 = "b5cf86f9bfb01acfaffe1a8e1153adb8b5f5efa4ecb6818516e4edcc472dfe70"
 
 [[kernel]]
 name = "tqd4_back_h2_far_tk"
@@ -709,10 +709,10 @@ name = "tqd4i_dn_pf_epi_w4n2"
 symbol = "tqd4i_dn_pf_epi_w4n2.kd"
 kernarg_segment_size = 64
 kernarg_segment_align = 8
-group_segment_fixed_size = 17408
+group_segment_fixed_size = 8704
 private_segment_fixed_size = 0
-vgpr_count = 250
-sgpr_count = 41
+vgpr_count = 154
+sgpr_count = 27
 wavefront_size = 32
 max_flat_workgroup_size = 128
 

@@ -33,6 +33,28 @@ use saber_hip::IpcMemHandle;
 
 use crate::error::{Error, Result};
 
+/// Whether single-process dual-GPU TP=2 (`SABER_ONE_PROC=1|true|on|yes`) was requested via env.
+///
+/// Shared across Flash-Next (Qwen4), Dense 27B, and Inkling so every engine honors one uniform
+/// single-process switch over [`one_proc_pair`] + direct UVA P2P pointers.
+#[must_use]
+pub fn one_proc_requested() -> bool {
+    std::env::var("SABER_ONE_PROC").is_ok_and(|v| {
+        let s = v.trim();
+        s == "1"
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("on")
+            || s.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Construct a matched in-process `(rank0, rank1)` [`IpcExchange`] pair for single-process TP=2.
+#[must_use]
+pub fn one_proc_pair() -> (Arc<dyn IpcExchange>, Arc<dyn IpcExchange>) {
+    let (a, b) = ThreadPairExchange::pair_unbounded();
+    (Arc::new(a), Arc::new(b))
+}
+
 /// How long a rendezvous waits before deciding the peer is not coming.
 ///
 /// A rendezvous that blocks forever is the same bug as a kernel that spins forever, moved to the

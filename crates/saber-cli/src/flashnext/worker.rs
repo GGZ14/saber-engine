@@ -2457,8 +2457,7 @@ pub fn engine_worker(
     // Single-process dual-GPU TP=2 (`SABER_ONE_PROC=1`): runs both ranks as dedicated threads
     // inside one process over `ThreadPairExchange::pair_unbounded` + direct UVA P2P pointers
     // (no child process, no `/dev/shm` ShmLine, no `hipIpcOpenMemHandle`).
-    let one_proc =
-        tp_size == 2 && rank == 0 && std::env::var("SABER_ONE_PROC").as_deref() == Ok("1");
+    let one_proc = tp_size == 2 && rank == 0 && saber_exec::one_proc_requested();
     if one_proc {
         println!(
             "fnworker: single-process dual-GPU TP=2 enabled (SABER_ONE_PROC=1; ThreadPairExchange + direct UVA P2P + shared PackRecs/PLE stage)"
@@ -2867,6 +2866,20 @@ fn run_rank(
         println!(
             "fitq rank{rank}: all routed experts in {{t4, t6}} -- loading specialized tqd46 / tqd46_back kernels (106 VGPR, occ-12, w4n2 down-epi)"
         );
+    } else if f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix {
+        decls.overlay_manifest(
+            prebuilt,
+            saber_kernels::moe::PLUGIN_TQDMIX,
+            saber_kernels::moe::PLUGIN_TQD4,
+        )?;
+        decls.overlay_manifest(
+            prebuilt,
+            saber_kernels::moe::PLUGIN_TQDMIX_BACK,
+            saber_kernels::moe::PLUGIN_TQD4_BACK,
+        )?;
+        println!(
+            "fitq rank{rank}: mixed-bitrate {{t3..t6}} routed experts -- loading tqdmix / tqdmix_back (n4_g8 + w4n2 down-epi, 4 WGs/CU)"
+        );
     } else if f.experts_fmt() == saber_mem::xtier::XtierFormat::Exl3 {
         let (front, back, desc) = match exl3_spec {
             super::kern::Exl3KernelSpec::K4 => (
@@ -3041,9 +3054,10 @@ fn run_rank(
         calls_mix: 0,
         mix_stood_down: 0,
         sdma_seq: 0,
-        sdma_slot_active: [(0, 0); 2],
+        sdma_slot_active: [(0, 0, false); 2],
         sdma_dirty: false,
         calls_sdma: 0,
+        sp_unshard_seq: 0,
     };
     // ---- weights
     let t_w = Instant::now();
@@ -4211,19 +4225,7 @@ fn run_rank(
     } else {
         super::run::ple_cache_rows(f, &idx)
     };
-    let pool_threads = pick_cpus.as_ref().map_or_else(
-        || {
-            std::thread::available_parallelism()
-                .map(|n| n.get().clamp(1, 6))
-                .unwrap_or(4)
-        },
-        |c| c.len().clamp(1, 6),
-    );
-    let cpu_pool = Arc::new(saber_hip::CpuPool::new(
-        pool_threads,
-        pick_cpus.as_deref(),
-        &format!("saber-cpu-r{rank}"),
-    ));
+    let cpu_pool = saber_hip::CpuPool::for_rank(rank, pick_cpus.as_deref(), 6);
     let mut ple = PleTier::new(idx, OpenMode::Direct, f.xtier.ple_qd_prefill, cache_rows)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     ple.set_cpu_pool(Arc::clone(&cpu_pool));

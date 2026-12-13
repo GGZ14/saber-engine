@@ -7599,9 +7599,10 @@ fn engine_tp2(
         calls_mix: 0,
         mix_stood_down: 0,
         sdma_seq: 0,
-        sdma_slot_active: [(0, 0); 2],
+        sdma_slot_active: [(0, 0, false); 2],
         sdma_dirty: false,
         calls_sdma: 0,
+        sp_unshard_seq: 0,
     };
     let t_w = Instant::now();
     let mut owned = [Owned::new(), Owned::new()];

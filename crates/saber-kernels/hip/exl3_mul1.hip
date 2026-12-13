@@ -30,6 +30,14 @@ __device__ __forceinline__ const void* exl3_uni_ptr(const void* p) {
 }
 #define EXL3_RSRC(p) __builtin_amdgcn_make_buffer_rsrc((void*)exl3_uni_ptr(p), (short)0, 0x7FFFFFF0, 0x31004000)
 
+// LDS-scope workgroup barrier (FN31 law): synchronizes LDS without emitting `s_wait_loadcnt 0`,
+// so in-flight global/buffer weight prefetches stay in flight across the barrier on gfx1201!
+__device__ __forceinline__ void exl3_lds_bar() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 __device__ __forceinline__ u64 exl3_ld64(const u32* p) {
   return *(const u64_a4*)p;
 }

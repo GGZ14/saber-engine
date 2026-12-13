@@ -174,6 +174,21 @@ impl CpuPool {
         Self { inner, workers }
     }
 
+    /// Build a rank-scoped persistent pool capped to `max_threads` (sizing from `cpus` when given,
+    /// otherwise `available_parallelism`), pinned to `cpus` and named `saber-cpu-r{rank}`.
+    pub fn for_rank(rank: u32, cpus: Option<&[usize]>, max_threads: usize) -> Arc<Self> {
+        let cap = max_threads.max(1);
+        let n = cpus.map_or_else(
+            || {
+                thread::available_parallelism()
+                    .map(|p| p.get().clamp(1, cap))
+                    .unwrap_or(4.min(cap))
+            },
+            |c| c.len().clamp(1, cap),
+        );
+        Arc::new(Self::new(n, cpus, &format!("saber-cpu-r{rank}")))
+    }
+
     /// Total concurrency (caller + background workers).
     pub fn threads(&self) -> usize {
         self.inner.n_threads

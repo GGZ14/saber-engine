@@ -1801,7 +1801,8 @@ pub fn main(
         );
     }
     let p2pmem = crate::ledger_law::box_p2pmem_mib();
-    let pair = if f.ink_one_process {
+    let one_proc = f.ink_one_process || saber_exec::one_proc_requested();
+    let pair = if one_proc {
         ensure!(rank == 0, "--ink-one-process is rank 0's form");
         let (a, b) = ThreadPairExchange::pair();
         let p1 = &p;
@@ -1845,8 +1846,8 @@ pub fn main(
     }
     println!(
         "inkworker: {} form, geometry digest {:016x} on both ranks; dry run done in {:.2} s, no card touched",
-        if f.ink_one_process {
-            "one-process (control)"
+        if one_proc {
+            "one-process (SABER_ONE_PROC / control)"
         } else {
             "worker-process"
         },

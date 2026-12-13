@@ -10669,9 +10669,9 @@ impl Worker {
     /// Start rank 1 as an in-process thread (`SABER_ONE_PROC=1`) over `ThreadPairExchange` + direct
     /// UVA P2P, eliminating Dense 27B's 2-5 blocking loopback TCP RTTs per decode step.
     fn spawn_in_process(args: &EngineArgs) -> anyhow::Result<Worker> {
-        let (ex0, ex1) = saber_exec::peer::ThreadPairExchange::pair_unbounded();
-        let leader_exchange = saber_engine::InProcessExchange(std::sync::Arc::new(ex0));
-        let follower_exchange = saber_engine::InProcessExchange(std::sync::Arc::new(ex1));
+        let (ex0, ex1) = saber_exec::one_proc_pair();
+        let leader_exchange = saber_engine::InProcessExchange(ex0);
+        let follower_exchange = saber_engine::InProcessExchange(ex1);
         let mut follower = args.clone();
         follower.rank = 1;
         follower.follower = true;
@@ -10906,7 +10906,7 @@ fn start_tier(args: &EngineArgs) -> anyhow::Result<(EngineArgs, Option<Worker>)>
     };
     leader.follower = false;
     leader.rank = 0;
-    if std::env::var("SABER_ONE_PROC").as_deref() == Ok("1") {
+    if saber_exec::one_proc_requested() {
         let worker = Worker::spawn_in_process(&leader)?;
         return Ok((leader, Some(worker)));
     }

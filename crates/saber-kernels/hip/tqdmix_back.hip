@@ -1673,6 +1673,500 @@ __device__ __forceinline__ void t4i_gu_n2(const unsigned long long* __restrict__
     }
   }
 }
+// 4-wave (128-thread), 2-N-tile/wave, unioned 8,704 B LDS (4 WGs/CU) generic-by-code {t3..t6}
+// prefill down + folded Hadamard-128 epilogue: matches tqd46_back's speed tier for mixed-bitrate FITQ.
+static __device__ __forceinline__ void t4i_epi_l16_srow_mix(
+    const v8i& acc, const int nt, const int h, const int lrow,
+    const float s, const int z, const uint4 sr_pk,
+    unsigned short* __restrict__ L16, const float ku_) {
+#pragma clang fp contract(off)
+  const u32 sr_w[4] = {sr_pk.x, sr_pk.y, sr_pk.z, sr_pk.w};
+  const u32 zu = (u32)z;
+  u32 pk[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    union { u32 u; _Float16 h[2]; } sh = {sr_w[i]};
+    float v0 = (float)(int)(((u32)acc[2 * i] << 8) - zu);
+    v0 = v0 * s; v0 = v0 * ku_; v0 = v0 * (float)sh.h[0];
+    float v1 = (float)(int)(((u32)acc[2 * i + 1] << 8) - zu);
+    v1 = v1 * s; v1 = v1 * ku_; v1 = v1 * (float)sh.h[1];
+    pk[i] = (u32)bf16_rne(v0) | ((u32)bf16_rne(v1) << 16);
+  }
+  *reinterpret_cast<uint4*>(L16 + lrow * T4I_LS + ((16 * nt + 8 * h) & 127)) =
+      make_uint4(pk[0], pk[1], pk[2], pk[3]);
+}
+
+template <int NW>
+static __device__ __forceinline__ void t4i_epi_rows16_hw16_mix(
+    unsigned short* __restrict__ Y, const u32 sig8,
+    const int row0, const int M, const int nb, const unsigned short* __restrict__ s) {
+#pragma clang fp contract(off)
+  const int tid = threadIdx.x, hw_id = tid >> 4, hl = tid & 15;
+  const int n0 = nb * 128 + 8 * hl;
+  u32 sb[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) sb[j] = ((sig8 >> j) & 1u) ? 0x80000000u : 0u;
+  for (int m = hw_id; m < M; m += 2 * NW) {
+    const uint4 r4 = *reinterpret_cast<const uint4*>(s + m * T4I_LS + 8 * hl);
+    const u32 rw[4] = {r4.x, r4.y, r4.z, r4.w};
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      v[2 * j] = bf16f((unsigned short)(rw[j] & 0xFFFFu));
+      v[2 * j + 1] = bf16f((unsigned short)(rw[j] >> 16));
+    }
+    t4b_bfly8(v);
+#pragma unroll
+    for (int k = 1; k < 16; k <<= 1)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) v[j] = t4b_bfly(v[j], hl, k);
+    u32 w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float y0 = __uint_as_float(__float_as_uint(v[2 * j] * INV128) ^ sb[2 * j]);
+      const float y1 = __uint_as_float(__float_as_uint(v[2 * j + 1] * INV128) ^ sb[2 * j + 1]);
+      w[j] = (u32)bf16_rne(y0) | ((u32)bf16_rne(y1) << 16);
+    }
+    *reinterpret_cast<uint4*>(Y + (size_t)(row0 + m) * 2048 + n0) = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
+    const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
+    const int* __restrict__ rows, const signed char* __restrict__ X,
+    const float* __restrict__ sx, const int* __restrict__ sa,
+    unsigned short* __restrict__ Y, const unsigned long long* __restrict__ xdn) {
+  constexpr int K = 256, KT = 16, SX_STR = K + 16;
+  constexpr u32 WOFF = 787712u, SOFF = 1180928u;
+  __shared__ __attribute__((aligned(16))) union {
+    unsigned short L16[32 * T4I_LS];
+    signed char sX[32 * 272];
+  } sh;
+  const int nb = blockIdx.x, item = blockIdx.y;
+  const int slot = tab[3 * item], cnt = tab[3 * item + 1], r0 = tab[3 * item + 2];
+  if (cnt == 0) return;
+  const int tid = threadIdx.x, lane = tid & 31, h = lane >> 4;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int ntt = (cnt + 15) >> 4;
+  const int lr = tid >> 4, lc = (tid & 15) * 16;
+  const int lrow0 = lane & 15, lrow1 = 16 + lrow0;
+
+  // Overlap initial sX (tb = 0) global gather with weight loads & decode.
+  {
+    const bool has1_0 = 1 < ntt;
+    for (int rbase = 0; rbase < (has1_0 ? 32 : 16); rbase += 8) {
+      const int tok_l = rbase + lr;
+      const int src_r = tok_l < cnt ? rows[r0 + tok_l] : 0;
+      *(uint4*)(sh.sX + (rbase + lr) * SX_STR + lc) = *(const uint4*)(X + (size_t)src_r * K + lc);
+    }
+  }
+
+  const int us = __builtin_amdgcn_readfirstlane(slot);
+  const char* rec = (const char*)recs[us];
+  const int nt0 = nb * 8 + wave * 2, nt1 = nt0 + 1;
+  v2i a0[KT], a1[KT];
+  const int cd = mix_code<false>(rec);
+  auto dec_ = [&](auto cdc_) {
+    constexpr int CD = decltype(cdc_)::value;
+    const PlanM<CD> P(lane);
+    const __amdgpu_buffer_rsrc_t ws0 = RSRC(t4b_uni(rec + WOFF + (size_t)nt0 * KT * MixC<CD>::tb));
+    const __amdgpu_buffer_rsrc_t ws1 = RSRC(t4b_uni(rec + WOFF + (size_t)nt1 * KT * MixC<CD>::tb));
+    constexpr int CS_ = 4;
+    for (int j0_ = 0; j0_ < KT; j0_ += CS_) {
+      u32 w[CS_][MixC<CD>::nl];
+#pragma unroll
+      for (int jj_ = 0; jj_ < CS_; jj_++) ldwm<CD>(ws0, (j0_ + jj_) * MixC<CD>::tb, P, w[jj_]);
+#pragma unroll
+      for (int jj_ = 0; jj_ < CS_; jj_++) a0[j0_ + jj_] = fragm<CD>(w[jj_], P);
+    }
+    for (int j0_ = 0; j0_ < KT; j0_ += CS_) {
+      u32 w[CS_][MixC<CD>::nl];
+#pragma unroll
+      for (int jj_ = 0; jj_ < CS_; jj_++) ldwm<CD>(ws1, (j0_ + jj_) * MixC<CD>::tb, P, w[jj_]);
+#pragma unroll
+      for (int jj_ = 0; jj_ < CS_; jj_++) a1[j0_ + jj_] = fragm<CD>(w[jj_], P);
+    }
+  };
+  switch (cd) {
+    case 2: dec_(MixIC<2>{}); break;
+    case 3: dec_(MixIC<3>{}); break;
+    case 4: dec_(MixIC<4>{}); break;
+    case 5: dec_(MixIC<5>{}); break;
+    case 6: dec_(MixIC<6>{}); break;
+    default: __builtin_trap();
+  }
+  const float ku_ = mix_ku<false>(rec);
+  const int c256_i32 = (int)mix_centre(cd);
+  const _Float16* srow = (const _Float16*)(rec + SOFF);
+  const uint4 sr0 = *reinterpret_cast<const uint4*>(srow + 16 * nt0 + 8 * h);
+  const uint4 sr1 = *reinterpret_cast<const uint4*>(srow + 16 * nt1 + 8 * h);
+  const u32* __restrict__ sig = (const u32*)(uintptr_t)xdn[us + 2] + 32;
+  const int n0_sig = nb * 128 + 8 * (tid & 15);
+  const u32 sig8 = (sig[n0_sig >> 5] >> (n0_sig & 31)) & 0xFFu;
+
+  for (int tb = 0; tb < ntt; tb += 2) {
+    const bool has1 = (tb + 1) < ntt;
+    if (tb > 0) {
+      for (int rbase = 0; rbase < (has1 ? 32 : 16); rbase += 8) {
+        const int tok_l = 16 * tb + rbase + lr;
+        const int src_r = tok_l < cnt ? rows[r0 + tok_l] : 0;
+        *(uint4*)(sh.sX + (rbase + lr) * SX_STR + lc) = *(const uint4*)(X + (size_t)src_r * K + lc);
+      }
+    }
+    m3_bar();
+    const signed char* px0 = sh.sX + lrow0 * SX_STR + 8 * h;
+    v8i acc00 = {0, 0, 0, 0, 0, 0, 0, 0}, acc01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (has1) {
+      const signed char* px1 = sh.sX + lrow1 * SX_STR + 8 * h;
+      v8i acc10 = {0, 0, 0, 0, 0, 0, 0, 0}, acc11 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int j = 0; j < KT; j++) {
+        const v2i x0 = *(const v2i*)(px0 + 16 * j);
+        const v2i x1 = *(const v2i*)(px1 + 16 * j);
+        acc00 = mmaq(a0[j], x0, acc00);
+        acc01 = mmaq(a1[j], x0, acc01);
+        acc10 = mmaq(a0[j], x1, acc10);
+        acc11 = mmaq(a1[j], x1, acc11);
+      }
+      m3_bar();
+      const int tok0 = 16 * tb + lrow0, tok1 = 16 * tb + lrow1;
+      if (tok0 < cnt) {
+        const int xrow0 = rows[r0 + tok0];
+        const float s0 = sx[xrow0];
+        const int z0 = c256_i32 * sa[xrow0];
+        t4i_epi_l16_srow_mix(acc00, nt0, h, lrow0, s0, z0, sr0, sh.L16, ku_);
+        t4i_epi_l16_srow_mix(acc01, nt1, h, lrow0, s0, z0, sr1, sh.L16, ku_);
+      }
+      if (tok1 < cnt) {
+        const int xrow1 = rows[r0 + tok1];
+        const float s1 = sx[xrow1];
+        const int z1 = c256_i32 * sa[xrow1];
+        t4i_epi_l16_srow_mix(acc10, nt0, h, lrow1, s1, z1, sr0, sh.L16, ku_);
+        t4i_epi_l16_srow_mix(acc11, nt1, h, lrow1, s1, z1, sr1, sh.L16, ku_);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < KT; j++) {
+        const v2i x0 = *(const v2i*)(px0 + 16 * j);
+        acc00 = mmaq(a0[j], x0, acc00);
+        acc01 = mmaq(a1[j], x0, acc01);
+      }
+      m3_bar();
+      const int tok0 = 16 * tb + lrow0;
+      if (tok0 < cnt) {
+        const int xrow0 = rows[r0 + tok0];
+        const float s0 = sx[xrow0];
+        const int z0 = c256_i32 * sa[xrow0];
+        t4i_epi_l16_srow_mix(acc00, nt0, h, lrow0, s0, z0, sr0, sh.L16, ku_);
+        t4i_epi_l16_srow_mix(acc01, nt1, h, lrow0, s0, z0, sr1, sh.L16, ku_);
+      }
+    }
+    m3_bar();
+    const int mr = cnt - 16 * tb < 32 ? cnt - 16 * tb : 32;
+    t4i_epi_rows16_hw16_mix<4>(Y, sig8, r0 + 16 * tb, mr, nb, sh.L16);
+    if (tb + 2 < ntt) m3_bar();
+  }
+}
+
+// 4-n-tile/WG (64 cols/WG, grid.x = 8) double-buffered BK=8 generic-by-code {t3..t6} prefill MoE
+// gate_up: 16,384 B LDS (4 WGs/CU vs 1 WG/CU in tqd4i_gu_pf_n2_g8!), 2-M-tile weight reuse, uint4 stores.
+template <int CD>
+static __device__ __forceinline__ void t4i_gu_db8_n4_mix_impl(
+    const char* rec, int np, int cnt, int r0,
+    const int* __restrict__ rows, const signed char* __restrict__ X,
+    const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y,
+    v2i (&slab)[2][4][8 * 32]) {
+  constexpr int N = 512, K = 2048, KT = 128, BK = 8, NCH = KT / BK;
+  constexpr int tb = MixC<CD>::tb, NL = MixC<CD>::nl;
+  constexpr long long c256_ = (long long)MixC<CD>::c256;
+  const int lane = threadIdx.x & 31, h = lane >> 4;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const PlanM<CD> P(lane);
+  const __amdgpu_buffer_rsrc_t ws0 = RSRC(t4b_uni(rec + (size_t)(4 * np + 0) * KT * tb));
+  const __amdgpu_buffer_rsrc_t ws1 = RSRC(t4b_uni(rec + (size_t)(4 * np + 1) * KT * tb));
+  const __amdgpu_buffer_rsrc_t ws2 = RSRC(t4b_uni(rec + (size_t)(4 * np + 2) * KT * tb));
+  const __amdgpu_buffer_rsrc_t ws3 = RSRC(t4b_uni(rec + (size_t)(4 * np + 3) * KT * tb));
+  const __amdgpu_buffer_rsrc_t xs = RSRC(X);
+  const float ku_ = mix_ku<true>(rec);
+  const _Float16* srow = (const _Float16*)(rec + 786432u);
+  const int ntt = (cnt + 15) >> 4;
+
+  auto epi_vec = [&](const v8i& acc, int nt, int rr, float s, long long z) {
+    const uint4 sr_pk = *reinterpret_cast<const uint4*>(srow + 16 * nt + 8 * h);
+    const u32 sr_w[4] = {sr_pk.x, sr_pk.y, sr_pk.z, sr_pk.w};
+    u32 pk[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      union { u32 u; _Float16 h[2]; } sh = {sr_w[i]};
+      float v0 = (float)(256ll * (long long)acc[2 * i] - z);
+      v0 = v0 * s; v0 = v0 * ku_; v0 = v0 * (float)sh.h[0];
+      float v1 = (float)(256ll * (long long)acc[2 * i + 1] - z);
+      v1 = v1 * s; v1 = v1 * ku_; v1 = v1 * (float)sh.h[1];
+      pk[i] = (u32)bf16_rne(v0) | ((u32)bf16_rne(v1) << 16);
+    }
+    *reinterpret_cast<uint4*>(Y + (size_t)rr * N + 16 * nt + 8 * h) =
+        make_uint4(pk[0], pk[1], pk[2], pk[3]);
+  };
+
+  if (ntt <= 4) {
+    constexpr int BKH = 4, NCHH = 64 / BKH;
+    const int t0 = wave & 3, kh = wave >> 2;
+    const int tok = 16 * t0 + (lane & 15);
+    const bool live = tok < cnt;
+    const int xoff = (live ? rows[r0 + tok] : 0) * K + 8 * h;
+    v8i a0 = {}, a1 = {}, a2 = {}, a3 = {};
+    u32 cw[4][NL], nw[4][NL];
+    const int kw_off = kh * 64;
+    ldwm<CD>(ws0, (kw_off + t0) * tb, P, cw[0]);
+    ldwm<CD>(ws1, (kw_off + t0) * tb, P, cw[1]);
+    ldwm<CD>(ws2, (kw_off + t0) * tb, P, cw[2]);
+    ldwm<CD>(ws3, (kw_off + t0) * tb, P, cw[3]);
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      slab[0][q][(kh * 4 + t0) * 32 + lane] = fragm<CD>(cw[q], P);
+    m3_bar();
+    for (int ch = 0; ch < NCHH; ++ch) {
+      const int buf = ch & 1;
+      const int kbase = kw_off + ch * BKH;
+      v2i xv[BKH];
+      if (t0 < ntt) {
+#pragma unroll
+        for (int j = 0; j < BKH; ++j)
+          xv[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff, 16 * (kbase + j), 0));
+      }
+      if (ch + 1 < NCHH) {
+        const int nk = kw_off + (ch + 1) * BKH + t0;
+        ldwm<CD>(ws0, nk * tb, P, nw[0]);
+        ldwm<CD>(ws1, nk * tb, P, nw[1]);
+        ldwm<CD>(ws2, nk * tb, P, nw[2]);
+        ldwm<CD>(ws3, nk * tb, P, nw[3]);
+      }
+      if (t0 < ntt) {
+#pragma unroll
+        for (int j = 0; j < BKH; ++j) {
+          a0 = mmaq(slab[buf][0][(kh * 4 + j) * 32 + lane], xv[j], a0);
+          a1 = mmaq(slab[buf][1][(kh * 4 + j) * 32 + lane], xv[j], a1);
+          a2 = mmaq(slab[buf][2][(kh * 4 + j) * 32 + lane], xv[j], a2);
+          a3 = mmaq(slab[buf][3][(kh * 4 + j) * 32 + lane], xv[j], a3);
+        }
+      }
+      if (ch + 1 < NCHH) {
+        const int nbuf = buf ^ 1;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+          slab[nbuf][q][(kh * 4 + t0) * 32 + lane] = fragm<CD>(nw[q], P);
+        m3_bar();
+      }
+    }
+    m3_bar();
+    int* red = reinterpret_cast<int*>(slab);
+    if (kh && t0 < ntt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        red[((t0 * 4 + 0) * 8 + i) * 32 + lane] = a0[i];
+        red[((t0 * 4 + 1) * 8 + i) * 32 + lane] = a1[i];
+        red[((t0 * 4 + 2) * 8 + i) * 32 + lane] = a2[i];
+        red[((t0 * 4 + 3) * 8 + i) * 32 + lane] = a3[i];
+      }
+    }
+    m3_bar();
+    if (!kh && t0 < ntt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        a0[i] += red[((t0 * 4 + 0) * 8 + i) * 32 + lane];
+        a1[i] += red[((t0 * 4 + 1) * 8 + i) * 32 + lane];
+        a2[i] += red[((t0 * 4 + 2) * 8 + i) * 32 + lane];
+        a3[i] += red[((t0 * 4 + 3) * 8 + i) * 32 + lane];
+      }
+      if (live) {
+        const int xr = rows[r0 + tok];
+        const float s = sx[xr];
+        const long long z = c256_ * (long long)sa[xr];
+        epi_vec(a0, 4 * np + 0, r0 + tok, s, z);
+        epi_vec(a1, 4 * np + 1, r0 + tok, s, z);
+        epi_vec(a2, 4 * np + 2, r0 + tok, s, z);
+        epi_vec(a3, 4 * np + 3, r0 + tok, s, z);
+      }
+    }
+    return;
+  }
+
+  for (int tb0 = 0; tb0 < ntt; tb0 += 16) {
+    const bool has2 = (tb0 + 8) < ntt;
+    const int tt0 = tb0 + wave;
+    const int tok0 = 16 * tt0 + (lane & 15);
+    const bool live0 = tok0 < cnt;
+    const int xoff0 = (live0 ? rows[r0 + tok0] : 0) * K + 8 * h;
+    v8i a0 = {}, a1 = {}, a2 = {}, a3 = {};
+    u32 cw[4][NL], nw[4][NL];
+    ldwm<CD>(ws0, wave * tb, P, cw[0]);
+    ldwm<CD>(ws1, wave * tb, P, cw[1]);
+    ldwm<CD>(ws2, wave * tb, P, cw[2]);
+    ldwm<CD>(ws3, wave * tb, P, cw[3]);
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      slab[0][q][wave * 32 + lane] = fragm<CD>(cw[q], P);
+    m3_bar();
+    if (has2) {
+      const int tt1 = tb0 + 8 + wave;
+      const int tok1 = 16 * tt1 + (lane & 15);
+      const bool live1 = tok1 < cnt;
+      const int xoff1 = (live1 ? rows[r0 + tok1] : 0) * K + 8 * h;
+      v8i b0 = {}, b1 = {}, b2 = {}, b3 = {};
+      for (int ch = 0; ch < NCH; ++ch) {
+        const int buf = ch & 1;
+        const int kbase = ch * BK;
+        v2i xv0[4], xv1[4];
+        if (tt0 < ntt) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            xv0[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff0, 16 * (kbase + j), 0));
+        }
+        if (tt1 < ntt) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            xv1[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff1, 16 * (kbase + j), 0));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const v2i w0 = slab[buf][0][j * 32 + lane];
+          const v2i w1 = slab[buf][1][j * 32 + lane];
+          const v2i w2 = slab[buf][2][j * 32 + lane];
+          const v2i w3 = slab[buf][3][j * 32 + lane];
+          if (tt0 < ntt) {
+            a0 = mmaq(w0, xv0[j], a0); a1 = mmaq(w1, xv0[j], a1);
+            a2 = mmaq(w2, xv0[j], a2); a3 = mmaq(w3, xv0[j], a3);
+          }
+          if (tt1 < ntt) {
+            b0 = mmaq(w0, xv1[j], b0); b1 = mmaq(w1, xv1[j], b1);
+            b2 = mmaq(w2, xv1[j], b2); b3 = mmaq(w3, xv1[j], b3);
+          }
+        }
+        if (tt0 < ntt) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            xv0[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff0, 16 * (kbase + 4 + j), 0));
+        }
+        if (tt1 < ntt) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            xv1[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff1, 16 * (kbase + 4 + j), 0));
+        }
+        if (ch + 1 < NCH) {
+          const int nk = (ch + 1) * BK + wave;
+          ldwm<CD>(ws0, nk * tb, P, nw[0]);
+          ldwm<CD>(ws1, nk * tb, P, nw[1]);
+          ldwm<CD>(ws2, nk * tb, P, nw[2]);
+          ldwm<CD>(ws3, nk * tb, P, nw[3]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const v2i w0 = slab[buf][0][(4 + j) * 32 + lane];
+          const v2i w1 = slab[buf][1][(4 + j) * 32 + lane];
+          const v2i w2 = slab[buf][2][(4 + j) * 32 + lane];
+          const v2i w3 = slab[buf][3][(4 + j) * 32 + lane];
+          if (tt0 < ntt) {
+            a0 = mmaq(w0, xv0[j], a0); a1 = mmaq(w1, xv0[j], a1);
+            a2 = mmaq(w2, xv0[j], a2); a3 = mmaq(w3, xv0[j], a3);
+          }
+          if (tt1 < ntt) {
+            b0 = mmaq(w0, xv1[j], b0); b1 = mmaq(w1, xv1[j], b1);
+            b2 = mmaq(w2, xv1[j], b2); b3 = mmaq(w3, xv1[j], b3);
+          }
+        }
+        if (ch + 1 < NCH) {
+          const int nbuf = buf ^ 1;
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            slab[nbuf][q][wave * 32 + lane] = fragm<CD>(nw[q], P);
+          m3_bar();
+        }
+      }
+      if (live0) {
+        const int xr0 = rows[r0 + tok0];
+        const float s0 = sx[xr0];
+        const long long z0 = c256_ * (long long)sa[xr0];
+        epi_vec(a0, 4 * np + 0, r0 + tok0, s0, z0);
+        epi_vec(a1, 4 * np + 1, r0 + tok0, s0, z0);
+        epi_vec(a2, 4 * np + 2, r0 + tok0, s0, z0);
+        epi_vec(a3, 4 * np + 3, r0 + tok0, s0, z0);
+      }
+      if (live1) {
+        const int xr1 = rows[r0 + tok1];
+        const float s1 = sx[xr1];
+        const long long z1 = c256_ * (long long)sa[xr1];
+        epi_vec(b0, 4 * np + 0, r0 + tok1, s1, z1);
+        epi_vec(b1, 4 * np + 1, r0 + tok1, s1, z1);
+        epi_vec(b2, 4 * np + 2, r0 + tok1, s1, z1);
+        epi_vec(b3, 4 * np + 3, r0 + tok1, s1, z1);
+      }
+    } else {
+      for (int ch = 0; ch < NCH; ++ch) {
+        const int buf = ch & 1;
+        const int kbase = ch * BK;
+        v2i xv[BK];
+        if (tt0 < ntt) {
+#pragma unroll
+          for (int j = 0; j < BK; ++j)
+            xv[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff0, 16 * (kbase + j), 0));
+        }
+        if (ch + 1 < NCH) {
+          const int nk = (ch + 1) * BK + wave;
+          ldwm<CD>(ws0, nk * tb, P, nw[0]);
+          ldwm<CD>(ws1, nk * tb, P, nw[1]);
+          ldwm<CD>(ws2, nk * tb, P, nw[2]);
+          ldwm<CD>(ws3, nk * tb, P, nw[3]);
+        }
+        if (tt0 < ntt) {
+#pragma unroll
+          for (int j = 0; j < BK; ++j) {
+            a0 = mmaq(slab[buf][0][j * 32 + lane], xv[j], a0);
+            a1 = mmaq(slab[buf][1][j * 32 + lane], xv[j], a1);
+            a2 = mmaq(slab[buf][2][j * 32 + lane], xv[j], a2);
+            a3 = mmaq(slab[buf][3][j * 32 + lane], xv[j], a3);
+          }
+        }
+        if (ch + 1 < NCH) {
+          const int nbuf = buf ^ 1;
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            slab[nbuf][q][wave * 32 + lane] = fragm<CD>(nw[q], P);
+          m3_bar();
+        }
+      }
+      if (live0) {
+        const int xr0 = rows[r0 + tok0];
+        const float s0 = sx[xr0];
+        const long long z0 = c256_ * (long long)sa[xr0];
+        epi_vec(a0, 4 * np + 0, r0 + tok0, s0, z0);
+        epi_vec(a1, 4 * np + 1, r0 + tok0, s0, z0);
+        epi_vec(a2, 4 * np + 2, r0 + tok0, s0, z0);
+        epi_vec(a3, 4 * np + 3, r0 + tok0, s0, z0);
+      }
+    }
+    if (tb0 + 16 < ntt) m3_bar();
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) void tqd4i_gu_pf_n4_g8(
+    const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
+    const int* __restrict__ rows, const signed char* __restrict__ X,
+    const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  __shared__ v2i slab[2][4][8 * 32];  // 16,384 B LDS (4 WGs/CU!) shared across {t3..t6}
+  const int np = blockIdx.x, item = blockIdx.y;
+  const int slot = tab[3 * item], cnt = tab[3 * item + 1], r0 = tab[3 * item + 2];
+  if (cnt == 0) return;
+  const char* rec = (const char*)recs[__builtin_amdgcn_readfirstlane(slot)];
+  switch (mix_code<true>(rec)) {
+    case 2: t4i_gu_db8_n4_mix_impl<2>(rec, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 3: t4i_gu_db8_n4_mix_impl<3>(rec, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 4: t4i_gu_db8_n4_mix_impl<4>(rec, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 5: t4i_gu_db8_n4_mix_impl<5>(rec, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 6: t4i_gu_db8_n4_mix_impl<6>(rec, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    default: __builtin_trap();
+  }
+}
+
 extern "C" __global__ __launch_bounds__(256) void tqd4i_dn_pf_epi(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y, const unsigned long long* __restrict__ xdn) {
   t4i_dn_pf<2048, 256, 787712u, 1180928u>(recs, tab, rows, X, sx, sa, Y, xdn);
 }

@@ -533,11 +533,16 @@ __device__ __forceinline__ void far_exchange(const int nb, const int T, const __
     if (fa.stamp) fa.stamp[((size_t)(s & 63u) * 21 + nb) * 8 + 3] = far_now();
     if (FMODE != 1) {
       const unsigned long long t0 = far_now();
+      unsigned spins = 0;
       while (far_acq(&fa.mflags[nb]) < s) {
+        __builtin_amdgcn_s_sleep(1);
         // 40 s of the 100 MHz realtime clock: a peer KFD-queue eviction (FN121: > 50 ms served steps)
         // is a WAIT, never a timeout (FN137b h2: a 50 ms bound timed out 19 times on a served boot);
         // the shipped one-shot bounds its spin at SABER_AR_SPIN_MAX polls, the same order
-        if (far_now() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); break; }
+        if ((++spins & 63u) == 0u && far_now() - t0 > 4000000000ull) {
+          atomicAdd(&fa.diag[0], 1u);
+          break;
+        }
       }
     }
     if (FMODE == 2) {   // _chk: the peer is at this call or the next one, never further
@@ -555,6 +560,103 @@ __device__ __forceinline__ void far_exchange(const int nb, const int T, const __
       const int4 pv = ms[k];
       fa.red[k] = far_vadd(o[j], pv);
       if (FMODE == 2) {   // _chk: the landed word must not change after the flag (a late write)
+        __builtin_amdgcn_s_sleep(4);
+        const unsigned *pw = reinterpret_cast<const unsigned *>(&ms[k]);
+        const unsigned w0 = __hip_atomic_load(pw + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const unsigned w1 = __hip_atomic_load(pw + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const unsigned w2 = __hip_atomic_load(pw + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const unsigned w3 = __hip_atomic_load(pw + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (w0 != (unsigned)pv.x || w1 != (unsigned)pv.y || w2 != (unsigned)pv.z || w3 != (unsigned)pv.w)
+          atomicAdd(&fa.diag[2], 1u);
+      }
+    }
+  }
+  if (fa.stamp) {
+    __syncthreads();
+    far_st(fa, s, nb, 5);
+  }
+}
+
+// Fused mx_combine_slice + far_exchange: computes o[j] directly in registers and pushes to peer
+// without writing/reading dead scratch `out` (eliminates 40 global write+read round-trips/step).
+template <int FMODE>
+__device__ __forceinline__ void mx_combine_far(
+    const int nb, const int T, const __bf16 *__restrict__ Y, const float *__restrict__ topk_w,
+    const int *__restrict__ route_pos, const __bf16 *__restrict__ sgate,
+    const int *__restrict__ meta, const FarArgs &fa, const unsigned s) {
+  constexpr int H = 2048, W16 = H / 8;
+  const int sh0 = meta[2];
+  const bool shared = sh0 >= 0 && sgate != nullptr;
+  const int slot = (int)(s & 1u);
+  int4 *ps = fa.peer + (size_t)slot * fa.stride16;
+  const int4 *ms = fa.my + (size_t)slot * fa.stride16;
+  far_st(fa, s, nb, 0);
+  union V { uint4 u; int4 i; __bf16 h[8]; };
+  int4 o[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = threadIdx.x + j * blockDim.x;
+    if (i < T * 16) {
+      const int t = i >> 4, g = nb * 16 + (i & 15);
+      const float sg = shared ? mx_sigmoid((float)sgate[t]) : 0.f;
+      float acc[8];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) acc[e] = 0.f;
+      for (int k = 0; k < MX_TOPK; ++k) {
+        const int p = route_pos[(size_t)t * MX_TOPK + k];
+        if (p < 0) continue;
+        const float w = topk_w[(size_t)t * MX_TOPK + k];
+        V y;
+        y.u = ((const uint4 *)(Y + (size_t)p * H))[g];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = acc[e] + w * (float)y.h[e];
+      }
+      if (shared) {
+        V y;
+        y.u = ((const uint4 *)(Y + (size_t)(sh0 + t) * H))[g];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = acc[e] + sg * (float)y.h[e];
+      }
+      V ov;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) ov.h[e] = (__bf16)acc[e];
+      o[j] = ov.i;
+      ps[t * W16 + g] = o[j];
+    }
+  }
+  far_st(fa, s, nb, 1);
+  asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  __syncthreads();
+  far_st(fa, s, nb, 2);
+  if (threadIdx.x == 0) {
+    far_rel(&fa.pflags[nb], s);
+    if (fa.stamp) fa.stamp[((size_t)(s & 63u) * 21 + nb) * 8 + 3] = far_now();
+    if (FMODE != 1) {
+      const unsigned long long t0 = far_now();
+      unsigned spins = 0;
+      while (far_acq(&fa.mflags[nb]) < s) {
+        __builtin_amdgcn_s_sleep(1);
+        if ((++spins & 63u) == 0u && far_now() - t0 > 4000000000ull) {
+          atomicAdd(&fa.diag[0], 1u);
+          break;
+        }
+      }
+    }
+    if (FMODE == 2) {
+      const unsigned v = far_acq(&fa.mflags[nb]);
+      if (v != s && v != s + 1u) atomicAdd(&fa.diag[1], 1u);
+    }
+  }
+  __syncthreads();
+  far_st(fa, s, nb, 4);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = threadIdx.x + j * blockDim.x;
+    if (i < T * 16) {
+      const int k = (i >> 4) * W16 + nb * 16 + (i & 15);
+      const int4 pv = ms[k];
+      fa.red[k] = far_vadd(o[j], pv);
+      if (FMODE == 2) {
         __builtin_amdgcn_s_sleep(4);
         const unsigned *pw = reinterpret_cast<const unsigned *>(&ms[k]);
         const unsigned w0 = __hip_atomic_load(pw + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -605,6 +707,14 @@ __device__ __forceinline__ const void* exl3_uni_ptr(const void* p) {
   return (const void*)(uintptr_t)(((u64)hi << 32) | (u64)lo);
 }
 #define EXL3_RSRC(p) __builtin_amdgcn_make_buffer_rsrc((void*)exl3_uni_ptr(p), (short)0, 0x7FFFFFF0, 0x31004000)
+
+// LDS-scope workgroup barrier (FN31 law): synchronizes LDS without emitting `s_wait_loadcnt 0`,
+// so in-flight global/buffer weight prefetches stay in flight across the barrier on gfx1201!
+__device__ __forceinline__ void exl3_lds_bar() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
 
 __device__ __forceinline__ u64 exl3_ld64(const u32* p) {
   return *(const u64_a4*)p;
@@ -2221,7 +2331,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
         const int m_cl = tok < my_m ? tok : 0;
         const signed char* px = sh.p128.act + (wave * 16 + m_cl) * ACT_STR + 8 * hh;
         if (tid < cm) s_tok[tid] = rows[r0 + row_base + tid];
-        __syncthreads();
+        exl3_lds_bar();
         v8f acc[16] = {{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
 
 #pragma unroll 1
@@ -2250,7 +2360,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
             }
 #endif
           }
-          __syncthreads();
+          exl3_lds_bar();
 
           const float sc = my_m > 0 ? sb_sc[wave * 16 + m_cl] : 0.f;
           const float bias = my_m > 0 ? (EXL3_C0 * (float)sb_sum[wave * 16 + m_cl]) : 0.f;
@@ -2280,7 +2390,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
               const int soff = (4 * nq + nw) * 16384 + (kb * 8 + kh * 4) * 128;
               u64 p_a0 = 0, p_a1 = 0; u32 p_w31 = 0;
               if (fast_k4) exl3_ld_k4_buf(wrs_all, soff, Pk4, p_a0, p_a1, p_w31);
-              __syncthreads();
+              exl3_lds_bar();
               if (fast_k4) {
                 u64 ra0 = p_a0, ra1 = p_a1; u32 w31 = p_w31;
 #pragma unroll 1
@@ -2301,10 +2411,10 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
                 }
 #endif
               }
-              __syncthreads();
+              exl3_lds_bar();
             }
           }
-          if (kb + 1 < 16 || row_base + 128 < cnt) __syncthreads();
+          if (kb + 1 < 16 || row_base + 128 < cnt) exl3_lds_bar();
         }
 
         if (tok < my_m) {
@@ -2330,7 +2440,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
     const int m_cl = tok < my_m ? tok : 0;
     const signed char* px = sh.p64.act + (t0 * 16 + m_cl) * ACT_STR + 8 * hh;
     if (tid < cm) s_tok[tid] = rows[r0 + tid];
-    __syncthreads();
+    exl3_lds_bar();
     v8f acc[8] = {{}, {}, {}, {}, {}, {}, {}, {}};
 
 #pragma unroll 1
@@ -2356,7 +2466,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
         }
 #endif
       }
-      __syncthreads();
+      exl3_lds_bar();
 
       float sc = 0.f, bias = 0.f;
       if (my_m > 0) {
@@ -2381,7 +2491,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
       }
       u64 h1_a0 = 0, h1_a1 = 0; u32 h1_w31 = 0;
       if (fast_k4) exl3_ld_k4_buf(wrs1, kb * 1024, Pk4, h1_a0, h1_a1, h1_w31);
-      __syncthreads();
+      exl3_lds_bar();
 
       if (fast_k4) {
         u64 ra0 = h1_a0, ra1 = h1_a1; u32 w31 = h1_w31;
@@ -2401,7 +2511,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
         }
 #endif
       }
-      __syncthreads();
+      exl3_lds_bar();
 
       if (my_m > 0) {
 #pragma unroll
@@ -2421,7 +2531,7 @@ __device__ __forceinline__ void exl3_gu_pf_n16_impl(
           }
         }
       }
-      if (kb + 1 < 16) __syncthreads();
+      if (kb + 1 < 16) exl3_lds_bar();
     }
 
     if (tok < my_m) {
@@ -2731,14 +2841,31 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
     const signed char* __restrict__ Q, const float* __restrict__ QS, const int* __restrict__ SAD,
     unsigned short* __restrict__ Y, const unsigned long long* __restrict__ xdn) {
   constexpr int K = 256, KT = 16, SX_STR = 272, LS = 136;
-  __shared__ __attribute__((aligned(16))) unsigned short L16[32 * LS];
-  __shared__ __attribute__((aligned(16))) signed char sX[32 * SX_STR];
+  // Union disjoint L16 (8,704 B) and sX (8,704 B) -> cuts LDS 17,408 -> 8,704 B (3 -> 4 WGs/CU!).
+  __shared__ __attribute__((aligned(16))) union {
+    unsigned short L16[32 * LS];
+    signed char sX[32 * SX_STR];
+  } sh;
 
   const int tid = threadIdx.x, nb = (int)blockIdx.x, item = (int)blockIdx.y;
   const int lane = tid & 31, tok = lane & 15, hh = lane >> 4;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int slot = tab[3 * item], cnt = tab[3 * item + 1], r0 = tab[3 * item + 2];
   if (cnt <= 0) return;
+
+  const int ntt = (cnt + 15) >> 4;
+  const int lr = tid >> 4, lc = (tid & 15) * 16;
+
+  // Overlap initial sX (tb = 0) global gather with w0/w1 trellis weight loads & decode!
+  {
+    const bool has1_0 = 1 < ntt;
+    for (int rbase = 0; rbase < (has1_0 ? 32 : 16); rbase += 8) {
+      const int tok_l = rbase + lr;
+      const int src_r = tok_l < cnt ? rows[r0 + tok_l] : 0;
+      *reinterpret_cast<uint4*>(sh.sX + (rbase + lr) * SX_STR + lc) =
+          *reinterpret_cast<const uint4*>(Q + (size_t)src_r * K + lc);
+    }
+  }
 
   const int us = __builtin_amdgcn_readfirstlane(slot);
   const char* meta = (const char*)(uintptr_t)recs[us + 2];
@@ -2761,7 +2888,7 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
     const __amdgpu_buffer_rsrc_t wrs1 = EXL3_RSRC(w1);
     u64 ra0, ra1; u32 w31;
     exl3_ld_k4_buf(wrs0, 0, Pk4, ra0, ra1, w31);
-#pragma unroll
+#pragma unroll 4
     for (int kt = 0; kt < KT; ++kt) {
       u64 na0 = 0, na1 = 0; u32 nw31 = 0;
       if (kt + 1 < KT) exl3_ld_k4_buf(wrs0, (kt + 1) * 128, Pk4, na0, na1, nw31);
@@ -2769,7 +2896,7 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
       ra0 = na0; ra1 = na1; w31 = nw31;
     }
     exl3_ld_k4_buf(wrs1, 0, Pk4, ra0, ra1, w31);
-#pragma unroll
+#pragma unroll 4
     for (int kt = 0; kt < KT; ++kt) {
       u64 na0 = 0, na1 = 0; u32 nw31 = 0;
       if (kt + 1 < KT) exl3_ld_k4_buf(wrs1, (kt + 1) * 128, Pk4, na0, na1, nw31);
@@ -2778,7 +2905,7 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
     }
   } else {
 #if !EXL3_K4_ONLY
-#pragma unroll
+#pragma unroll 4
     for (int kt = 0; kt < KT; ++kt) {
       a0[kt] = exl3_fragq_gen(w0 + (size_t)kt * P.w_u32, P.w_u32, P.k2, lane);
       a1[kt] = exl3_fragq_gen(w1 + (size_t)kt * P.w_u32, P.w_u32, P.k2, lane);
@@ -2787,28 +2914,24 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
   }
 
   const int hw_id = tid >> 4, hl = tid & 15;
-  float sv[8];
-  exl3_ld_f16x8(svd + 8 * hl, sv);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) sv[j] *= EXL3_RS;
-
-  const int ntt = (cnt + 15) >> 4;
-  const int lr = tid >> 4, lc = (tid & 15) * 16;
+  const uint4 sv_pk = *reinterpret_cast<const uint4*>(svd + 8 * hl);
   const int col0 = wave * 32 + 8 * hh, col1 = col0 + 16;
 
   for (int tb = 0; tb < ntt; tb += 2) {
     const bool has1 = (tb + 1) < ntt;
-    for (int rbase = 0; rbase < (has1 ? 32 : 16); rbase += 8) {
-      const int tok_l = 16 * tb + rbase + lr;
-      const int src_r = tok_l < cnt ? rows[r0 + tok_l] : 0;
-      *reinterpret_cast<uint4*>(sX + (rbase + lr) * SX_STR + lc) =
-          *reinterpret_cast<const uint4*>(Q + (size_t)src_r * K + lc);
+    if (tb > 0) {
+      for (int rbase = 0; rbase < (has1 ? 32 : 16); rbase += 8) {
+        const int tok_l = 16 * tb + rbase + lr;
+        const int src_r = tok_l < cnt ? rows[r0 + tok_l] : 0;
+        *reinterpret_cast<uint4*>(sh.sX + (rbase + lr) * SX_STR + lc) =
+            *reinterpret_cast<const uint4*>(Q + (size_t)src_r * K + lc);
+      }
     }
-    __syncthreads();
-    const signed char* px0 = sX + tok * SX_STR + 8 * hh;
+    exl3_lds_bar();
+    const signed char* px0 = sh.sX + tok * SX_STR + 8 * hh;
     v8i acc00 = {}, acc01 = {};
     if (has1) {
-      const signed char* px1 = sX + (16 + tok) * SX_STR + 8 * hh;
+      const signed char* px1 = sh.sX + (16 + tok) * SX_STR + 8 * hh;
       v8i acc10 = {}, acc11 = {};
 #pragma unroll
       for (int j = 0; j < KT; ++j) {
@@ -2819,18 +2942,20 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
         acc10 = exl3_mmaq(a0[j], x1, acc10);
         acc11 = exl3_mmaq(a1[j], x1, acc11);
       }
+      // Disjoint LDS union: ensure all waves finished reading sX before writing L16.
+      exl3_lds_bar();
       const int tok0 = 16 * tb + tok, tok1 = tok0 + 16;
       if (tok0 < cnt) {
         const int rr0 = rows[r0 + tok0];
         const float s0 = QS[rr0], b0 = EXL3_C0 * (float)SAD[rr0];
-        exl3_dn_l16_store(acc00, col0, tok, s0, b0, L16);
-        exl3_dn_l16_store(acc01, col1, tok, s0, b0, L16);
+        exl3_dn_l16_store(acc00, col0, tok, s0, b0, sh.L16);
+        exl3_dn_l16_store(acc01, col1, tok, s0, b0, sh.L16);
       }
       if (tok1 < cnt) {
         const int rr1 = rows[r0 + tok1];
         const float s1 = QS[rr1], b1 = EXL3_C0 * (float)SAD[rr1];
-        exl3_dn_l16_store(acc10, col0, 16 + tok, s1, b1, L16);
-        exl3_dn_l16_store(acc11, col1, 16 + tok, s1, b1, L16);
+        exl3_dn_l16_store(acc10, col0, 16 + tok, s1, b1, sh.L16);
+        exl3_dn_l16_store(acc11, col1, 16 + tok, s1, b1, sh.L16);
       }
     } else {
 #pragma unroll
@@ -2839,18 +2964,20 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
         acc00 = exl3_mmaq(a0[j], x0, acc00);
         acc01 = exl3_mmaq(a1[j], x0, acc01);
       }
+      exl3_lds_bar();
       const int tok0 = 16 * tb + tok;
       if (tok0 < cnt) {
         const int rr0 = rows[r0 + tok0];
         const float s0 = QS[rr0], b0 = EXL3_C0 * (float)SAD[rr0];
-        exl3_dn_l16_store(acc00, col0, tok, s0, b0, L16);
-        exl3_dn_l16_store(acc01, col1, tok, s0, b0, L16);
+        exl3_dn_l16_store(acc00, col0, tok, s0, b0, sh.L16);
+        exl3_dn_l16_store(acc01, col1, tok, s0, b0, sh.L16);
       }
     }
-    __syncthreads();
+    exl3_lds_bar();
     const int mr = min(32, cnt - 16 * tb);
+    const u32 sv_w[4] = {sv_pk.x, sv_pk.y, sv_pk.z, sv_pk.w};
     for (int m = hw_id; m < mr; m += 8) {
-      const uint4 r4 = *reinterpret_cast<const uint4*>(L16 + m * LS + 8 * hl);
+      const uint4 r4 = *reinterpret_cast<const uint4*>(sh.L16 + m * LS + 8 * hl);
       const u32 rw[4] = {r4.x, r4.y, r4.z, r4.w};
       float v[8];
 #pragma unroll
@@ -2861,13 +2988,16 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
       exl3_had128_unscaled_hw16(v, hl);
       u32 w[4];
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        w[j] = (u32)exl3_bf16_rne(v[2 * j] * sv[2 * j]) |
-               ((u32)exl3_bf16_rne(v[2 * j + 1] * sv[2 * j + 1]) << 16);
+      for (int j = 0; j < 4; ++j) {
+        union { u32 u; _Float16 h[2]; } shv = {sv_w[j]};
+        const float y0 = v[2 * j] * ((float)shv.h[0] * EXL3_RS);
+        const float y1 = v[2 * j + 1] * ((float)shv.h[1] * EXL3_RS);
+        w[j] = (u32)exl3_bf16_rne(y0) | ((u32)exl3_bf16_rne(y1) << 16);
+      }
       *reinterpret_cast<uint4*>(Y + (size_t)(r0 + 16 * tb + m) * 2048 + nb * 128 + 8 * hl) =
           make_uint4(w[0], w[1], w[2], w[3]);
     }
-    if (tb + 2 < ntt) __syncthreads();
+    if (tb + 2 < ntt) exl3_lds_bar();
   }
 }
 #endif

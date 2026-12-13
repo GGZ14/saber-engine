@@ -19,7 +19,7 @@ use saber_model::qwen4_exp::layer_graph::Group;
 pub use saber_model::qwen4_exp::layer_graph::{moe_block_front, moe_block_fused, MoeTrain};
 use saber_model::qwen4_exp::QwGeom;
 
-use super::kern::{Arena, Arg, Bump, Decls, Rec, Seed};
+use super::kern::{Arena, Arg, Bump, Decls, Rec, RecAux, Seed};
 
 /// QW4-WP1c: the boot geometry's hidden size (Flash-Next 2,560; was the const `H`).
 #[inline]
@@ -1328,8 +1328,8 @@ impl MtpX {
     }
 }
 
-/// QW4-W10c: in-flight zero-CU hardware SDMA WHT6 prefill AllReduce state handed from
-/// `Reduce::sdma_wht6_pack_push` to the next HC Combine mix (`Emitter::mix_sdma`).
+/// QW4-W10c: in-flight zero-CU hardware SDMA WHT6 prefill AllReduce (or Track 1B SP Reduce-Scatter
+/// + AllGather) state handed from `Reduce::sdma_wht6_pack_push` to `Emitter::mix_sdma`.
 #[derive(Debug, Clone, Copy)]
 pub struct SdmaPend {
     pub seq: u32,
@@ -1341,6 +1341,18 @@ pub struct SdmaPend {
     pub peer_ack: u64,
     pub arr_cnt: u64,
     pub out_base: u64,
+    /// Track 1B (`SABER_PF_HC_SP`): true when Reduce-Scatter + M/2 SP-HC + pipelined BF16 `bi` AG.
+    pub sp: bool,
+    pub mh: u64,
+    pub peer_m: u64,
+    pub sm_peer: u64,
+    pub peer_scr_ag: u64,
+    pub my_scr_ag: u64,
+    pub peer_ag_ready: u64,
+    pub my_ag_ready: u64,
+    pub peer_ag_ack: u64,
+    pub my_bi_up_done: u64,
+    pub my_ag_push_done: u64,
 }
 
 /// The pending triple a layer hands the next: (stream, MoE output, injection logits).
@@ -1620,18 +1632,32 @@ pub trait Reduce {
         None
     }
 
-    /// QW4-W10c: pack `ins[r]` into local WHT6 slices and launch zero-CU hardware SDMA P2P pushes
-    /// on `RankDev::ar_stream`, returning per-rank `SdmaPend` handles for `Emitter::mix_sdma`.
-    /// Returns `Ok(None)` when ineligible (decode, small `m`, cap/tap, TP=1, or disabled).
+    /// QW4-W10c / Track 1B: pack `ins[r]` into local WHT6 slices and launch zero-CU hardware SDMA
+    /// P2P pushes on `RankDev::ar_stream`, returning per-rank `SdmaPend` handles for `Emitter::mix_sdma`.
+    /// When `sp` is true, performs WHT6 Reduce-Scatter (each rank pushes only peer's `m/2` rows).
     fn sdma_wht6_pack_push(
         &mut self,
         ems: &mut [Emitter<'_>],
         ins: &[u64],
         m: u64,
         carry: bool,
+        sp: bool,
     ) -> anyhow::Result<Option<Vec<SdmaPend>>> {
-        let _ = (ems, ins, m, carry);
+        let _ = (ems, ins, m, carry, sp);
         Ok(None)
+    }
+
+    /// Track 1B: at Layer 39 end (before final mixer), exchange peer's `m/2` half of full-allocated
+    /// `hid` and `injo` carry buffers so `emit_post3` sees standard unsharded `M`-row tensors.
+    fn sdma_sp_unshard_peer_half(
+        &mut self,
+        ems: &mut [Emitter<'_>],
+        hids: &[u64],
+        injos: &[u64],
+        m: u64,
+    ) -> anyhow::Result<()> {
+        let _ = (ems, hids, injos, m);
+        Ok(())
     }
 }
 
@@ -4072,7 +4098,51 @@ impl<'d> Emitter<'d> {
     /// AllReduce (`sdma`). Dequantizes `wdown` and `wup` once, then for each slice `k` runs
     /// `qw4_ar_sdma_wht6_unpack_add(k)` + `fn179_down(k)` + `p4s_up(k)` while `ar_stream` pushes
     /// subsequent slices across PCIe 5.0 via hardware SDMA (`27 GB/s/dir`, 0 CUs) and keeps
-    /// per-slice `hid`/`lora`/`rr` hot inside the 64 MiB Infinity Cache.
+    /// Pure eligibility check for Track 1B SP-HC (`mix_sdma` on both ranks' halves `(m0, m1)`).
+    #[must_use]
+    pub fn can_sp_mix(&self, hc: &HcW, out: MixOut, m: u64, k_slices: u64) -> bool {
+        use saber_kernels::flashnext::prefill122 as p122;
+        if !hc.w8
+            || out != MixOut::Bf16
+            || m < 512
+            || self.rules.hc.prefill122 & p122::DQ == 0
+        {
+            return false;
+        }
+        let m0 = (m / 2) & !63;
+        let m1 = m - m0;
+        let min_dq = u64::from(p122::dq_min_rows(self.rules.hc.prefill122));
+        let shipped = format!("_v2_{}", p122::HC_SHIPPED_CFG);
+        let up_cfg = format!("_v2_{}", p122::DQ_UP_CFG);
+        for mh in [m0, m1] {
+            let sm = (mh / k_slices) / 64 * 64;
+            if mh < 256 || mh < min_dq || sm < 64 {
+                return false;
+            }
+            let Ok(mut p) = self
+                .rules
+                .mix_plan_at(MixMode::Combine, out, self.rm(mh) as u32, mh as u32)
+            else {
+                return false;
+            };
+            if self.route_form == moe::RouteForm::Shipped {
+                p.down.symbol = hc_dpp_control(&p.down.symbol);
+                p.up.symbol = hc_dpp_control(&p.up.symbol);
+            }
+            let m_blocks = (mh as u32).div_ceil(64);
+            if !(p.sps == 1
+                && p.down.symbol.ends_with(&shipped)
+                && p.up.symbol.ends_with(&up_cfg)
+                && p.up.grid[1] == m_blocks)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// QW4-W10c / Track 1B: sliced HC Combine overlapping zero-CU hardware SDMA WHT6 AllReduce
+    /// (or SP Reduce-Scatter + M/2 HC + pipelined exact BF16 `bi` AllGather).
     #[allow(clippy::too_many_arguments)]
     pub fn mix_sdma(
         &mut self,
@@ -4084,8 +4154,241 @@ impl<'d> Emitter<'d> {
         inj: Option<u64>,
         carry: bool,
         sdma: SdmaPend,
+        src_is_full: bool,
+        full_hid_out: bool,
     ) -> anyhow::Result<MixOutBufs> {
         let (geo_h, geo_w) = (self.dims.h, self.dims.w);
+        if sdma.sp {
+            let (my_row0, mh, peer_row0, peer_m) = super::dev::sdma_sp_split(m, self.dims.rank);
+            let k_slices = u64::from(sdma.slices);
+            let sm = sdma.sm;
+            let sm_peer = sdma.sm_peer;
+            let sm_max = sm.max(mh - (k_slices - 1) * sm);
+            let mut p = self
+                .rules
+                .mix_plan_at(mode, out, self.rm(mh) as u32, mh as u32)?;
+            if self.route_form == moe::RouteForm::Shipped {
+                p.down.symbol = hc_dpp_control(&p.down.symbol);
+                p.up.symbol = hc_dpp_control(&p.up.symbol);
+            }
+            let (dq_down, dq_up) = self.hc8_dequant_route(&mut p, mh, true);
+            let m_blocks = (mh as u32).div_ceil(64);
+            ensure!(
+                mode == MixMode::Combine
+                    && out == MixOut::Bf16
+                    && hc.w8
+                    && dq_down
+                    && dq_up
+                    && sm % 64 == 0
+                    && sm > 0
+                    && p.down.grid[1] == m_blocks
+                    && p.up.grid[1] == m_blocks,
+                "mix_sdma SP invariant violated at mh={mh} sm={sm}"
+            );
+            let hid_rows = if full_hid_out { m } else { mh };
+            let (hid, injo) = if carry {
+                let slot = (self.layer.max(0) as usize) % 2;
+                (
+                    self.arena.carry[slot].take(hid_rows * geo_w * 2)?,
+                    self.arena.carry[slot].take(hid_rows * 4 * 2)?,
+                )
+            } else {
+                (self.s(hid_rows * geo_w * 2)?, self.s(hid_rows * 4 * 2)?)
+            };
+            let hid_dst = if full_hid_out {
+                hid + my_row0 * geo_w * 2
+            } else {
+                hid
+            };
+            let injo_dst = if full_hid_out {
+                injo + my_row0 * 4 * 2
+            } else {
+                injo
+            };
+            let src_base = if src_is_full {
+                src + my_row0 * geo_w * 2
+            } else {
+                src
+            };
+            let inj_base = match inj {
+                Some(a) if src_is_full => a + my_row0 * 4 * 2,
+                Some(a) => a,
+                None => injo_dst,
+            };
+            let bi = self.s(m * geo_h * 2)?;
+            let part = self.s(p.part_bytes)?;
+            let rr = self.s(sm_max * 4 * 4)?;
+            let cnta = self.z(u64::from(p.down_counters) * 4)?;
+            let lora = self.s(sm_max * self.dims.hc_r * 2)?;
+            let r_dim = self.dims.hc_r as usize;
+            let wdown = self.hc8_dequant(
+                hc.wdown,
+                r_dim as u32,
+                geo_w as u32,
+                super::hc8::group(geo_w as usize) as u32,
+            )?;
+            let wup = self.hc8_dequant(
+                hc.wup,
+                geo_w as u32,
+                r_dim as u32,
+                super::hc8::group(r_dim) as u32,
+            )?;
+            let dsym = p.down.symbol.clone();
+            let usym = p.up.symbol.clone();
+            for k in 0..k_slices {
+                let row0 = k * sm;
+                let sm_k = if k + 1 == k_slices { mh - row0 } else { sm };
+                let byte_off_k = row0 * 1600;
+                let blk_k = sdma.out_base + row0 * geo_h * 2;
+                self.run(
+                    "qw4_ar_sdma_wht6_unpack_add",
+                    [sm_k.min(64), 1, 1],
+                    256,
+                    vec![
+                        Arg::P(sdma.my_scr_slot + byte_off_k),
+                        Arg::P(sdma.loc_base + byte_off_k),
+                        Arg::P(blk_k),
+                        Arg::P(sdma.my_ready + k * 4),
+                        Arg::P(sdma.peer_ack + k * 4),
+                        Arg::P(sdma.arr_cnt + k * 4),
+                        Arg::I((sm_k * 32) as i32),
+                        Arg::I(sm_k as i32),
+                        Arg::L((sm_k * 1536) as i64),
+                        Arg::I(sdma.seq as i32),
+                    ],
+                    Group::Ar,
+                )?;
+                let blocks_k = (sm_k as u32).div_ceil(64);
+                let hid_k = hid_dst + row0 * geo_w * 2;
+                self.run(
+                    &dsym,
+                    [
+                        u64::from(p.down.grid[0]),
+                        u64::from(blocks_k),
+                        u64::from(p.down.grid[2]),
+                    ],
+                    u64::from(p.down.threads),
+                    vec![
+                        Arg::P(src_base + row0 * geo_w * 2),
+                        Arg::P(blk_k),
+                        Arg::P(inj_base + row0 * 4 * 2),
+                        Arg::P(hid_k),
+                        Arg::P(hc.w),
+                        Arg::P(wdown),
+                        Arg::P(hc.winj),
+                        Arg::P(part),
+                        Arg::P(rr),
+                        Arg::P(cnta),
+                        Arg::P(lora),
+                        Arg::P(injo_dst + row0 * 4 * 2),
+                        Arg::I(sm_k as i32),
+                        Arg::I(p.sps as i32),
+                        Arg::F(EPS),
+                    ],
+                    Group::Hc,
+                )?;
+                let bi_my_k = bi + (my_row0 + row0) * geo_h * 2;
+                self.run(
+                    &usym,
+                    [
+                        u64::from(p.up.grid[0]),
+                        u64::from(blocks_k),
+                        u64::from(p.up.grid[2]),
+                    ],
+                    u64::from(p.up.threads),
+                    vec![
+                        Arg::P(hid_k),
+                        Arg::P(rr),
+                        Arg::P(hc.w),
+                        Arg::P(lora),
+                        Arg::P(wup),
+                        Arg::P(bi_my_k),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::I(sm_k as i32),
+                    ],
+                    Group::Hc,
+                )?;
+                // Pipelined exact BF16 AllGather: immediately SDMA-push local bi slice to peer!
+                let up_word = sdma.my_bi_up_done + k * 4;
+                self.push_aux(RecAux::WriteVal32 {
+                    on_ar: false,
+                    word: up_word,
+                    value: sdma.seq,
+                });
+                self.push_aux(RecAux::WaitValGte {
+                    on_ar: true,
+                    word: up_word,
+                    value: sdma.seq,
+                });
+                self.push_aux(RecAux::SdmaCopy {
+                    dst: sdma.peer_scr_ag + row0 * geo_h * 2,
+                    src: bi_my_k,
+                    bytes: sm_k * geo_h * 2,
+                });
+                self.run_pub_ar(
+                    "qw4_ar_sdma_signal",
+                    [1, 1, 1],
+                    64,
+                    vec![Arg::P(sdma.peer_ag_ready + k * 4), Arg::I(sdma.seq as i32)],
+                    Group::Ar,
+                )?;
+            }
+            self.push_aux(RecAux::WriteVal32 {
+                on_ar: true,
+                word: sdma.my_ag_push_done,
+                value: sdma.seq,
+            });
+            // Gather peer's bi slices into bi[peer_row0 .. peer_row0 + peer_m] via zero-CU CP waits.
+            for k in 0..k_slices {
+                let row0 = k * sm_peer;
+                let sm_k = if k + 1 == k_slices {
+                    peer_m - row0
+                } else {
+                    sm_peer
+                };
+                self.push_aux(RecAux::WaitValGte {
+                    on_ar: false,
+                    word: sdma.my_ag_ready + k * 4,
+                    value: sdma.seq,
+                });
+                let n16 = sm_k * geo_h * 2 / 16;
+                self.run(
+                    "fn119b_copy",
+                    [n16.div_ceil(256), 1, 1],
+                    256,
+                    vec![
+                        Arg::P(sdma.my_scr_ag + row0 * geo_h * 2),
+                        Arg::P(bi + (peer_row0 + row0) * geo_h * 2),
+                        Arg::I(i32::try_from(n16)?),
+                    ],
+                    Group::Ar,
+                )?;
+            }
+            self.run(
+                "qw4_ar_sdma_signal",
+                [1, 1, 1],
+                64,
+                vec![Arg::P(sdma.peer_ag_ack), Arg::I(sdma.seq as i32)],
+                Group::Ar,
+            )?;
+            self.push_aux(RecAux::WaitValGte {
+                on_ar: false,
+                word: sdma.my_ag_push_done,
+                value: sdma.seq,
+            });
+            self.sdma_added += 5 * k_slices as i32 - 1;
+            return Ok(MixOutBufs {
+                hid,
+                injo,
+                bi,
+                q8: 0,
+                scale: 0,
+            });
+        }
         let k_slices = u64::from(sdma.slices);
         let sm = sdma.sm;
         let sm_max = sm.max(m - (k_slices - 1) * sm);
@@ -8660,7 +8963,7 @@ pub fn emit_layer(
             _ => None,
         };
         let mo = if let Some(sdma) = in_sdma {
-            em.mix_sdma(&lw.ahc, mode, MixOut::Bf16, m, src, inj, false, sdma)?
+            em.mix_sdma(&lw.ahc, mode, MixOut::Bf16, m, src, inj, false, sdma, false, false)?
         } else {
             em.mix(&lw.ahc, mode, MixOut::Bf16, m, src, blk, inj, false, pre)?
         };
@@ -8720,6 +9023,9 @@ pub fn emit_layer(
     let mut att_rp: Vec<Option<RpIn>> = vec![None; n];
     // QW4-W10c: zero-CU hardware SDMA WHT6 prefill AllReduce overlap behind mhc Combine.
     let mut att_sdma: Vec<Option<SdmaPend>> = vec![None; n];
+    let am_sp = ins.iter().zip(lws.iter()).all(|(inp, lw)| {
+        lw.ple.is_none() && matches!(inp, LayerIn::Pending(p) if p.sdma.is_some_and(|s| s.sp))
+    });
     if mix_used {
         // FN164: every rank's out / o projection took the channel and wrote the SUM
         for (r, em) in ems.iter_mut().enumerate() {
@@ -8751,6 +9057,16 @@ pub fn emit_layer(
         } else {
             None
         };
+        let sp_k = super::dev::sdma_sp_slices(m);
+        let want_sp_att = !rp_form
+            && !lws[0].mtp
+            && l >= super::plan::PLE_LAYER
+            && super::dev::sdma_sp_enabled()
+            && m >= 512
+            && ems
+                .iter()
+                .zip(lws.iter())
+                .all(|(e, lw)| e.can_sp_mix(&lw.mhc, moe_out_for(e, lw), m, sp_k));
         if let Some(ch) = ch {
             for (r, em) in ems.iter_mut().enumerate() {
                 let out = em.s(m * geo_h * 2)?;
@@ -8758,8 +9074,13 @@ pub fn emit_layer(
                 em.ar_rp[0] += 1;
                 em.ar_rp_saved += 1;
             }
-        } else if let Some(pends) = if !rp_form && !lws[0].mtp {
-            red.sdma_wht6_pack_push(ems, &att, m, false)?
+        } else if let Some(pends) = if want_sp_att {
+            match red.sdma_wht6_pack_push(ems, &att, m, false, true)? {
+                Some(p) => Some(p),
+                None => red.sdma_wht6_pack_push(ems, &att, m, false, false)?,
+            }
+        } else if !rp_form && !lws[0].mtp {
+            red.sdma_wht6_pack_push(ems, &att, m, false, false)?
         } else {
             None
         } {
@@ -8777,6 +9098,14 @@ pub fn emit_layer(
             (att, att_pre) = red.reduce_hc(ems, &att, m * geo_h, false, &next)?;
         }
     }
+    ensure!(
+        !am_sp || att_sdma.iter().all(|s| s.is_some_and(|x| x.sp)),
+        "L{l}: SP-sharded am.hid requires SP att_sdma"
+    );
+    let next_can_sdma =
+        !lws[0].mtp && l + 1 < super::plan::geo_layers() && l + 1 != super::plan::PLE_LAYER;
+    let mm_sp = att_sdma.iter().all(|s| s.is_some_and(|x| x.sp));
+    let full_hid_out = mm_sp && !next_can_sdma;
     for (r, em) in ems.iter_mut().enumerate() {
         if em.layer == em.tap_layer {
             em.taps.push(("att".into(), att[r], m * geo_h * 2));
@@ -8805,6 +9134,8 @@ pub fn emit_layer(
                 Some(am[r].injo),
                 true,
                 sdma,
+                !am_sp,
+                full_hid_out,
             )?
         } else {
             em.mix(
@@ -8961,10 +9292,13 @@ pub fn emit_layer(
     }
     if tp2 && !moe_rp && !far_used {
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
-        let next_can_sdma =
-            !lws[0].mtp && l + 1 < super::plan::geo_layers() && l + 1 != super::plan::PLE_LAYER;
+        if full_hid_out {
+            let mm_hids: Vec<u64> = mms.iter().map(|o| o.hid).collect();
+            let mm_injos: Vec<u64> = mms.iter().map(|o| o.injo).collect();
+            red.sdma_sp_unshard_peer_half(ems, &mm_hids, &mm_injos, m)?;
+        }
         if let Some(pends) = if next_can_sdma {
-            red.sdma_wht6_pack_push(ems, &mos, m, true)?
+            red.sdma_wht6_pack_push(ems, &mos, m, true, mm_sp)?
         } else {
             None
         } {
@@ -8973,6 +9307,10 @@ pub fn emit_layer(
                 mos_sdma[r] = Some(pends[r]);
             }
         } else {
+            ensure!(
+                !mm_sp || full_hid_out,
+                "L{l}: SP-sharded mm.hid cannot exit without unshard"
+            );
             let next: Vec<(u64, u64)> = mms.iter().map(|o| (o.hid, o.injo)).collect();
             (mos, mos_pre) = red.reduce_hc(ems, &mos, m * geo_h, true, &next)?;
         }

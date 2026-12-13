@@ -2,9 +2,9 @@ schema_version = 1
 plugin = "exl3_moe"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/exl3_moe.hip"
-source_sha256 = "7e542606714b8753ddbcd01955f2a8371a61680c71522f73d46716343373e45c"
+source_sha256 = "f90924539246ac2d267ba536372e4eb1ae01bdb6e62bfb7640b755224538eb0a"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "0fe5079c8635aeaaba2ca1015ddbb5701d4d4037edf9cd7c310161df63e88d54"
+build_hash = "e3bb139ad1d5f1cc8a92a691971706c53060f8fea3a96d556d18e5ef2de6c9f2"
 hsaco = "exl3_moe.hsaco"
 hsaco_sha256 = "5fcd9f0b310dd33a0e3e67cc926715c21b47d0c387ffb20e3f3fee6caf360f72"
 
