@@ -242,17 +242,23 @@ pub fn h512_scratch_off(mb: u64) -> u64 {
 pub const SDMA_FLAG0: u64 = 352;
 /// QW4-W10c: max SDMA pipeline slices per prefill AllReduce (`pack_done[0..8]`).
 pub const SDMA_MAX_SLICES: u64 = 8;
+/// FN164: 64-WG (`BN=32`) fused mixer-out channel words `[512..576)` in `ar_flags` and `ar_seq`
+/// (completely disjoint from `MIX_FLAG0` `[468..508)` and `MIX_CTR0` `[400..440)`).
+pub const MIX32_FLAG0: u64 = 512;
+pub const MIX32_CTR0: u64 = 512;
 /// Track 1B (`SABER_PF_HC_SP`): Sequence-Parallel HC AllGather & Layer-39 unshard private flag
-/// words in `ar_flags`: words `[488, 512)` (24 words, completely disjoint from all prior channels):
-/// - `[488..496)`: `ag_ready[0..8]` (peer's `ar_stream` -> consumer compute stream per `bi` slice)
-/// - `[496]`:      `ag_ack` (consumer compute stream -> peer's `ar_stream` after copying `bi`)
-/// - `[497..505)`: `bi_up_done[0..8]` (local compute stream -> `ar_stream` per `bi` slice)
-/// - `[505]`:      `ag_push_done` (local `ar_stream` -> compute stream after all `bi` SDMA pushes)
-/// - `[506]`:      `unshard_ready` (Layer-39 final `hid`/`injo` chunk ready)
-/// - `[507]`:      `unshard_ack` (Layer-39 final `hid`/`injo` chunk consumed)
-/// - `[508]`:      `unshard_src_ready` (local compute stream -> `ar_stream` per unshard chunk)
-/// - `[509]`:      `unshard_push_done` (local `ar_stream` -> compute stream after unshard)
-pub const SP_FLAG0: u64 = 488;
+/// words in `ar_flags`: words `[224, 248)` (24 words, completely disjoint from shipped `[0,96)`,
+/// gp `[128,224)`, hcrr `[256,320)`, h512 `[320,352)`, sdma `[352,384)`, far `[448,468)`,
+/// mix `[468,508)`, mix32 `[512,576)`):
+/// - `[224..232)`: `ag_ready[0..8]` (peer's `ar_stream` -> consumer compute stream per `bi` slice)
+/// - `[232]`:      `ag_ack` (consumer compute stream -> peer's `ar_stream` after copying `bi`)
+/// - `[233..241)`: `bi_up_done[0..8]` (local compute stream -> `ar_stream` per `bi` slice)
+/// - `[241]`:      `ag_push_done` (local `ar_stream` -> compute stream after all `bi` SDMA pushes)
+/// - `[242]`:      `unshard_ready` (Layer-39 final `hid`/`injo` chunk ready)
+/// - `[243]`:      `unshard_ack` (Layer-39 final `hid`/`injo` chunk consumed)
+/// - `[244]`:      `unshard_src_ready` (local compute stream -> `ar_stream` per unshard chunk)
+/// - `[245]`:      `unshard_push_done` (local `ar_stream` -> compute stream after unshard)
+pub const SP_FLAG0: u64 = 224;
 /// Whether Sequence-Parallel Hyper-Connections (WHT6 Reduce-Scatter + M/2 HC + Pipelined exact
 /// BF16 AllGather of `bi`) are enabled for TP=2 prefill (default on; `SABER_PF_HC_SP=0` disables).
 #[must_use]
@@ -1531,8 +1537,9 @@ impl<'h> RankDev<'h> {
     pub fn ar_alloc(&mut self, rules: &ArRules, mb: u64) -> anyhow::Result<ArState> {
         let hip = self.hip;
         let scratch = hip.malloc_with_flags(2 * mb, MallocFlags::FineGrained)?;
-        let flags = hip.malloc_with_flags(rules.max_blocks * 4, MallocFlags::FineGrained)?;
-        let seq = hip.malloc(rules.max_blocks * 4)?;
+        let words = rules.max_blocks.max(640);
+        let flags = hip.malloc_with_flags(words * 4, MallocFlags::FineGrained)?;
+        let seq = hip.malloc(words * 4)?;
         anyhow::ensure!(
             rules.group == AR_WHT_GROUP,
             "[ar] group {} != the local pack's {AR_WHT_GROUP}",

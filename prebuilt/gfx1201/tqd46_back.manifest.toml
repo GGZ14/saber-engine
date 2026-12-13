@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "tqd46_back"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/tqd46_back.hip"
-source_sha256 = "3733b2fe99f125aa69c6e3be5a4913416ecaa45333f0ba144d3e43ce63a530cb"
+source_sha256 = "a68f6d1e315d2a2c980e481f815cd398667a1cc13ecb26432cf390f98323f591"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "974507aab5b3862be9375138a6e4a3b5e6e715a739b0ef71f00527dcc866242e"
+build_hash = "a2eac76a0022a7e55923d4e683ef3feee4932c5a882cdb22d07374faad9c85f7"
 hsaco = "tqd46_back.hsaco"
-hsaco_sha256 = "15e43f0fa6cc0865ee008d85938834d9626332aea9455e4df265db26a88ecd76"
+hsaco_sha256 = "a7d29a68f8014dbfcfab3a46c420b93d38db36e2d21011ab47a5df11f9a05bca"
 
 [[kernel]]
 name = "tqd4_back_h2_far_tk"

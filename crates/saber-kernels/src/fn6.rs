@@ -338,14 +338,16 @@ impl AttnRules {
 
     /// The split count a decode step takes (its row's fill target through the law).
     pub fn decode_splits(&self, q_len: u32, max_ctx: u32, num_seqs: u32) -> Result<u32> {
-        let row = self.row(q_len, max_ctx, num_seqs)?;
+        let widest = DECODE_BATCHES[DECODE_BATCHES.len() - 1];
+        let row = self.row(q_len, max_ctx, num_seqs.min(widest))?;
         Ok(self.splits_with_fill(row.fill_target, max_ctx, num_seqs))
     }
 
     /// The decode launch: splits, form, symbol. One segment is always the pair (declc has nothing
     /// to merge).
     pub fn decode_route(&self, q_len: u32, max_ctx: u32, num_seqs: u32) -> Result<DecodeRoute> {
-        let row = self.row(q_len, max_ctx, num_seqs)?;
+        let widest = DECODE_BATCHES[DECODE_BATCHES.len() - 1];
+        let row = self.row(q_len, max_ctx, num_seqs.min(widest))?;
         let splits = self.splits_with_fill(row.fill_target, max_ctx, num_seqs);
         let form = if splits < 2 || row.form == RowForm::Pair {
             AttnForm::DecodePair

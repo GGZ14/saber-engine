@@ -6655,11 +6655,13 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     } else if kernel == "fn_attn_gate_r8b_t256" {
         SIG_FN_ATTN_GATE_R8
     } else if kernel == "fn111i_t8_p8w8_n64_ldc"
+        || kernel == "fn111i_t8_p8w8_n32_ldc"
         || kernel == "fn111i_t8_p8w8_n64_mt2_ldc"
         || kernel == "fn111i_t8_p8w8_n64_mt4_ldc"
     {
         SIG_FN111I_P8
     } else if kernel == "fn164i_far_p8w8_n64_h2048"
+        || kernel == "fn164i_far_p8w8_n32_h2048"
         || kernel == "fn164i_far_p8w8_n64_mt2_h2048"
         || kernel == "fn164i_far_p8w8_n64_mt4_h2048"
     {

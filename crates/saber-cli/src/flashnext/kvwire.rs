@@ -265,6 +265,8 @@ pub struct KvGeom {
     pub lazy: bool,
     /// Local KV heads per rank (`1` at TP=2, `2` at TP=1).
     pub nkv: u32,
+    /// Concurrent active sequences supported by this KV tier (table allocates `max_seqs + 1` slots).
+    pub max_seqs: u32,
 }
 
 /// FN68d: the MTP layer's one-layer twin tier ([`KvGeom::split_mtp`]): its page dtype and byte
@@ -335,7 +337,34 @@ impl KvGeom {
             mtp: None,
             lazy: false,
             nkv,
+            max_seqs: 8,
         }
+    }
+
+    /// Resize the KV geometry for `max_seqs` concurrent active sequences (`max_seqs + 1` table slots
+    /// including the swap spare). Recomputes auto `hot_bytes` / `ram_bytes` when not overridden.
+    #[must_use]
+    pub fn with_max_seqs(
+        mut self,
+        max_seqs: u32,
+        hot_gib: Option<f64>,
+        ram_gib: Option<f64>,
+    ) -> KvGeom {
+        let max_seqs = max_seqs.max(1);
+        let bb = self.bb();
+        if hot_gib.is_none() {
+            let flat_nb = u64::from(self.max_ctx.min(WINDOW_MAX).div_ceil(PAGE_TOKENS) + 1);
+            self.hot_bytes =
+                u64::from(self.layers) * u64::from(max_seqs + 1) * flat_nb * bb;
+        }
+        if ram_gib.is_none() {
+            self.ram_bytes = u64::from(max_seqs)
+                * u64::from(self.layers)
+                * u64::from(self.max_ctx.div_ceil(PAGE_TOKENS))
+                * bb;
+        }
+        self.max_seqs = max_seqs;
+        self
     }
 
     /// FN68d: the MTP layer (tier layer 12) in its OWN one-layer tier at the page dtype `mtp_dt`
@@ -491,8 +520,10 @@ impl KvGeom {
         let bb = self.bb();
         self.ssd_bytes = ((ssd_gib * (1u64 << 30) as f64) as u64 / bb) * bb;
         if ram_gib.is_none() {
-            let served =
-                8 * u64::from(self.layers) * u64::from(DEFAULT_FN_KV_MAX_CTX / PAGE_TOKENS) * bb;
+            let served = u64::from(self.max_seqs)
+                * u64::from(self.layers)
+                * u64::from(DEFAULT_FN_KV_MAX_CTX / PAGE_TOKENS)
+                * bb;
             self.ram_bytes = self.ram_bytes.min(served);
         }
         Ok(self)
@@ -503,10 +534,11 @@ impl KvGeom {
     #[must_use]
     pub fn active_tokens(&self) -> u64 {
         let pages = self.ram_bytes / self.bb() / u64::from(self.layers);
-        (pages * u64::from(PAGE_TOKENS)).saturating_sub(9 * u64::from(ADMIT_EXTRA))
+        let slots = u64::from(self.max_seqs) + 1;
+        (pages * u64::from(PAGE_TOKENS)).saturating_sub(slots * u64::from(ADMIT_EXTRA))
     }
 
-    /// The tier plan (refuses a RAM budget under 8 x max context, a hot pool under the floor).
+    /// The tier plan (refuses a RAM budget under `max_seqs` x max context, a hot pool under the floor).
     pub fn plan(&self) -> anyhow::Result<KvTierPlan> {
         if self.admit {
             return KvTierPlan::new_admitted_dt_nkv(
@@ -514,7 +546,7 @@ impl KvGeom {
                 PAGE_TOKENS,
                 self.window,
                 self.chunk,
-                8,
+                self.max_seqs,
                 self.max_ctx,
                 self.hot_bytes,
                 self.ram_bytes,
@@ -534,7 +566,7 @@ impl KvGeom {
             PAGE_TOKENS,
             self.window,
             self.chunk,
-            8,
+            self.max_seqs,
             self.max_ctx,
             self.hot_bytes,
             self.ram_bytes,
@@ -554,7 +586,10 @@ impl KvGeom {
     /// The device page table's bytes (`kv.index`'s table part).
     #[must_use]
     pub fn table_bytes(&self) -> u64 {
-        u64::from(self.layers) * 9 * u64::from(self.max_ctx.div_ceil(PAGE_TOKENS) + 1) * 4
+        u64::from(self.layers)
+            * u64::from(self.max_seqs + 1)
+            * u64::from(self.max_ctx.div_ceil(PAGE_TOKENS) + 1)
+            * 4
     }
 
     /// Pinned RAM (`kv.ram`): the slab + one page of alignment.
@@ -950,7 +985,8 @@ impl KvDev {
                  0x{rd:x}): {e}"
             )
         })?;
-        let table = KvPageTable::new(&plan, 9, addr).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let n_slots = geom.max_seqs + 1;
+        let table = KvPageTable::new(&plan, n_slots, addr).map_err(|e| anyhow::anyhow!("{e}"))?;
         let nbs = table.nbs();
         ensure!(table.bytes() == geom.table_bytes(), "the table's bytes");
         let tdev = hip.malloc(table.bytes())?;
@@ -979,7 +1015,7 @@ impl KvDev {
             tdev,
             mirror,
             stats: KvStats::default(),
-            ix: (geom.ix_pages() > 0).then(|| IxPool::new(geom.ix_pages(), 9, nbs)),
+            ix: (geom.ix_pages() > 0).then(|| IxPool::new(geom.ix_pages(), n_slots, nbs)),
             bb,
             mtp,
             inflight: None,
@@ -1892,6 +1928,7 @@ mod tests {
             dt: KvDtype::Bf16,
             layers: geo_kv_layers(),
             nkv: 1,
+            max_seqs: 8,
             mtp: None,
             lazy: false,
         };
@@ -2123,6 +2160,7 @@ mod tests {
             dt: KvDtype::Bf16,
             layers: geo_kv_layers(),
             nkv: 1,
+            max_seqs: 8,
             mtp: None,
             lazy: false,
         }

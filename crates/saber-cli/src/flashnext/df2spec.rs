@@ -32,7 +32,7 @@ pub const AUTO_HYST: u32 = 3;
 pub const HOLE_ROWS: u32 = 128;
 /// QW4-DFP-B1/B2 / Phase 2c: the served DFlash2 width by bucket (anchor + drafts; 8 = chain7);
 /// `8:4` unlocks +10% conc-8 throughput under TP=2 coupled drafting (`--fn-mtp-table` overrides).
-pub const DF2_TABLE: &str = "1:8,2:8,4:5,8:4";
+pub const DF2_TABLE: &str = "1:8,2:8,4:5,8:4,12:1,16:1";
 /// The drafter pack's format tag (`tools/pack/build_ink2_dflash2.py`; Inkling's reader names it
 /// `inkling2_draft::df2::PACK_FORMAT`).
 pub const PACK_FORMAT: &str = "ink2-dflash2/1";

@@ -19,6 +19,11 @@ __device__ __forceinline__ float qw4_hc_fast_sigmoid(float v) {
   return __builtin_amdgcn_rcpf(1.f + __expf(-v));
 }
 
+__device__ __forceinline__ uint2 qw4_hc_nt_u2(const void *p) {
+  const unsigned long long v = __builtin_nontemporal_load((const unsigned long long *)p);
+  return make_uint2((unsigned int)v, (unsigned int)(v >> 32));
+}
+
 __device__ __forceinline__ void qw4_hc_lds_bar() {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
   __builtin_amdgcn_s_barrier();
@@ -132,7 +137,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
     bf16x8 av[16];
 #pragma unroll
     for (int u = 0; u < 16; ++u) {
-      cw[u] = *(const uint2 *)(cp + u * 16);
+      cw[u] = qw4_hc_nt_u2(cp + u * 16);
       av[u] = *(const bf16x8 *)(ap + u * 16);
     }
     __builtin_amdgcn_sched_barrier(0);
@@ -221,7 +226,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
     float xnv[8];
 #pragma unroll
     for (int u = 0; u < 16; ++u) {
-      cw[u] = *(const uint2 *)(cp + u * 16);
+      cw[u] = qw4_hc_nt_u2(cp + u * 16);
       av[u] = *(const bf16x8 *)(&sm.s_lora[r_cl][u * 16 + kh]);
     }
 #pragma unroll
@@ -403,7 +408,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
       bf16x8 av0[8], av1[8];
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
-        cw[u] = *(const uint2 *)(cp + (base + u) * 16);
+        cw[u] = qw4_hc_nt_u2(cp + (base + u) * 16);
         av0[u] = *(const bf16x8 *)(ap0 + (base + u) * 16);
         av1[u] = *(const bf16x8 *)(ap1 + (base + u) * 16);
       }
@@ -511,7 +516,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
     bf16x8 av0[8], av1[8];
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
-      cw[u] = *(const uint2 *)(cp + (base + u) * 16);
+      cw[u] = qw4_hc_nt_u2(cp + (base + u) * 16);
       av0[u] = *(const bf16x8 *)(&sm.s_lora[r0_cl][(base + u) * 16 + kh]);
       av1[u] = *(const bf16x8 *)(&sm.s_lora[r1_cl][(base + u) * 16 + kh]);
     }
@@ -605,4 +610,310 @@ extern "C" __global__ __launch_bounds__(256) void qw4_hc_du_m32_final_h8(
     __bf16 *__restrict__ xnorm, __bf16 *__restrict__ inj_out,
     __bf16 *__restrict__ bi, int m, float eps) {
   qw4_hc_du_m32_body<2, 0>(src, blk, inj, hid, nw, wdn, wij, wup, part, bar, xnorm, inj_out, bi, m, eps);
+}
+
+// Multi-row MF=4 (m in 33..=64) fused HC Down+Up: 4 chunks of 4 K-steps = 4x NT FP8 weight reuse,
+// 40 KiB LDS, 0 spills, single 64-WG launch for high-concurrency decode.
+template <int MODE, int NINJ>
+__device__ __forceinline__ void qw4_hc_du_m64_body(
+    const __bf16 *__restrict__ src, const __bf16 *__restrict__ blk, const __bf16 *__restrict__ inj,
+    __bf16 *__restrict__ hid, const __bf16 *__restrict__ nw,
+    const unsigned char *__restrict__ wdn, const __bf16 *__restrict__ wij,
+    const unsigned char *__restrict__ wup,
+    float *__restrict__ part, unsigned int *__restrict__ bar,
+    __bf16 *__restrict__ xnorm, __bf16 *__restrict__ inj_out,
+    __bf16 *__restrict__ bi, int m, float eps) {
+  __shared__ union {
+    float red[8][64][16];
+    __bf16 s_lora[64][FN_R];
+  } sm;
+  __shared__ float s_up[4][16][32];
+  __shared__ float s_wsum[8];
+
+  const int wg = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+  const int row = lane & 15, kh = (lane >> 4) * 8;
+
+  // ---- Phase 1: 64 WGs = 4 streams x 16 base rows, each WG handles r0 + {0,16,32,48}
+  {
+    const int s = wg >> 4, r0 = wg & 15;
+    const int col8 = tid * 8;
+    FnVec8 wn;
+    wn.u4 = *(const uint4 *)(nw + s * FN_H + col8);
+#pragma unroll
+    for (int mf = 0; mf < 4; ++mf) {
+      const int r = r0 + mf * 16;
+      if (r < m) {
+        FnVec8 xa;
+        float acc = 0.f;
+        if constexpr (MODE == 1) {
+          xa.u4 = *(const uint4 *)(src + (long)r * FN_H + col8);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const float v = (float)xa.h[j];
+            acc = acc + v * v;
+          }
+          *(uint4 *)(hid + (long)r * FN_W + s * FN_H + col8) = xa.u4;
+        } else if constexpr (MODE == 0) {
+          xa.u4 = *(const uint4 *)(src + (long)r * FN_W + s * FN_H + col8);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const float v = (float)xa.h[j];
+            acc = acc + v * v;
+          }
+        } else {
+          const float gain = 2.f * fn_sigmoid((float)inj[(long)r * FN_NI + s] * 0.25f);
+          FnVec8 xb;
+          xa.u4 = *(const uint4 *)(src + (long)r * FN_W + s * FN_H + col8);
+          xb.u4 = *(const uint4 *)(blk + (long)r * FN_H + col8);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const float v = bf((float)xa.h[j] + (float)xb.h[j] * gain);
+            xa.h[j] = (__bf16)v;
+            acc = acc + v * v;
+          }
+          *(uint4 *)(hid + (long)r * FN_W + s * FN_H + col8) = xa.u4;
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) acc = acc + fn_dpp_xor(acc, o);
+        if (lane == 0) s_wsum[wave] = acc;
+        qw4_hc_lds_bar();
+        const float tot = ((s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3]))
+                        + ((s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]));
+        const float f = 1.f / sqrtf(tot / (float)FN_H + eps);
+        FnVec8 a;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float tt = (float)xa.h[j] * f;
+          a.h[j] = (__bf16)(tt + tt * (float)wn.h[j]);
+        }
+        *(uint4 *)(xnorm + ((long)s * 64 + r) * FN_H + col8) = a.u4;
+        if (mf < 3) qw4_hc_lds_bar();
+      }
+    }
+  }
+
+  qw4_hc_grid_bar0(bar + 0, 64u);
+
+  // ---- Phase 2: Down FP8 GEMM (64 WGs, 4 chunks of 4 K-steps = 4x NT weight reuse, 0 spills)
+  {
+    const int s = wg >> 4, tile = wg & 15;
+    const int k0 = wave * 256;
+    const __bf16 *ap[4];
+#pragma unroll
+    for (int mf = 0; mf < 4; ++mf) {
+      const int r_cl = min(mf * 16 + row, m - 1);
+      ap[mf] = xnorm + ((long)s * 64 + r_cl) * FN_H + k0 + kh;
+    }
+    const int n_row = tile * 16 + row;
+    const unsigned char *cp = wdn + (long)n_row * FN_W + s * FN_H + k0 + kh;
+    const float *sp = (const float *)(wdn + (long)FN_R * FN_W)
+                    + (long)n_row * (FN_W / 128) + (s * FN_H + k0) / 128;
+    const float sc0 = sp[0], sc1 = sp[1];
+    floatx8 acc[4];
+#pragma unroll
+    for (int mf = 0; mf < 4; ++mf) acc[mf] = {0,0,0,0,0,0,0,0};
+#pragma unroll
+    for (int base = 0; base < 16; base += 4) {
+      uint2 cw[4];
+      bf16x8 av[4][4];
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        cw[u] = qw4_hc_nt_u2(cp + (base + u) * 16);
+#pragma unroll
+        for (int mf = 0; mf < 4; ++mf) av[mf][u] = *(const bf16x8 *)(ap[mf] + (base + u) * 16);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      const float sc = (base < 8) ? sc0 : sc1;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const bf16x8 wf = fn141_deq_nn(cw[u].x, cw[u].y, sc);
+#pragma unroll
+        for (int mf = 0; mf < 4; ++mf) acc[mf] = vg_wmma(av[mf][u], wf, acc[mf]);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+    }
+#pragma unroll
+    for (int mf = 0; mf < 4; ++mf)
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        sm.red[wave][mf * 16 + (lane >> 4) * 8 + e][lane & 15] = acc[mf][e];
+    qw4_hc_lds_bar();
+    if (wave == 0) {
+      const int col = tile * 16 + (lane & 15);
+#pragma unroll
+      for (int mf = 0; mf < 4; ++mf)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int r = mf * 16 + (lane >> 4) * 8 + e;
+          if (r < m) {
+            part[((long)s * m + r) * FN_PSTR + col] =
+                ((sm.red[0][r][lane & 15] + sm.red[1][r][lane & 15])
+               + (sm.red[2][r][lane & 15] + sm.red[3][r][lane & 15]))
+              + ((sm.red[4][r][lane & 15] + sm.red[5][r][lane & 15])
+               + (sm.red[6][r][lane & 15] + sm.red[7][r][lane & 15]));
+          }
+        }
+    }
+    if constexpr (NINJ > 0) {
+      if (tile == 0) {
+        qw4_hc_lds_bar();
+        const __bf16 *wp = wij + (long)min(row, FN_NI - 1) * FN_W + s * FN_H + k0 + kh;
+        floatx8 iacc[4];
+#pragma unroll
+        for (int mf = 0; mf < 4; ++mf) iacc[mf] = {0,0,0,0,0,0,0,0};
+#pragma unroll 1
+        for (int ks = 0; ks < 16; ++ks) {
+          const bf16x8 wf = *(const bf16x8 *)(wp + ks * 16);
+#pragma unroll
+          for (int mf = 0; mf < 4; ++mf)
+            iacc[mf] = vg_wmma(*(const bf16x8 *)(ap[mf] + ks * 16), wf, iacc[mf]);
+        }
+#pragma unroll
+        for (int mf = 0; mf < 4; ++mf)
+#pragma unroll
+          for (int e = 0; e < 8; ++e)
+            sm.red[wave][mf * 16 + (lane >> 4) * 8 + e][lane & 15] = iacc[mf][e];
+        qw4_hc_lds_bar();
+        if (wave == 0 && (lane & 15) < FN_NI) {
+          const int col = FN_R + (lane & 15);
+#pragma unroll
+          for (int mf = 0; mf < 4; ++mf)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              const int r = mf * 16 + (lane >> 4) * 8 + e;
+              if (r < m) {
+                part[((long)s * m + r) * FN_PSTR + col] =
+                    ((sm.red[0][r][lane & 15] + sm.red[1][r][lane & 15])
+                   + (sm.red[2][r][lane & 15] + sm.red[3][r][lane & 15]))
+                  + ((sm.red[4][r][lane & 15] + sm.red[5][r][lane & 15])
+                   + (sm.red[6][r][lane & 15] + sm.red[7][r][lane & 15]));
+              }
+            }
+        }
+      }
+    }
+  }
+
+  qw4_hc_grid_bar0(bar + 1, 64u);
+
+  // ---- Phase 3a: Reduce 4 stream partials -> s_lora[0..m][0..256] in LDS
+  for (int r = 0; r < m; ++r) {
+    const float v = (part[((long)0 * m + r) * FN_PSTR + tid] + part[((long)1 * m + r) * FN_PSTR + tid])
+                  + (part[((long)2 * m + r) * FN_PSTR + tid] + part[((long)3 * m + r) * FN_PSTR + tid]);
+    sm.s_lora[r][tid] = (__bf16)fn_silu(bf(v) * 0.25f);
+  }
+  if constexpr (NINJ > 0) {
+    if (wg == 0) {
+      for (int idx = tid; idx < m * FN_NI; idx += 256) {
+        const int r = idx >> 2, c = idx & 3;
+        const float v = (part[((long)0 * m + r) * FN_PSTR + FN_R + c] + part[((long)1 * m + r) * FN_PSTR + FN_R + c])
+                      + (part[((long)2 * m + r) * FN_PSTR + FN_R + c] + part[((long)3 * m + r) * FN_PSTR + FN_R + c]);
+        inj_out[(long)r * FN_NI + c] = (__bf16)bf(v);
+      }
+    }
+  }
+  qw4_hc_lds_bar();
+
+  // ---- Phase 3b: Up FP8 GEMM (64 WGs x 32 cols, 4 chunks of 4 steps = 4x NT weight reuse)
+  const int s = wave & 3, ct = wave >> 2;
+  const int c0 = wg * 32 + ct * 16;
+  const long wn = (long)(s * FN_H + c0 + row);
+  const unsigned char *cp = wup + wn * FN_R + kh;
+  const float *sp = (const float *)(wup + (long)FN_W * FN_R) + wn * 4;
+  const float sc0 = sp[0], sc1 = sp[1], sc2 = sp[2], sc3 = sp[3];
+  int r_cl[4];
+#pragma unroll
+  for (int mf = 0; mf < 4; ++mf) r_cl[mf] = min(mf * 16 + row, m - 1);
+  const int out_c = ct * 16 + (lane & 15);
+  floatx8 acc[4];
+#pragma unroll
+  for (int mf = 0; mf < 4; ++mf) acc[mf] = {0,0,0,0,0,0,0,0};
+#pragma unroll
+  for (int base = 0; base < 16; base += 4) {
+    uint2 cw[4];
+    bf16x8 av[4][4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      cw[u] = qw4_hc_nt_u2(cp + (base + u) * 16);
+#pragma unroll
+      for (int mf = 0; mf < 4; ++mf)
+        av[mf][u] = *(const bf16x8 *)(&sm.s_lora[r_cl[mf]][(base + u) * 16 + kh]);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    const float sc = (base == 0) ? sc0 : ((base == 4) ? sc1 : ((base == 8) ? sc2 : sc3));
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const bf16x8 wf = fn141_deq_nn(cw[u].x, cw[u].y, sc);
+#pragma unroll
+      for (int mf = 0; mf < 4; ++mf) acc[mf] = vg_wmma(av[mf][u], wf, acc[mf]);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  }
+  // Epilogue: 4 passes of 16 rows reusing s_up[4][16][32]
+#pragma unroll
+  for (int mf = 0; mf < 4; ++mf) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int rl = (lane >> 4) * 8 + e, r = mf * 16 + rl;
+      if (r < m) {
+        const float g = bf(acc[mf][e]);
+        const float xn = (float)xnorm[((long)s * 64 + r) * FN_H + wg * 32 + out_c];
+        s_up[s][rl][out_c] = qw4_hc_fast_sigmoid(g) * xn;
+      }
+    }
+    qw4_hc_lds_bar();
+    const int n_rows = min(16, max(0, m - mf * 16));
+    for (int idx = tid; idx < n_rows * 32; idx += 256) {
+      const int rl = idx >> 5, cc = idx & 31;
+      const float a = (s_up[0][rl][cc] + s_up[1][rl][cc]) + (s_up[2][rl][cc] + s_up[3][rl][cc]);
+      bi[(long)(mf * 16 + rl) * FN_H + wg * 32 + cc] = (__bf16)(a * 0.25f);
+    }
+    if (mf < 3) qw4_hc_lds_bar();
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256) void qw4_hc_du_m64_mix_h8(
+    const __bf16 *__restrict__ src, const __bf16 *__restrict__ blk, const __bf16 *__restrict__ inj,
+    __bf16 *__restrict__ hid, const __bf16 *__restrict__ nw,
+    const unsigned char *__restrict__ wdn, const __bf16 *__restrict__ wij,
+    const unsigned char *__restrict__ wup,
+    float *__restrict__ part, unsigned int *__restrict__ bar,
+    __bf16 *__restrict__ xnorm, __bf16 *__restrict__ inj_out,
+    __bf16 *__restrict__ bi, int m, float eps) {
+  qw4_hc_du_m64_body<0, 1>(src, blk, inj, hid, nw, wdn, wij, wup, part, bar, xnorm, inj_out, bi, m, eps);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qw4_hc_du_m64_expand_h8(
+    const __bf16 *__restrict__ src, const __bf16 *__restrict__ blk, const __bf16 *__restrict__ inj,
+    __bf16 *__restrict__ hid, const __bf16 *__restrict__ nw,
+    const unsigned char *__restrict__ wdn, const __bf16 *__restrict__ wij,
+    const unsigned char *__restrict__ wup,
+    float *__restrict__ part, unsigned int *__restrict__ bar,
+    __bf16 *__restrict__ xnorm, __bf16 *__restrict__ inj_out,
+    __bf16 *__restrict__ bi, int m, float eps) {
+  qw4_hc_du_m64_body<1, 1>(src, blk, inj, hid, nw, wdn, wij, wup, part, bar, xnorm, inj_out, bi, m, eps);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qw4_hc_du_m64_combine_h8(
+    const __bf16 *__restrict__ src, const __bf16 *__restrict__ blk, const __bf16 *__restrict__ inj,
+    __bf16 *__restrict__ hid, const __bf16 *__restrict__ nw,
+    const unsigned char *__restrict__ wdn, const __bf16 *__restrict__ wij,
+    const unsigned char *__restrict__ wup,
+    float *__restrict__ part, unsigned int *__restrict__ bar,
+    __bf16 *__restrict__ xnorm, __bf16 *__restrict__ inj_out,
+    __bf16 *__restrict__ bi, int m, float eps) {
+  qw4_hc_du_m64_body<2, 1>(src, blk, inj, hid, nw, wdn, wij, wup, part, bar, xnorm, inj_out, bi, m, eps);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qw4_hc_du_m64_final_h8(
+    const __bf16 *__restrict__ src, const __bf16 *__restrict__ blk, const __bf16 *__restrict__ inj,
+    __bf16 *__restrict__ hid, const __bf16 *__restrict__ nw,
+    const unsigned char *__restrict__ wdn, const __bf16 *__restrict__ wij,
+    const unsigned char *__restrict__ wup,
+    float *__restrict__ part, unsigned int *__restrict__ bar,
+    __bf16 *__restrict__ xnorm, __bf16 *__restrict__ inj_out,
+    __bf16 *__restrict__ bi, int m, float eps) {
+  qw4_hc_du_m64_body<2, 0>(src, blk, inj, hid, nw, wdn, wij, wup, part, bar, xnorm, inj_out, bi, m, eps);
 }

@@ -32,7 +32,7 @@ use saber_serve::sampling::DefaultSampling;
 use serde::{Deserialize, Serialize};
 
 use super::run::MAX_ROWS;
-use super::worker::{RowOut, RowReq, MAX_SEQS};
+use super::worker::{RowOut, RowReq};
 
 /// The Flash-Next vocabulary (the head's rows).
 pub const VOCAB: usize = super::exec::VOCAB as usize;
@@ -623,24 +623,27 @@ pub fn scheduler_config(
             (t.saturating_sub(u64::from(width.max(1)) + 1) / 256) * 256
         );
     }
-    let kv_tokens = kv_tokens.unwrap_or(u64::from(MAX_SEQS) * u64::from(max_ctx));
+    let max_seqs = super::worker::max_seqs();
+    let kv_tokens = kv_tokens.unwrap_or(u64::from(max_seqs) * u64::from(max_ctx));
     let kv = KvGeometry {
         block_tokens: 16,
         bytes_per_token_per_rank: 13_312,
     };
-    let mut buckets: Vec<Bucket> = super::worker::BUCKETS
+    let mut buckets: Vec<Bucket> = super::worker::active_buckets()
         .iter()
         .map(|&b| Bucket::decode(b, width.max(1), max_ctx, true))
         .collect();
     if mixed {
         buckets.push(Bucket::prefill(MIXED_PACK_RUNG, max_ctx, true));
+    } else if busy > 0 && busy < MAX_ROWS {
+        buckets.push(Bucket::prefill(busy, max_ctx, true));
     }
     buckets.push(Bucket::prefill(MAX_ROWS, max_ctx, true));
     if wide > MAX_ROWS {
         buckets.push(Bucket::prefill(wide, max_ctx, true));
     }
     let gdn_slot = 36 * 24 * 128 * 128 * 2;
-    let n = u64::from(MAX_SEQS);
+    let n = u64::from(max_seqs);
     let probe = SchedulerConfig::for_mock(
         buckets.clone(),
         2,
@@ -816,10 +819,11 @@ pub fn start(
             saber_serve::qwen4::MAX_RESPONSE_TOKENS,
         );
     }
+    let max_seqs = super::worker::max_seqs();
     println!(
         "fnserve: template {} (reasoning_effort xhigh|medium|low), tokenizer {}, eos {eos:?}, \
-         default sampling {sampling:?}, parsers tool {:?} reasoning {:?}, buckets 1/2/4/8 x width {width}, \
-         prefill rungs {:?} (beside decode: {}), max ctx {max_ctx}, {MAX_SEQS} sequences, thinking by default {thinking}, \
+         default sampling {sampling:?}, parsers tool {:?} reasoning {:?}, buckets {:?} x width {width}, \
+         prefill rungs {:?} (beside decode: {}), max ctx {max_ctx}, {max_seqs} sequences, thinking by default {thinking}, \
          mixed step {}, decode steps between chunks {yield_steps}",
         if qwen4 {
             std::path::Path::new("(none: the Qwen4 encoder)").display()
@@ -829,6 +833,7 @@ pub fn start(
         tok_name.display(),
         parsers.tool_call_parser_name,
         parsers.reasoning_parser_name,
+        super::worker::active_buckets(),
         rungs,
         if busy > 0 {
             format!("<= {busy} rows")
@@ -1189,10 +1194,10 @@ mod tests {
         assert_eq!(m.max_spec_width(), 4);
         let c = scheduler_config(4096, 1, false, MAX_ROWS, 0, None).unwrap();
         let b: Vec<u32> = c.buckets.iter().map(|b| b.batch).collect();
-        assert_eq!(b, vec![1, 2, 3, 4, 6, 8]);
+        assert_eq!(b, super::super::worker::active_buckets());
         assert!(c.buckets.iter().all(|b| b.spec_width == 1));
         assert_eq!(c.prefill.sizes, vec![MAX_ROWS]);
-        assert_eq!(c.max_batch(), 8);
+        assert_eq!(c.max_batch(), super::super::worker::max_seqs());
         // FN17: the mixed form packs (the 27B's law) with a 1,024 rung below the chunk
         let x = scheduler_config(4096, 1, true, MAX_ROWS, 0, None).unwrap();
         assert!(x.mixed.enabled && x.mixed.packs());

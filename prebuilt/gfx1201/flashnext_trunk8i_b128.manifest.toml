@@ -4,7 +4,7 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_trunk8i_b128.hip"
 source_sha256 = "485a9ad61cdde98dad09bba68263d4824a26aed408d115b3fdb39e619be25a96"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "580b9bfc72bc7c01bb993adccc8a52cb09c50b3feac05d560d1e0b47e79c433a"
+build_hash = "4bdf8f559c347b1293f2917cb74dfe7600da372bc05ae9a6925f28928ecb27b4"
 hsaco = "flashnext_trunk8i_b128.hsaco"
 hsaco_sha256 = "77f59a91d311871882e395cf8d3642fe9f2c2eb9254d91fb07fb78b33c770e70"
 

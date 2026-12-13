@@ -60,7 +60,27 @@ use saber_sched::{SeqId, StepResult};
 use saber_serve::engine::SampledLogprobs;
 
 /// Sequences the decode pools hold (the conc-8 batch).
-pub const MAX_SEQS: u32 = 8;
+pub const MAX_SEQS: u32 = 16;
+
+/// Boot-time active sequence ceiling: 16 on TP=2 (64 GiB total VRAM -> 100% resident experts +
+/// c=16 serving) and 8 on TP=1 (32 GiB single GPU -> keeps 100% static VRAM expert residency).
+static ACTIVE_MAX_SEQS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(MAX_SEQS);
+
+pub fn set_max_seqs_for_tp(tp: u32) {
+    let n = if tp >= 2 { MAX_SEQS } else { 8 };
+    ACTIVE_MAX_SEQS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn max_seqs() -> u32 {
+    ACTIVE_MAX_SEQS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[must_use]
+pub fn spare_slot() -> u32 {
+    max_seqs()
+}
 /// Top-k carried per row per step (FN3's per-step top-20).
 const TOPK: usize = 20;
 const EOS: u32 = 248_046;
@@ -138,8 +158,8 @@ impl Pools {
             rows,
             tail,
         );
-        // MAX_SEQS sequences + the spare slot (the serve plane's swap)
-        let n = u64::from(MAX_SEQS) + 1;
+        // active max_seqs sequences + the spare slot (the serve plane's swap)
+        let n = u64::from(max_seqs()) + 1;
         let nbs = max_ctx.div_ceil(16) + 1;
         let sb = if state_f32 { 4 } else { 2 };
         let cb = dm.conv * conv_l * 2;
@@ -351,7 +371,7 @@ impl Pools {
         kv_mtp_dt: saber_mem::kv_tier::KvDtype,
         layout: super::seqpool::PoolsLayout,
     ) -> u64 {
-        let n = u64::from(MAX_SEQS) + 1;
+        let n = u64::from(max_seqs()) + 1;
         let nbs = u64::from(max_ctx.div_ceil(16) + 1);
         let sb = if state_f32 { 4 } else { 2 };
         // FN183: the conv rows' slot (padded under the tail; `Pools::new`'s law)
@@ -957,6 +977,11 @@ pub(super) struct Rank<'h, 'x> {
     /// FN119f, rank 0: the host's first token (and whether it took the dense row) checked against
     /// the card's walk when its `Cmd::First` is sent -- after the reply (TTFT never waits it).
     first_chk: Option<(u32, bool)>,
+    /// FN119 (`ahead`), rank 0: per-slot `(slot, host_dense, accepted, tokens)` checked against
+    /// `a.ev` when `Cmd::Commit` is sent -- after `reply.send` so decode emission never stalls on it.
+    ahead_chk: Option<Vec<(usize, bool, u32, Vec<u32>)>>,
+    /// Counter of decode steps on this rank (for sampling `hip.elapsed_ms` telemetry).
+    decode_step_n: u64,
     /// FN121 (`--fn-ple-prefetch`, `--fn-ple-trace`): the PLE gate's counters, the prefetch's,
     /// and the per-rank step / round / read records.
     pub(super) f121: super::ple121::F121,
@@ -1732,7 +1757,7 @@ impl Rank<'_, '_> {
     fn pads(&self, live: usize) -> PadLaw {
         PadLaw {
             live,
-            pad: (!self.pad_ctl).then_some(SPARE),
+            pad: (!self.pad_ctl).then_some(spare_slot()),
             // FN96: the sequence-major pools' index law
             idx: self.pools.idx_law(),
             // FN183: the live-row tail
@@ -4397,7 +4422,7 @@ fn run_rank(
                 1,
                 PadLaw {
                     live: 1,
-                    pad: Some(SPARE),
+                    pad: Some(spare_slot()),
                     idx: None,
                     tail: None,
                 },
@@ -5154,6 +5179,8 @@ fn run_rank(
         },
         front_under: None,
         first_chk: None,
+        ahead_chk: None,
+        decode_step_n: 0,
         f121: super::ple121::F121::new(f.ple_form()?, f.fn_ple_trace.as_deref(), rank)?,
         df2: None,
         tree: None,
@@ -5181,7 +5208,7 @@ fn run_rank(
             fitq_file.as_ref(),
             &f.fn_df2_hot_vocab,
             DF2_TAP_ROWS.max(u64::from(f.max_chunk())),
-            MAX_SEQS as usize + 1,
+            max_seqs() as usize + 1,
         )?;
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
@@ -5196,7 +5223,7 @@ fn run_rank(
             ckpt,
             &recs,
             DF2_TAP_ROWS.max(u64::from(f.max_chunk())),
-            MAX_SEQS as usize + 1,
+            max_seqs() as usize + 1,
         )?;
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
@@ -5224,7 +5251,7 @@ fn run_rank(
     cstop_alloc(&mut rk, f)?;
     // every pool slot starts zeroed, the spare included (FN17: a padded decode row reads and
     // writes the spare slot)
-    for s in 0..=MAX_SEQS {
+    for s in 0..=max_seqs() {
         rk.pools.zero(rk.hip, &rk.dev, s)?;
     }
     rk.hip.sync_stream(&rk.dev.stream)?;
@@ -5951,7 +5978,7 @@ fn seq_lend_boot(
         return Ok(None);
     }
     let t = Instant::now();
-    let nseq = MAX_SEQS;
+    let nseq = max_seqs();
     let spans = pools.lend_spans()?;
     // the host census's law (seqpool::spans) is the allocation's, span for span
     ensure!(
@@ -6068,7 +6095,7 @@ fn seq_reclaim(rk: &mut Rank<'_, '_>, s: u32) -> anyhow::Result<()> {
     let Some(sl) = rk.seql.as_mut() else {
         return Ok(());
     };
-    if s >= MAX_SEQS {
+    if s >= max_seqs() {
         return Ok(());
     }
     sl.free_for[s as usize] = 0;
@@ -6119,7 +6146,7 @@ fn seq_lend_sync(rk: &mut Rank<'_, '_>, held: &[bool]) -> anyhow::Result<()> {
         return Ok(());
     };
     let mut ok = 0u32;
-    for s in 0..MAX_SEQS as usize {
+    for s in 0..max_seqs() as usize {
         if held.get(s).copied().unwrap_or(false) {
             sl.free_for[s] = 0;
         } else {
@@ -10453,16 +10480,26 @@ pub(super) struct Decoded {
 
 /// The decode buckets a step replays (the smallest captured batch >= the live count, the rest
 /// padding). Intermediate rungs 3 and 6 eliminate 25% padding waste at 3 and 5-6 live streams.
-pub const BUCKETS: [u32; 6] = [1, 2, 3, 4, 6, 8];
+pub const BUCKETS: [u32; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+pub const BUCKETS_TP1: [u32; 6] = [1, 2, 3, 4, 6, 8];
+
+#[must_use]
+pub fn active_buckets() -> &'static [u32] {
+    if max_seqs() <= 8 {
+        &BUCKETS_TP1
+    } else {
+        &BUCKETS
+    }
+}
 
 /// The smallest bucket holding `n` live sequences.
 #[must_use]
 pub fn bucket_for(n: usize) -> u32 {
-    BUCKETS
+    active_buckets()
         .iter()
         .copied()
         .find(|&b| b as usize >= n)
-        .unwrap_or(MAX_SEQS)
+        .unwrap_or_else(max_seqs)
 }
 
 /// What a row of a pick asks beyond the greedy id: logits at `probes` (the KL gate's reference
@@ -12089,7 +12126,7 @@ fn lazy_precapture(
                     forms.push((1, tree_rows));
                 }
                 forms.push((1, 1));
-                for &b in &BUCKETS {
+                for &b in active_buckets() {
                     if fallback_first_band && bi > 0 && b > 1 {
                         continue;
                     }
@@ -12269,7 +12306,7 @@ fn lazy_precapture_recorded(
         };
         let pos = vec![p; bucket as usize];
         if w > rk.pools.pool_w
-            || !BUCKETS.contains(&bucket)
+            || !active_buckets().contains(&bucket)
             || saber_kernels::fn19::short_rows(&pos, w) != short
         {
             unmatched += 1;
@@ -16124,7 +16161,7 @@ pub(super) fn decode_step_with(
         wu - 1
     );
     ensure!(
-        n >= 1 && n <= b && b <= MAX_SEQS as usize,
+        n >= 1 && n <= b && b <= max_seqs() as usize,
         "{n} live rows in bucket {b}"
     );
     ensure!(
@@ -16984,30 +17021,36 @@ pub(super) fn decode_step_with(
     }
     let tr = Instant::now();
     lap(&mut stat, "wait");
-    stat.dev_ms = f64::from(rk.hip.elapsed_ms(&rk.dev.step_ev.0, &rk.dev.step_ev.1)?);
-    if let Some(o) = rk.ov112.as_mut() {
-        o.dev_ms += f64::from(rk.hip.elapsed_ms(&rk.dev.step_ev.1, &o.ev)?);
-    }
-    rk.dev.waits.borrow_mut().push((
-        wkey,
-        (tr - t0).as_secs_f64() * 1e3,
-        (tr - tw).as_secs_f64() * 1e3,
-        (tr - t_ev0).as_secs_f64() * 1e3 - stat.dev_ms,
-    ));
-    for k in 0..std::mem::take(&mut rk.dev.gate_used) {
-        let (a, b) = &rk.dev.gate_pool[k];
-        stat.gate_ms += f64::from(rk.hip.elapsed_ms(a, b)?);
-        stat.gate_n += 1;
-    }
-    if at_l1 {
-        // FN58b: the device idle at the PLE layer's gate (layer 0's end -> the layer-1 graph's
-        // start: the late gather, the copy, the host's issue) and where the copy landed against
-        // layer 0's end (< 0: before it)
-        let ov = rk.ple_ov.as_ref().context("ple_ov")?;
-        let gap = f64::from(rk.hip.elapsed_ms(&ov.ev.0, &ov.ev.2)?);
-        let cp = f64::from(rk.hip.elapsed_ms(&ov.ev.0, &ov.ev.1)?);
-        *stat.host.entry("ple_gate_wait").or_insert(0.0) += gap.max(0.0);
-        *stat.host.entry("ple_copy_vs_l0").or_insert(0.0) += cp;
+    let step_idx = rk.decode_step_n;
+    rk.decode_step_n = step_idx.wrapping_add(1);
+    let sample_timing = rk.dev.op_timing || (step_idx & 63) == 0;
+    let gate_used = std::mem::take(&mut rk.dev.gate_used);
+    if sample_timing {
+        stat.dev_ms = f64::from(rk.hip.elapsed_ms(&rk.dev.step_ev.0, &rk.dev.step_ev.1)?);
+        if let Some(o) = rk.ov112.as_mut() {
+            o.dev_ms += f64::from(rk.hip.elapsed_ms(&rk.dev.step_ev.1, &o.ev)?);
+        }
+        rk.dev.waits.borrow_mut().push((
+            wkey,
+            (tr - t0).as_secs_f64() * 1e3,
+            (tr - tw).as_secs_f64() * 1e3,
+            (tr - t_ev0).as_secs_f64() * 1e3 - stat.dev_ms,
+        ));
+        for k in 0..gate_used {
+            let (a, b) = &rk.dev.gate_pool[k];
+            stat.gate_ms += f64::from(rk.hip.elapsed_ms(a, b)?);
+            stat.gate_n += 1;
+        }
+        if at_l1 {
+            // FN58b: the device idle at the PLE layer's gate (layer 0's end -> the layer-1 graph's
+            // start: the late gather, the copy, the host's issue) and where the copy landed against
+            // layer 0's end (< 0: before it)
+            let ov = rk.ple_ov.as_ref().context("ple_ov")?;
+            let gap = f64::from(rk.hip.elapsed_ms(&ov.ev.0, &ov.ev.2)?);
+            let cp = f64::from(rk.hip.elapsed_ms(&ov.ev.0, &ov.ev.1)?);
+            *stat.host.entry("ple_gate_wait").or_insert(0.0) += gap.max(0.0);
+            *stat.host.entry("ple_copy_vs_l0").or_insert(0.0) += cp;
+        }
     }
     rk.trace_meta = (
         saber_mem::route_trace::StepKind::Decode,
@@ -17844,6 +17887,7 @@ fn mtp_stash_row(
 }
 
 /// The spare pool slot (a swap's third place).
+#[allow(dead_code)]
 const SPARE: u32 = MAX_SEQS;
 
 /// FN45c2 / FN45c3: one prompt chunk through the PROMPT / CONVERSATION CACHE. (1) While BOTH
@@ -18916,9 +18960,9 @@ fn apply(
                 }
                 if st.slots[t as usize].is_some() {
                     // t holds a prefilling sequence: t -> spare, s -> t, spare -> s
-                    rk.pools.move_slot(rk.hip, &rk.dev, t, SPARE)?;
+                    rk.pools.move_slot(rk.hip, &rk.dev, t, spare_slot())?;
                     rk.pools.move_slot(rk.hip, &rk.dev, s, t)?;
-                    rk.pools.move_slot(rk.hip, &rk.dev, SPARE, s)?;
+                    rk.pools.move_slot(rk.hip, &rk.dev, spare_slot(), s)?;
                     st.slots.swap(s as usize, t as usize);
                     if let Some(d) = rk.df2.as_mut() {
                         d.swap(s as usize, t as usize);
@@ -19018,7 +19062,7 @@ fn apply(
                 .map(|p| (p.kn, p.bucket, p.df2_mode, p.df2_kept_rows));
             // FN17: the pad rows' slot is never a sequence's home (a swap passes through it)
             ensure!(
-                st.slots[SPARE as usize].is_none(),
+                st.slots[spare_slot() as usize].is_none(),
                 "decode: the spare slot holds a sequence"
             );
             let mut lives: Vec<Live> = Vec::with_capacity(n);
@@ -19381,7 +19425,19 @@ fn apply(
             // QW4-DFP-B1 / Wave 2B: the DFlash2 drafter after the commit (with FN119 GPU issue-ahead)
             if super::df2spec::on(f) {
                 let df2_ahead = rk.ahead.as_ref().is_some_and(|a| a.df2_mode);
-                let k_out = df2_next_k(st);
+                let k_out = df2_next_k_opt(st);
+                if k_out == 0 {
+                    // Adaptive spec-off at high concurrency (e.g. b >= 12 -> w=1): drain any
+                    // pending ahead round, keep DF2 KV rings warm with 1-row append, skip draft.
+                    if let Some(iss) = issued.filter(|i| df2_ahead && i.round) {
+                        let _ = iss;
+                        if let Some(d) = rk.df2.as_mut() {
+                            d.drain_ahead()?;
+                        }
+                    }
+                    df2_append(rk, st, &pend.pos0, w, acc, false)?;
+                    return Ok((Vec::new(), Vec::new()));
+                }
                 let tree_rows = if n == 1 { f.spec_tree_rows() } else { 0 };
                 if let Some(iss) = issued.filter(|i| df2_ahead && i.round) {
                     if !*redo && iss.kn as usize == k_out && iss.tree_rows == tree_rows {
@@ -19654,19 +19710,29 @@ fn apply(
                 .as_ref()
                 .context("first round: an empty slot")?
                 .len;
-            let k_out = df2_next_k(st);
-            let tree_rows = if st.ready == 1 { f.spec_tree_rows() } else { 0 };
-            let (d, plan) =
-                df2_slot_rounds_tree_hook(rk, recs, &[(s, *tok, pos)], k_out, &[], tree_rows, || {
-                    Ok(())
-                })?;
-            if let Some(lv) = st.slots[s].as_mut() {
-                lv.drafts = d.into_iter().next().unwrap_or_default();
-                lv.tree_plan = plan;
-                lv.next = *tok;
-                lookup_extend(lv, &[*tok]);
+            let k_out = df2_next_k_opt(st);
+            if k_out == 0 {
+                if let Some(lv) = st.slots[s].as_mut() {
+                    lv.drafts.clear();
+                    lv.tree_plan = None;
+                    lv.next = *tok;
+                    lookup_extend(lv, &[*tok]);
+                }
+                st.ms.firsts += 1;
+            } else {
+                let tree_rows = if st.ready == 1 { f.spec_tree_rows() } else { 0 };
+                let (d, plan) =
+                    df2_slot_rounds_tree_hook(rk, recs, &[(s, *tok, pos)], k_out, &[], tree_rows, || {
+                        Ok(())
+                    })?;
+                if let Some(lv) = st.slots[s].as_mut() {
+                    lv.drafts = d.into_iter().next().unwrap_or_default();
+                    lv.tree_plan = plan;
+                    lv.next = *tok;
+                    lookup_extend(lv, &[*tok]);
+                }
+                st.ms.firsts += 1;
             }
-            st.ms.firsts += 1;
         }
         Cmd::First { slot, tok, .. }
             if st.asw.is_some_and(|a| a.df2) && rk.first_dev.is_none() && !rk.front_done =>
@@ -20238,6 +20304,16 @@ fn apply(
 /// QW4-DFP-B1: the DFlash2 rounds for `(pool slot, anchor, anchor position)`, sequential on rank
 /// QW4-DF2-P1: how many draft positions (`1..=BLOCK - 1`) the next DF2 round needs for the
 /// ready set's bucket (`8:3` -> `k_out = 2`, `4:5` -> `4`, `1:8`/`2:8` -> `7`).
+fn df2_next_k_opt(st: &SrvState) -> usize {
+    let kmax = super::df2spec::BLOCK as usize - 1;
+    let k = next_k(st) as usize;
+    if k == 0 {
+        0
+    } else {
+        k.clamp(1, kmax)
+    }
+}
+
 fn df2_next_k(st: &SrvState) -> usize {
     let kmax = super::df2spec::BLOCK as usize - 1;
     let k = next_k(st) as usize;
@@ -20793,7 +20869,7 @@ fn mtp_step(
     if st.ds.ahead() && rk.ahead.is_some() {
         let df2_mode = rk.ahead.as_ref().is_some_and(|a| a.df2_mode);
         let kn = if df2_mode {
-            df2_next_k(st) as u32
+            df2_next_k_opt(st) as u32
         } else {
             next_k(st)
         };
@@ -20958,32 +21034,20 @@ fn mtp_step(
             }
         }
     }
-    // FN119 (`ahead`): the card's walk (both ranks ran it) == the host's, or the round is re-run
-    let mut redo = false;
+    // FN119 (`ahead`): defer `a.ev` sync + host-vs-device parity check to `lead(Cmd::Commit)`
+    // (after `reply.send`), mirroring `first_chk` so SSE token emission never waits on `a.ev`.
+    let redo = false;
     if ahead_step {
-        let a = rk.ahead.as_mut().context("FN119: the ahead")?;
-        rk.hip.sync_event(&a.ev)?;
-        for (i, &(slot, _)) in per.iter().enumerate() {
-            let (fl, dacc, dtok) = a.result(slot);
-            ensure!(
-                fl & super::dstep::AHEAD_TIMEOUT == 0,
-                "FN119: the peer's seam never landed in the window (flags {fl:#x})"
-            );
-            let host_dense =
-                walks[i].dense.is_some() || dense_rows.iter().any(|&r| r as usize / wu == slot);
-            if fl == 0 {
-                ensure!(
-                    !host_dense && dtok == walks[i].tokens && dacc == walks[i].accepted(),
-                    "FN119: the device walk committed {dtok:?} (acc {dacc}), the host {:?} (dense \
-                     {host_dense}): the twin's law is broken",
-                    walks[i].tokens
-                );
-                a.c.equal += 1;
-            } else {
-                a.c.refused += 1;
-                redo = true;
-            }
-        }
+        let chk: Vec<(usize, bool, u32, Vec<u32>)> = per
+            .iter()
+            .enumerate()
+            .map(|(i, &(slot, _))| {
+                let host_dense =
+                    walks[i].dense.is_some() || dense_rows.iter().any(|&r| r as usize / wu == slot);
+                (slot, host_dense, walks[i].accepted(), walks[i].tokens.clone())
+            })
+            .collect();
+        rk.ahead_chk = Some(chk);
     }
     if st.dchk.is_some() {
         let t0 = Instant::now();
@@ -22912,8 +22976,9 @@ fn lead(
     cmd: &Cmd,
 ) -> anyhow::Result<(Vec<RowOut>, Vec<Vec<f32>>)> {
     let fixed;
-    let cmd = match (cmd, rk.first_chk.take()) {
-        (Cmd::First { slot, tok, .. }, Some((t, hd))) => {
+    let cmd = match (cmd, rk.first_chk.take(), rk.ahead_chk.take()) {
+        (Cmd::First { slot, tok, .. }, Some((t, hd)), ah) => {
+            rk.ahead_chk = ah;
             fixed = Cmd::First {
                 slot: *slot,
                 tok: *tok,
@@ -22921,8 +22986,32 @@ fn lead(
             };
             &fixed
         }
-        (_, x) => {
-            rk.first_chk = x;
+        (
+            Cmd::Commit {
+                acc,
+                last,
+                kn,
+                dchk,
+                tree_path,
+                ..
+            },
+            fc,
+            Some(chk),
+        ) => {
+            rk.first_chk = fc;
+            fixed = Cmd::Commit {
+                acc: acc.clone(),
+                last: last.clone(),
+                kn: *kn,
+                redo: ahead_check(rk, &chk)?,
+                dchk: dchk.clone(),
+                tree_path: tree_path.clone(),
+            };
+            &fixed
+        }
+        (_, fc, ah) => {
+            rk.first_chk = fc;
+            rk.ahead_chk = ah;
             cmd
         }
     };
@@ -22938,6 +23027,36 @@ fn lead(
         }
     }
     applied(rk, em, ple, ph, recs, cfg, f, gr, dp, st, cmd)
+}
+
+/// FN119 (`ahead`), rank 0: verify the device walk (`a.ev`) matched the host's walk, or return
+/// `redo = true` if any slot refused. Runs in `lead(Cmd::Commit)` after `reply.send`.
+fn ahead_check(
+    rk: &mut Rank<'_, '_>,
+    chk: &[(usize, bool, u32, Vec<u32>)],
+) -> anyhow::Result<bool> {
+    let a = rk.ahead.as_mut().context("FN119: the ahead")?;
+    rk.hip.sync_event(&a.ev)?;
+    let mut redo = false;
+    for (slot, host_dense, hacc, htoks) in chk {
+        let (fl, dacc, dtok) = a.result(*slot);
+        ensure!(
+            fl & super::dstep::AHEAD_TIMEOUT == 0,
+            "FN119: the peer's seam never landed in the window (flags {fl:#x})"
+        );
+        if fl == 0 {
+            ensure!(
+                !*host_dense && dtok == *htoks && dacc == *hacc,
+                "FN119: the device walk committed {dtok:?} (acc {dacc}), the host {htoks:?} \
+                 (dense {host_dense}): the twin's law is broken"
+            );
+            a.c.equal += 1;
+        } else {
+            a.c.refused += 1;
+            redo = true;
+        }
+    }
+    Ok(redo)
 }
 
 /// FN119f, rank 0: the card's walk of a prompt's first token (both ranks ran it) == the host's
@@ -23248,7 +23367,7 @@ fn serve_job(
     };
     match job {
         SrvJob::Admit(seq, tokens) => {
-            let slot = (st.ready..MAX_SEQS as usize)
+            let slot = (st.ready..max_seqs() as usize)
                 .find(|&i| st.slots[i].is_none())
                 .context("no free pool slot (the scheduler admitted a ninth sequence)")?
                 as u32;
@@ -23866,7 +23985,7 @@ fn serve_rank(
     let mut st = SrvState {
         couple_seeds: BTreeMap::new(),
         df2_cp: Vec::new(),
-        slots: vec![None; MAX_SEQS as usize + 1],
+        slots: vec![None; max_seqs() as usize + 1],
         ready: 0,
         last_lg: 0,
         last_rows: 0,
@@ -24558,7 +24677,7 @@ fn kv_pages_lines(rk: &Rank<'_, '_>) -> anyhow::Result<()> {
             (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
         })
     };
-    for slot in 0..=MAX_SEQS {
+    for slot in 0..=max_seqs() {
         for l in 0..=geo_layers() as usize {
             let Some(tl) = super::kvwire::tier_layer(l as i32) else {
                 continue;
@@ -25397,7 +25516,7 @@ mod pick_tests {
     #[test]
     fn the_device_pick_class_and_selftest_rows_are_as_declared() {
         assert_eq!(pick_class_bytes(false), 256);
-        assert_eq!(pick_class_bytes(true), 8 * 5 * 512);
+        assert_eq!(pick_class_bytes(true), u64::from(MAX_SEQS) * 5 * 512);
         // eight patterns, each a whole row; pattern 3 puts one value > 32 binades above the rest
         // (the kernel's radix fallback) and pattern 1 ties the whole row
         let n = VOCAB as usize / 2;

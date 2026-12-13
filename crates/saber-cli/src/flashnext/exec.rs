@@ -1425,6 +1425,29 @@ impl FarChan {
         b.extend_from_slice(&0i32.to_le_bytes());
         b
     }
+
+    /// 64-WG (`BN=32`) variant using private `[512..576)` words in `ar_flags` and `ar_seq`.
+    #[must_use]
+    pub fn blob_n32(&self, red: u64) -> Vec<u8> {
+        let f_off = (super::dev::MIX32_FLAG0 - super::dev::MIX_FLAG0) * 4;
+        let c_off = (super::dev::MIX32_CTR0 - super::dev::MIX_CTR0) * 4;
+        let mut b = Vec::with_capacity(72);
+        for x in [
+            self.peer,
+            self.my,
+            self.pflags + f_off,
+            self.mflags + f_off,
+            self.ctr + c_off,
+            red,
+            self.diag,
+            0,
+        ] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&(self.stride16 as i32).to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b
+    }
 }
 
 /// FN85: the next combine mix reduces its `blk` (this rank's partial) in its prologue over `ch`
@@ -3318,6 +3341,17 @@ impl<'d> Emitter<'d> {
             mi(n),
         ];
         let far = n == geo_h && self.mix_next.is_some();
+        let use_n32 = (1..=16).contains(&m)
+            && n % 32 == 0
+            && std::env::var("SABER_I8P_N32").as_deref() != Ok("0")
+            && self
+                .d
+                .get(if far {
+                    "fn164i_far_p8w8_n32_h2048"
+                } else {
+                    "fn111i_t8_p8w8_n32_ldc"
+                })
+                .is_ok();
         if far {
             ensure!(
                 geo_h == 2048,
@@ -3325,19 +3359,25 @@ impl<'d> Emitter<'d> {
             );
             let ch = self.mix_next.take().context("FN164: the channel")?;
             let red = self.s(m * geo_h * 2)?;
-            args.push(Arg::Blob(ch.blob(red)));
+            args.push(Arg::Blob(if use_n32 {
+                ch.blob_n32(red)
+            } else {
+                ch.blob(red)
+            }));
             self.mix_red = Some(red);
             self.ar_mix += 1;
         }
-        let sym = match (m, far) {
-            (1..=16, true) => "fn164i_far_p8w8_n64_h2048",
-            (1..=16, false) => "fn111i_t8_p8w8_n64_ldc",
-            (17..=32, true) => "fn164i_far_p8w8_n64_mt2_h2048",
-            (17..=32, false) => "fn111i_t8_p8w8_n64_mt2_ldc",
-            (_, true) => "fn164i_far_p8w8_n64_mt4_h2048",
-            (_, false) => "fn111i_t8_p8w8_n64_mt4_ldc",
+        let (sym, bn) = match (m, far, use_n32) {
+            (1..=16, true, true) => ("fn164i_far_p8w8_n32_h2048", 32u64),
+            (1..=16, false, true) => ("fn111i_t8_p8w8_n32_ldc", 32u64),
+            (1..=16, true, false) => ("fn164i_far_p8w8_n64_h2048", 64),
+            (1..=16, false, false) => ("fn111i_t8_p8w8_n64_ldc", 64),
+            (17..=32, true, _) => ("fn164i_far_p8w8_n64_mt2_h2048", 64),
+            (17..=32, false, _) => ("fn111i_t8_p8w8_n64_mt2_ldc", 64),
+            (_, true, _) => ("fn164i_far_p8w8_n64_mt4_h2048", 64),
+            (_, false, _) => ("fn111i_t8_p8w8_n64_mt4_ldc", 64),
         };
-        self.run(sym, [n / 64, 1, 1], 128, args, Group::Proj)
+        self.run(sym, [n / bn, 1, 1], 128, args, Group::Proj)
     }
 
     /// FN86b: the W8 GEMM of [`Self::w8_gemm`] on an activation a fused producer already
@@ -3879,7 +3919,7 @@ impl<'d> Emitter<'d> {
             && !dq_down
             && !dq_up
             && out == MixOut::Bf16
-            && (1..=32).contains(&m)
+            && (1..=64).contains(&m)
             && rp.is_none()
             && pre.is_none()
             && self.route_form != moe::RouteForm::Shipped
@@ -3894,16 +3934,29 @@ impl<'d> Emitter<'d> {
                     MixMode::Combine => "qw4_hc_du_combine_h8",
                     MixMode::Final => "qw4_hc_du_final_h8",
                 }
-            } else {
+            } else if m <= 32 {
                 match mode {
                     MixMode::Mix => "qw4_hc_du_m32_mix_h8",
                     MixMode::Expand => "qw4_hc_du_m32_expand_h8",
                     MixMode::Combine => "qw4_hc_du_m32_combine_h8",
                     MixMode::Final => "qw4_hc_du_m32_final_h8",
                 }
+            } else {
+                match mode {
+                    MixMode::Mix => "qw4_hc_du_m64_mix_h8",
+                    MixMode::Expand => "qw4_hc_du_m64_expand_h8",
+                    MixMode::Combine => "qw4_hc_du_m64_combine_h8",
+                    MixMode::Final => "qw4_hc_du_m64_final_h8",
+                }
             };
             if self.d.get(fus_sym).is_ok() {
-                let xnorm_rows = if m <= 16 { 16u64 } else { 32u64 };
+                let xnorm_rows = if m <= 16 {
+                    16u64
+                } else if m <= 32 {
+                    32u64
+                } else {
+                    64u64
+                };
                 let part_f = self.s(4 * m * 272 * 4)?;
                 let bar_f = if self.hc_bar != 0 {
                     self.hc_bar
@@ -4240,6 +4293,12 @@ impl<'d> Emitter<'d> {
                 let sm_k = if k + 1 == k_slices { mh - row0 } else { sm };
                 let byte_off_k = row0 * 1600;
                 let blk_k = sdma.out_base + row0 * geo_h * 2;
+                // CP-wait for peer's SDMA slice before launching unpack_add (zero CU spin power).
+                self.push_aux(RecAux::WaitValGte {
+                    on_ar: false,
+                    word: sdma.my_ready + k * 4,
+                    value: sdma.seq,
+                });
                 self.run(
                     "qw4_ar_sdma_wht6_unpack_add",
                     [sm_k.min(64), 1, 1],
@@ -4502,6 +4561,12 @@ impl<'d> Emitter<'d> {
             let sm_k = if k + 1 == k_slices { m - row0 } else { sm };
             let byte_off_k = row0 * 1600;
             let blk_k = sdma.out_base + row0 * geo_h * 2;
+            // CP-wait for peer's SDMA slice before launching unpack_add (zero CU spin power).
+            self.push_aux(RecAux::WaitValGte {
+                on_ar: false,
+                word: sdma.my_ready + k * 4,
+                value: sdma.seq,
+            });
             self.run(
                 "qw4_ar_sdma_wht6_unpack_add",
                 [sm_k.min(64), 1, 1],
@@ -6462,10 +6527,8 @@ impl<'d> Emitter<'d> {
         let tm = tm_force.unwrap_or_else(|| {
             if self.dims.xtq && self.tqd4_pf_i {
                 let r = self.rm(m);
-                if r >= 4096 {
+                if r >= 2048 {
                     16
-                } else if r >= 2048 {
-                    8
                 } else if r >= 256 {
                     4
                 } else {

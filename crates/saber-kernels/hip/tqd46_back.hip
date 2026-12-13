@@ -723,7 +723,7 @@ struct Plan4 {
 
 __device__ __forceinline__ void ldw4(__amdgpu_buffer_rsrc_t rs, int soff, const Plan4& P, u32 (&w)[3]) {
 #pragma unroll
-  for (int i = 0; i < 3; i++) w[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, (int)P.off[i], soff, 0);
+  for (int i = 0; i < 3; i++) w[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, (int)P.off[i], soff, 1);
 }
 
 __device__ __forceinline__ v2i frag4(const u32 (&w)[3], const Plan4& P) {
@@ -763,7 +763,7 @@ struct Plan46 {
 };
 __device__ __forceinline__ void ldw46(__amdgpu_buffer_rsrc_t rs, int soff, const Plan46& P, u32 (&w)[3]) {
 #pragma unroll
-  for (int i = 0; i < 3; i++) w[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, (int)P.off[i], soff, 0);
+  for (int i = 0; i < 3; i++) w[i] = __builtin_amdgcn_raw_buffer_load_b32(rs, (int)P.off[i], soff, 1);
 }
 __device__ __forceinline__ v2i frag46(const u32 (&w)[3], const Plan46& P, bool is_t6) {
   v2i r;
@@ -2996,7 +2996,7 @@ static __device__ __forceinline__ void t4i_gu_db8_n4_impl(
         epi_vec(a3, 4 * np + 3, r0 + tok0, s0, z0);
       }
     }
-    if (tb0 + 16 < ntt) __syncthreads();
+    if (tb0 + 16 < ntt) m3_bar();
   }
 }
 

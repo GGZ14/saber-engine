@@ -1208,8 +1208,8 @@ impl std::fmt::Display for MsStat {
 impl AheadRt {
     pub const RP: usize = 0;
     pub const SQ: usize = AHEAD_ROWS * 32;
-    pub const OUT: usize = Self::SQ + 8 * 64;
-    pub const ROWOUT: usize = Self::OUT + 8 * 64;
+    pub const OUT: usize = Self::SQ + super::worker::MAX_SEQS as usize * 64;
+    pub const ROWOUT: usize = Self::OUT + super::worker::MAX_SEQS as usize * 64;
     pub const END: usize = Self::ROWOUT + AHEAD_ROWS * 16;
 
     /// The result block of sequence `i` read back (flags, acc, ntok, tokens).
@@ -1280,13 +1280,13 @@ impl std::fmt::Display for AheadCounts {
 }
 
 /// Whether a slot's sampling lets the device walk decide it without a refusal by construction:
-/// no penalties, logprobs inside the seam, a sampled row cut by `top_k` inside the seam with no
-/// `min_p` (a live tail or a ceiling survivor is then a tie: rare, handled by the backup).
+/// no penalties, logprobs inside the seam, and either greedy, `top_k` inside the seam, or
+/// `min_p > 0` (`fn119_draw_walk` handles `min_p` and sets `F119_TAIL` whenever the tail survives).
 #[must_use]
 pub fn ahead_sampling_ok(p: &RowParams, pen: &[u32]) -> bool {
     pen.is_empty()
         && p.logprobs.is_none_or(|k| k <= SEAM_K)
-        && (p.is_greedy() || (p.top_k >= 1 && p.top_k < SEAM_K && p.min_p <= 0.0))
+        && (p.is_greedy() || (p.top_k >= 1 && p.top_k < SEAM_K) || p.min_p > 0.0)
 }
 
 // ---------------------------------------------------------------- the oracle (`saber fn119-oracle`)

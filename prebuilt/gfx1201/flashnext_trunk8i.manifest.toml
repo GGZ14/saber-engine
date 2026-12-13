@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_trunk8i"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_trunk8i.hip"
-source_sha256 = "1dba95023180b9696f54742ccdb55b44529a020104e0e332fc21c7c249880a04"
+source_sha256 = "236aa22d90d14c3b364998bec9bb483fa2aac8a03af7441eca4ebd5086ec9f7c"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "3132fdac01450240ba564845882ce37c8eeea02ba09118e0f362b2230db64e98"
+build_hash = "cc95b8b2b17dc8961b91d9ce03d883c7a1d889d2351a0a7f55dbe47b36069bdc"
 hsaco = "flashnext_trunk8i.hsaco"
-hsaco_sha256 = "5a98c36de5640d19b81b54e8b76f7459000643009497223e0b1f46e37b63bbec"
+hsaco_sha256 = "48032b83b8ab216b5d537722c98af227a83717c398f437afc6c3e34aff2a3c68"
 
 [[kernel]]
 name = "fn111i_t8_a8w8_n64_ldc"
@@ -37,6 +37,72 @@ offset = 16
 size = 8
 value_kind = "global_buffer"
 name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel]]
+name = "fn111i_t8_p8w8_n32_ldc"
+symbol = "fn111i_t8_p8w8_n32_ldc.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 3072
+private_segment_fixed_size = 0
+vgpr_count = 113
+sgpr_count = 17
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "w"
 
 [[kernel.arg]]
 offset = 24
@@ -537,13 +603,85 @@ value_kind = "by_value"
 name = "ldc"
 
 [[kernel]]
+name = "fn164i_far_p8w8_n32_h2048"
+symbol = "fn164i_far_p8w8_n32_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 4100
+private_segment_fixed_size = 0
+vgpr_count = 115
+sgpr_count = 31
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
 name = "fn164i_far_p8w8_n64_h2048"
 symbol = "fn164i_far_p8w8_n64_h2048.kd"
 kernarg_segment_size = 128
 kernarg_segment_align = 8
 group_segment_fixed_size = 3076
 private_segment_fixed_size = 0
-vgpr_count = 180
+vgpr_count = 179
 sgpr_count = 31
 wavefront_size = 32
 max_flat_workgroup_size = 128
@@ -615,8 +753,8 @@ kernarg_segment_size = 128
 kernarg_segment_align = 8
 group_segment_fixed_size = 6148
 private_segment_fixed_size = 0
-vgpr_count = 131
-sgpr_count = 32
+vgpr_count = 130
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -687,8 +825,8 @@ kernarg_segment_size = 128
 kernarg_segment_align = 8
 group_segment_fixed_size = 12292
 private_segment_fixed_size = 0
-vgpr_count = 231
-sgpr_count = 32
+vgpr_count = 230
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 128
 

@@ -419,6 +419,11 @@ impl FnFlags {
                 self.fn_kv_ram_gib,
                 self.kv_dtype(),
                 nkv,
+            )
+            .with_max_seqs(
+                if tp >= 2 { super::worker::MAX_SEQS } else { 8 },
+                self.fn_kv_hot_gib,
+                self.fn_kv_ram_gib,
             );
             let mut lent = 0;
             if self.vram_elastic() {
@@ -587,10 +592,13 @@ impl FnFlags {
         on && self.max_chunk() > MAX_ROWS
     }
 
-    /// FN38: the chunk cap while some sequence decodes (0 = no cap): [`MAX_ROWS`] under
-    /// `--fn-wide-when idle` with a wide rung, else none.
+    /// FN38: the chunk cap while some sequence decodes (0 = no cap): explicit `--fn-busy-chunk`
+    /// if set, else [`MAX_ROWS`] under `--fn-wide-when idle` with a wide rung, else none.
     #[must_use]
     pub fn busy_chunk(&self) -> u32 {
+        if let Some(c) = self.fn_busy_chunk {
+            return c.min(self.max_chunk());
+        }
         if self.max_chunk() > MAX_ROWS && self.wide_when() == WideWhen::Idle {
             MAX_ROWS
         } else {
@@ -1110,6 +1118,10 @@ pub struct FnFlags {
     /// step's form are unchanged (ordinary unmixed steps, disjoint sequences).
     #[arg(long)]
     pub fn_prefill_yield: Option<u32>,
+    /// Cap prefill chunk tokens while decode streams are active (0 = uncapped, e.g. 512 or 1024 to
+    /// bound decode ITL p99 during mixed traffic without slowing standalone cold prefill).
+    #[arg(long)]
+    pub fn_busy_chunk: Option<u32>,
     /// Flash-Next (LR-G, an ARM; absent / 0 = today's whole reservation, the control): LAZY KV
     /// GROWTH under admission by reservation. A plain request reserves `prompt + min(max_tokens,
     /// N)` (+ the speculative overshoot) instead of `prompt + max_tokens`; a decoding sequence
@@ -3038,8 +3050,8 @@ pub enum VisionMode {
     Lazy,
 }
 
-/// FN57: the thread placement when `--fn-pin` is absent: the scheduler's (today's).
-pub const DEFAULT_FN_PIN: &str = "off";
+/// FN57: the thread placement when `--fn-pin` is absent: pin each rank's HIP + CPU pool to its GPU CCD.
+pub const DEFAULT_FN_PIN: &str = "auto";
 
 /// FN57: `--host-wait` for Flash-Next (absent = [`DEFAULT_FN_HOST_WAIT`]).
 ///
@@ -4309,6 +4321,7 @@ pub fn main(
         .map_err(|e| anyhow::anyhow!("{}: {e}", pack.display()))?;
     // QW4-WP1c: the process's boot geometry, before anything is sized (rank 1 re-enters here)
     super::set_boot_geom(&geom)?;
+    super::worker::set_max_seqs_for_tp(tp);
     super::geom_gate(&geom)?;
     // QW4-DFP: `--fn-spec dflash2` checks its flags, the drafter pack and the geometry, then
     // refuses by name until the drafter loop is wired (docs/QW4-DFLASH2.md §4)
@@ -8485,7 +8498,7 @@ mod tests {
         );
         assert!(host_wait_fn(Some("poll")).is_err());
         assert_eq!(DEFAULT_FN_PICK, "device");
-        assert_eq!(DEFAULT_FN_PIN, "off");
+        assert_eq!(DEFAULT_FN_PIN, "auto");
         assert_eq!(DEFAULT_FN_HOST_LEVERS, "pick");
         assert_eq!(
             crate::engine::DEFAULT_HOST_WAIT_27B,
@@ -9613,9 +9626,13 @@ mod tests {
         assert!(c.region.zero < wz + 2 * super::super::exec::GLUE_MARGIN_BYTES);
         assert!(c.region.ones >= wo + super::super::exec::GLUE_MARGIN_BYTES);
         assert_eq!(c.region.zero % (2 << 20), 0);
-        // the widest form is the deepest band's sparse b8
+        // the widest form is the deepest band's sparse MAX_SEQS
         let w = &c.forms[c.widest_zero];
-        assert!(!w.short && w.band == 262_144 && w.b == 8, "{}", w.name());
+        assert!(
+            !w.short && w.band == 262_144 && w.b == super::super::worker::MAX_SEQS,
+            "{}",
+            w.name()
+        );
         // NEGATIVE CONTROL: FN120b's fixed 6 MiB zero part does not hold the served forms --
         // replayed in the fixed STRICT region, each such form refuses with the engine's message
         // (the 10-14 crash's text: `arena region over-committed: 6295968 B of 6291456 B`)
@@ -10237,6 +10254,7 @@ mod tests {
                 None,
                 KvDtype::Fp8,
             )
+            .with_max_seqs(super::super::worker::MAX_SEQS, None, None)
             .hot_bytes;
         assert!(lent > 0);
         assert_eq!(t.hot_bytes / 2 * 13, base - lent);
@@ -10956,7 +10974,8 @@ mod tests {
                 0x10_0000_0000 + u64::from(plan.hot_slots) * BB,
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut table = KvPageTable::new(&plan, 9, addr).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut table = KvPageTable::new(&plan, g.max_seqs + 1, addr)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             plan_step(&mut tier, &mut table, &g, &[(0, 0, 35), (1, 0, 35)], true)?;
             let (mut a, mut b) = (35u32, 35u32);
             for _ in 0..128 {
@@ -10996,8 +11015,13 @@ mod tests {
         assert!(d.kv_admit(ctx));
         let gd = d.kv_geom(ctx).unwrap();
         assert!(gd.admit && gd.lazy);
+        let slots = u64::from(gd.max_seqs) + 1;
         assert_eq!(admit_slab_tokens(262_144), 273_104);
-        assert_eq!(gd.active_tokens(), 272_528, "the live slab's budget a rank");
+        assert_eq!(
+            gd.active_tokens(),
+            admit_slab_tokens(262_144) - slots * u64::from(ADMIT_EXTRA),
+            "the live slab's budget a rank"
+        );
         // the default value spelled out == absent, byte for byte
         let dv = admit_slab_tokens(ctx).to_string();
         let ge = with(&["--fn-kv-admit-slab-tokens", dv.as_str()])
@@ -11014,7 +11038,7 @@ mod tests {
             f.kv_tier_check(2).unwrap();
             let g = f.kv_geom(ctx).unwrap();
             assert!(g.admit && g.lazy && g.mtp.is_some());
-            assert_eq!(g.active_tokens(), t - 9 * u64::from(ADMIT_EXTRA));
+            assert_eq!(g.active_tokens(), t - (u64::from(g.max_seqs) + 1) * u64::from(ADMIT_EXTRA));
             assert_eq!(
                 g.ram_alloc_all() - gd.ram_alloc_all(),
                 (t - 273_104) * g.token_bytes_all()
