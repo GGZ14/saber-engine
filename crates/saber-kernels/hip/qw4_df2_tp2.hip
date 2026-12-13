@@ -971,12 +971,14 @@ extern "C" __global__ __launch_bounds__(256) void qw4_df2_conv_rms(
     vals[e] = nv;
     ss = ss + nv * nv;
   }
-  const float inv = 1.0f / sqrtf(df_bsum256(ss, red) / (float)DF_D + eps);
-  float* o = out + (long)r * DF_D;
+  if (gain != nullptr && out != nullptr) {
+    const float inv = 1.0f / sqrtf(df_bsum256(ss, red) / (float)DF_D + eps);
+    float* o = out + (long)r * DF_D;
 #pragma unroll
-  for (int e = 0; e < 8; ++e) {
-    const int h = tid + e * 256;
-    o[h] = (vals[e] * inv) * df_bf2f(gain[h]);
+    for (int e = 0; e < 8; ++e) {
+      const int h = tid + e * 256;
+      o[h] = (vals[e] * inv) * df_bf2f(gain[h]);
+    }
   }
 }
 
@@ -1573,7 +1575,59 @@ extern "C" __global__ __launch_bounds__(256) void qw4_df2_silu_rot128_q8(
   }
 }
 
-// Fused 5-tap concat (bf16 if `taps_bf16 != null`, else f32 `taps_f32`) + sign_in + H_128 + per-row int8 quant (K=10240).
+// TP=1 variant of qw4_df2_silu_rot128_q8 for ff_loc = 6144 (48 blocks of 128 -> 6 blocks/wave, 0 spills).
+extern "C" __global__ __launch_bounds__(256) void qw4_df2_silu_rot128_q8_tp1(
+    const float* __restrict__ gu, int ff_loc, const unsigned* __restrict__ sig,
+    signed char* __restrict__ qa, float* __restrict__ sx, int* __restrict__ sa) {
+  __shared__ float red_f[8];
+  __shared__ int red_i[8];
+  const int r = blockIdx.x;
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const float* row = gu + (long)r * (2 * ff_loc);
+  const int nb = ff_loc >> 7;
+  float rot[6][4];
+  float amax = 0.f;
+#pragma unroll
+  for (int p = 0; p < 6; ++p) {
+    const int b = wave + p * 8;
+    if (b < nb) {
+      const int h0 = b * 128 + lane * 4;
+      const float4 gv = *(const float4*)(row + h0);
+      const float4 uv = *(const float4*)(row + ff_loc + h0);
+      const unsigned sb = sig ? (sig[h0 >> 5] >> (h0 & 31)) : 0u;
+      const float v0 = (gv.x * __builtin_amdgcn_rcpf(1.0f + __expf(-gv.x))) * uv.x;
+      const float v1 = (gv.y * __builtin_amdgcn_rcpf(1.0f + __expf(-gv.y))) * uv.y;
+      const float v2 = (gv.z * __builtin_amdgcn_rcpf(1.0f + __expf(-gv.z))) * uv.z;
+      const float v3 = (gv.w * __builtin_amdgcn_rcpf(1.0f + __expf(-gv.w))) * uv.w;
+      rot[p][0] = (sb & 1u) ? -v0 : v0;
+      rot[p][1] = (sb & 2u) ? -v1 : v1;
+      rot[p][2] = (sb & 4u) ? -v2 : v2;
+      rot[p][3] = (sb & 8u) ? -v3 : v3;
+      df_had128(rot[p], lane);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(rot[p][j]));
+    }
+  }
+  amax = df_bmax256(amax, red_f);
+  float sc = __fdiv_rn(amax, 127.0f);
+  if (!(sc > 0.f)) sc = 1.f;
+  const float inv = __fdiv_rn(1.0f, sc);
+  int sum_q = 0;
+  signed char* dst = qa + (long)r * ff_loc;
+#pragma unroll
+  for (int p = 0; p < 6; ++p) {
+    const int b = wave + p * 8;
+    if (b < nb) {
+      const int h0 = b * 128 + lane * 4;
+      *(unsigned*)(dst + h0) = df_pack4_i8(rot[p], inv, sum_q);
+    }
+  }
+  const int tot_q = df_bsum256_i(sum_q, red_i);
+  if (threadIdx.x == 0) {
+    sx[r] = sc;
+    sa[r] = tot_q;
+  }
+}
 // grid (M, 1, 1), 256 threads.
 extern "C" __global__ __launch_bounds__(256) void qw4_df2_cat5_rot128_q8(
     const unsigned short* __restrict__ taps_bf16, const float* __restrict__ taps_f32,
@@ -2610,6 +2664,312 @@ extern "C" __global__ __launch_bounds__(256) void qw4_df2_vemb_i8(
     out4[i] = (unsigned)h0 | ((unsigned)h1 << 16);
   }
   *(uint4*)(dst + c0) = make_uint4(out4[0], out4[1], out4[2], out4[3]);
+}
+
+// =========================================================================
+// TP=1 D-Flash 2 KVH=2 / HQ=16 kernels (leaves all TP=2 symbols untouched)
+// =========================================================================
+
+// Fused 5-layer context K-norm + RoPE + bf16 K/V ring store for kvh_loc = 2 (TP=1).
+// kv5: [M][DF_NL][4 * DF_HD] f32 (layer li: K0, K1, V0, V1).
+// kc_all / vc_all: [DF_NL][nslots][2][WINDOW][DF_HD] bf16.
+// grid (M, 5, 2), 64 lanes.
+extern "C" __global__ __launch_bounds__(64) void qw4_df2_hnr_ring5_bf16_kvh2(
+    const float* __restrict__ kv5, const unsigned short* __restrict__ kn5,
+    unsigned short* __restrict__ kc_all, unsigned short* __restrict__ vc_all, long lstride,
+    long sstride, const int* __restrict__ ppos, int div, const int* __restrict__ slots, float theta,
+    float eps) {
+  __shared__ float red[2];
+  const int r = blockIdx.x;
+  const int slot = slots ? slots[r] : 0;
+  if (slot < 0) return;
+  const int li = blockIdx.y;
+  const int kvh = blockIdx.z;
+  const int j = threadIdx.x;
+  const int pos_i = ppos[r / div] + r % div;
+  const float* kp = kv5 + (long)r * (DF_NL * 4 * DF_HD) + (long)(li * 4 + kvh) * DF_HD;
+  const float* vp = kv5 + (long)r * (DF_NL * 4 * DF_HD) + (long)(li * 4 + 2 + kvh) * DF_HD;
+  const unsigned short* gain = kn5 + (long)li * DF_HD;
+  const float v1 = kp[j], v2 = kp[j + 64];
+  float s = df_wsum32(v1 * v1 + v2 * v2);
+  if ((j & 31) == 0) red[j >> 5] = s;
+  __syncthreads();
+  s = red[0] + red[1];
+  const float inv = 1.0f / sqrtf(s / 128.0f + eps);
+  const float y1 = (v1 * inv) * df_bf2f(gain[j]);
+  const float y2 = (v2 * inv) * df_bf2f(gain[j + 64]);
+  const float ang = (float)((double)pos_i * (theta == 1e7f ? DF_INV_FREQ[j] : pow((double)theta, -(double)j / 64.0)));
+  float sn, c;
+  __sincosf(ang, &sn, &c);
+  const float k1 = y1 * c - y2 * sn;
+  const float k2 = y2 * c + y1 * sn;
+  const long dst = (long)li * lstride + (long)slot * sstride + (long)kvh * (DF_W * DF_HD) +
+                   (long)(pos_i & (DF_W - 1)) * DF_HD;
+  kc_all[dst + j] = df_f2bf_rne(k1);
+  kc_all[dst + j + 64] = df_f2bf_rne(k2);
+  vc_all[dst + j] = df_f2bf_rne(vp[j]);
+  vc_all[dst + j + 64] = df_f2bf_rne(vp[j + 64]);
+}
+
+// TP=1 WMMA BF16 GQA-8 + 8-row-shared split-S attention for kvh_loc = 2, hq_loc = 16.
+// grid (nseq, splits, 2), 128 lanes (20,992 B LDS -> 3 WGs/CU).
+extern "C" __global__ __launch_bounds__(128) void qw4_df2_attn_wmma_split_kvh2(
+    const float* __restrict__ q, int ldq, const unsigned short* __restrict__ kr,
+    const unsigned short* __restrict__ vr, long sstride, const float* __restrict__ bk,
+    const float* __restrict__ bv, int ldb, const int* __restrict__ ppos,
+    const int* __restrict__ slots, float* __restrict__ part_o, float* __restrict__ part_ml,
+    int splits, float scale) {
+  __shared__ unsigned short sK[2][16][136];
+  __shared__ unsigned short sVt[2][128][24];
+
+  const int sq = blockIdx.x, sp = blockIdx.y, kvh = blockIdx.z;
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int q_local = lane & 15;
+  const int kh = (lane >> 4) * 8;
+  const int q_idx = wave * 16 + q_local;
+  const int t = q_idx >> 3;
+  const int h_sub = q_idx & 7;
+  const int h_global = kvh * 8 + h_sub;
+  const int row = sq * 8 + t;
+
+  const int p = ppos[sq];
+  const long sb = (long)(slots ? slots[sq] : 0) * sstride + (long)kvh * (DF_W * DF_HD);
+  const int lo_min = max(0, p - (DF_W - 1));
+  const int nctx = p - lo_min;
+  const int lo_t_rel = max(0, p + t - (DF_W - 1)) - lo_min;
+  const int total_tok = nctx + 8;
+  const int ntiles_tot = (total_tok + 15) >> 4;
+  const int t_per_sp = (ntiles_tot + splits - 1) / splits;
+  const int tile_beg = sp * t_per_sp;
+  const int tile_end = min(ntiles_tot, tile_beg + t_per_sp);
+
+  df2_bf16x8 qf[8];
+  const float* qp = q + (long)row * ldq + h_global * DF_HD;
+#pragma unroll
+  for (int kt = 0; kt < 8; ++kt) {
+    const float4 a0 = *(const float4*)(qp + kt * 16 + kh);
+    const float4 a1 = *(const float4*)(qp + kt * 16 + kh + 4);
+    qf[kt][0] = (__bf16)(a0.x * scale);
+    qf[kt][1] = (__bf16)(a0.y * scale);
+    qf[kt][2] = (__bf16)(a0.z * scale);
+    qf[kt][3] = (__bf16)(a0.w * scale);
+    qf[kt][4] = (__bf16)(a1.x * scale);
+    qf[kt][5] = (__bf16)(a1.y * scale);
+    qf[kt][6] = (__bf16)(a1.z * scale);
+    qf[kt][7] = (__bf16)(a1.w * scale);
+  }
+
+  df2_f32x8 oa[8];
+#pragma unroll
+  for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+    for (int e = 0; e < 8; ++e) oa[dt][e] = 0.f;
+
+  float mx = -INFINITY;
+  float lsum = 0.f;
+  const float* bkr = bk + (long)(sq * 8) * ldb + kvh * DF_HD;
+  const float* bvr = bv + (long)(sq * 8) * ldb + kvh * DF_HD;
+  const int lt = tid >> 3;
+  const int lc = (tid & 7) * 16;
+
+  auto fetch_kv = [&](int ti, uint4& ku0, uint4& ku1, uint4& vu0, uint4& vu1) {
+    const int gj = ti * 16 + lt;
+    if (gj < nctx) {
+      const long rpos = (long)((lo_min + gj) & (DF_W - 1)) * DF_HD + lc;
+      ku0 = *(const uint4*)(kr + sb + rpos);
+      ku1 = *(const uint4*)(kr + sb + rpos + 8);
+      vu0 = *(const uint4*)(vr + sb + rpos);
+      vu1 = *(const uint4*)(vr + sb + rpos + 8);
+    } else if (gj < total_tok) {
+      const int bj = gj - nctx;
+      const float* kp = bkr + (long)bj * ldb + lc;
+      const float* vp = bvr + (long)bj * ldb + lc;
+      auto pack2 = [](float a, float b) -> unsigned {
+        unsigned short ha = df_f2bf_rne(a);
+        unsigned short hb = df_f2bf_rne(b);
+        return (unsigned)ha | ((unsigned)hb << 16);
+      };
+      ku0 = make_uint4(pack2(kp[0], kp[1]), pack2(kp[2], kp[3]), pack2(kp[4], kp[5]), pack2(kp[6], kp[7]));
+      ku1 = make_uint4(pack2(kp[8], kp[9]), pack2(kp[10], kp[11]), pack2(kp[12], kp[13]), pack2(kp[14], kp[15]));
+      vu0 = make_uint4(pack2(vp[0], vp[1]), pack2(vp[2], vp[3]), pack2(vp[4], vp[5]), pack2(vp[6], vp[7]));
+      vu1 = make_uint4(pack2(vp[8], vp[9]), pack2(vp[10], vp[11]), pack2(vp[12], vp[13]), pack2(vp[14], vp[15]));
+    } else {
+      ku0 = make_uint4(0, 0, 0, 0); ku1 = make_uint4(0, 0, 0, 0);
+      vu0 = make_uint4(0, 0, 0, 0); vu1 = make_uint4(0, 0, 0, 0);
+    }
+  };
+  auto store_kv = [&](int buf, const uint4& ku0, const uint4& ku1, const uint4& vu0, const uint4& vu1) {
+    *(uint4*)&sK[buf][lt][lc] = ku0;
+    *(uint4*)&sK[buf][lt][lc + 8] = ku1;
+    sVt[buf][lc + 0][lt] = (unsigned short)(vu0.x & 0xffffu); sVt[buf][lc + 1][lt] = (unsigned short)(vu0.x >> 16);
+    sVt[buf][lc + 2][lt] = (unsigned short)(vu0.y & 0xffffu); sVt[buf][lc + 3][lt] = (unsigned short)(vu0.y >> 16);
+    sVt[buf][lc + 4][lt] = (unsigned short)(vu0.z & 0xffffu); sVt[buf][lc + 5][lt] = (unsigned short)(vu0.z >> 16);
+    sVt[buf][lc + 6][lt] = (unsigned short)(vu0.w & 0xffffu); sVt[buf][lc + 7][lt] = (unsigned short)(vu0.w >> 16);
+    sVt[buf][lc + 8][lt] = (unsigned short)(vu1.x & 0xffffu); sVt[buf][lc + 9][lt] = (unsigned short)(vu1.x >> 16);
+    sVt[buf][lc + 10][lt] = (unsigned short)(vu1.y & 0xffffu); sVt[buf][lc + 11][lt] = (unsigned short)(vu1.y >> 16);
+    sVt[buf][lc + 12][lt] = (unsigned short)(vu1.z & 0xffffu); sVt[buf][lc + 13][lt] = (unsigned short)(vu1.z >> 16);
+    sVt[buf][lc + 14][lt] = (unsigned short)(vu1.w & 0xffffu); sVt[buf][lc + 15][lt] = (unsigned short)(vu1.w >> 16);
+  };
+
+  if (tile_beg < tile_end) {
+    uint4 ku0, ku1, vu0, vu1;
+    fetch_kv(tile_beg, ku0, ku1, vu0, vu1);
+    store_kv(0, ku0, ku1, vu0, vu1);
+    df_lds_bar();
+
+    for (int ti = tile_beg; ti < tile_end; ++ti) {
+      const int buf = (ti - tile_beg) & 1;
+      const bool more = (ti + 1) < tile_end;
+      if (more) fetch_kv(ti + 1, ku0, ku1, vu0, vu1);
+
+      const int j0 = ti * 16;
+      df2_f32x8 s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int kt = 0; kt < 8; ++kt) {
+        df2_bf16x8 kf = __builtin_bit_cast(df2_bf16x8, *(const uint4*)&sK[buf][q_local][kt * 16 + kh]);
+        s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kf, qf[kt], s);
+      }
+
+      float tmx = -INFINITY;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int tok_j = j0 + kh + e;
+        if (tok_j < lo_t_rel || tok_j >= total_tok) s[e] = -INFINITY;
+        tmx = fmaxf(tmx, s[e]);
+      }
+      tmx = fmaxf(tmx, __shfl_xor(tmx, 16, 32));
+
+      const float nmx = fmaxf(mx, tmx);
+      const float alpha = (mx == -INFINITY || nmx == -INFINITY) ? 0.f : __expf(mx - nmx);
+      lsum *= alpha;
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) oa[dt][e] *= alpha;
+      mx = nmx;
+
+      df2_bf16x8 pf;
+      float psum = 0.f;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const float pv = (s[e] == -INFINITY) ? 0.f : __expf(s[e] - mx);
+        psum += pv;
+        pf[e] = (__bf16)pv;
+      }
+      psum += __shfl_xor(psum, 16, 32);
+      lsum += psum;
+
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt) {
+        df2_bf16x8 vf = __builtin_bit_cast(df2_bf16x8, *(const uint4*)&sVt[buf][dt * 16 + q_local][kh]);
+        oa[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vf, pf, oa[dt]);
+      }
+      if (more) {
+        store_kv(buf ^ 1, ku0, ku1, vu0, vu1);
+        df_lds_bar();
+      }
+    }
+  }
+
+  const long idx = ((long)row * 16 + h_global) * splits + sp;
+  float* po = part_o + idx * DF_HD;
+#pragma unroll
+  for (int dt = 0; dt < 8; ++dt) {
+    const int d0 = dt * 16 + kh;
+    *(float4*)(po + d0) = make_float4(oa[dt][0], oa[dt][1], oa[dt][2], oa[dt][3]);
+    *(float4*)(po + d0 + 4) = make_float4(oa[dt][4], oa[dt][5], oa[dt][6], oa[dt][7]);
+  }
+  if (kh == 0) {
+    part_ml[idx * 2] = mx;
+    part_ml[idx * 2 + 1] = lsum;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256) void qw4_df2_attn_wmma_reduce_kvh2(
+    const float* __restrict__ part_o, const float* __restrict__ part_ml,
+    float* __restrict__ o, int ldo, int splits) {
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int h = wave + p * 8;
+    const long base = ((long)row * 16 + h) * splits;
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, part_ml[(base + s) * 2]);
+    float lsum = 0.f;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s = 0; s < splits; ++s) {
+      const float ms = part_ml[(base + s) * 2];
+      const float ls = part_ml[(base + s) * 2 + 1];
+      if (ls > 0.f) {
+        const float w = __expf(ms - mx);
+        lsum += ls * w;
+        const float4 po = ((const float4*)(part_o + (base + s) * DF_HD))[lane];
+        acc.x += po.x * w; acc.y += po.y * w; acc.z += po.z * w; acc.w += po.w * w;
+      }
+    }
+    const float inv = 1.f / lsum;
+    ((float4*)(o + (long)row * ldo + h * DF_HD))[lane] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+  }
+}
+
+// Fused qw4_df2_attn_wmma_reduce_kvh2 + qw4_df2_rot128_q8 (K = 16 * 128 = 2048).
+extern "C" __global__ __launch_bounds__(256) void qw4_df2_attn_wmma_reduce_rot128_q8_kvh2(
+    const float* __restrict__ part_o, const float* __restrict__ part_ml, int splits,
+    const unsigned* __restrict__ sig, signed char* __restrict__ qa, float* __restrict__ sx,
+    int* __restrict__ sa) {
+  __shared__ float red_f[8];
+  __shared__ int red_i[8];
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int wave = tid >> 5, lane = tid & 31;
+  float rot[2][4];
+  float amax = 0.f;
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int h = wave + p * 8;
+    const long base = ((long)row * 16 + h) * splits;
+    float mx = -INFINITY;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, part_ml[(base + s) * 2]);
+    float lsum = 0.f;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int s = 0; s < splits; ++s) {
+      const float ms = part_ml[(base + s) * 2];
+      const float ls = part_ml[(base + s) * 2 + 1];
+      if (ls > 0.f) {
+        const float w = __expf(ms - mx);
+        lsum += ls * w;
+        const float4 po = ((const float4*)(part_o + (base + s) * DF_HD))[lane];
+        acc.x += po.x * w; acc.y += po.y * w; acc.z += po.z * w; acc.w += po.w * w;
+      }
+    }
+    const float inv = 1.f / lsum;
+    const float xv[4] = {acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv};
+    const int h0 = h * 128 + lane * 4;
+    const unsigned sb = sig ? (sig[h0 >> 5] >> (h0 & 31)) : 0u;
+    rot[p][0] = (sb & 1u) ? -xv[0] : xv[0];
+    rot[p][1] = (sb & 2u) ? -xv[1] : xv[1];
+    rot[p][2] = (sb & 4u) ? -xv[2] : xv[2];
+    rot[p][3] = (sb & 8u) ? -xv[3] : xv[3];
+    df_had128(rot[p], lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(rot[p][j]));
+  }
+  amax = df_bmax256(amax, red_f);
+  float sc = __fdiv_rn(amax, 127.0f);
+  if (!(sc > 0.f)) sc = 1.f;
+  const float inv_s = __fdiv_rn(1.0f, sc);
+  int sum_q = 0;
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int h = wave + p * 8;
+    const int h0 = h * 128 + lane * 4;
+    *(unsigned*)(qa + (long)row * 2048 + h0) = df_pack4_i8(rot[p], inv_s, sum_q);
+  }
+  const int tot_q = df_bsum256_i(sum_q, red_i);
+  if (tid == 0) {
+    sx[row] = sc;
+    sa[row] = tot_q;
+  }
 }
 
 

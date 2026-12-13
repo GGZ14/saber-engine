@@ -78,6 +78,16 @@ impl Overlay {
         rank: u32,
         rot: &str,
     ) -> anyhow::Result<(Self, usize, usize)> {
+        Self::from_fitq_tp(fitq, rank, 2, rot)
+    }
+
+    /// Native FITQ `trunk8i` overlay builder parameterized on `tp ∈ {1, 2}`.
+    pub fn from_fitq_tp(
+        fitq: &Arc<FitqFile>,
+        rank: u32,
+        tp: u32,
+        rot: &str,
+    ) -> anyhow::Result<(Self, usize, usize)> {
         let g = super::boot_geom();
         let nl = g.layers;
         let hk: u32 = match rot {
@@ -86,11 +96,12 @@ impl Overlay {
             other => anyhow::bail!("trunk8i from_fitq: unsupported rot {other}"),
         };
         let r = rank as usize;
+        let tp_u = tp as usize;
         let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
         let vd = (g.gdn_v_heads * g.gdn_v_dim) as usize;
         let h = g.hidden as usize;
-        let hkd = kd / 2;
-        let hvd = vd / 2;
+        let hkd = kd / tp_u;
+        let hvd = vd / tp_u;
 
         let f32_bytes = |v: &[f32]| -> Vec<u8> {
             let mut b = Vec::with_capacity(v.len() * 4);
@@ -127,12 +138,12 @@ impl Overlay {
                         let mut tot = 0usize;
                         for &job in chunk {
                             if job < 0 {
-                                // lm_head.weight (col-parallel vocab halves)
+                                // lm_head.weight (col-parallel vocab shard)
                                 let (qi, sc, sg, z) =
                                     fq.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
                                 zr += usize::from(z);
                                 tot += 1;
-                                let half_v = sc.len() / 2;
+                                let half_v = sc.len() / tp_u;
                                 let w_half = &qi[r * half_v * h..(r + 1) * half_v * h];
                                 out.push((
                                     "lm_head.weight.i8r.w".into(),
@@ -164,7 +175,7 @@ impl Overlay {
                                 for (nm, qm, sm) in
                                     [(&q_nm, &qq, &qs), (&k_nm, &kq, &ks), (&v_nm, &vq, &vs)]
                                 {
-                                    let hn = sm.len() / 2;
+                                    let hn = sm.len() / tp_u;
                                     let wh = &qm[r * hn * h..(r + 1) * hn * h];
                                     out.push((
                                         format!("{nm}.i8r.w"),
@@ -181,12 +192,14 @@ impl Overlay {
                                 zr += usize::from(zo);
                                 tot += 1;
                                 let k_full = sg_out.len();
-                                let hk_r = k_full / 2;
-                                let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
-                                out.push((
-                                    format!("{o_nm}.i8r.w"),
-                                    super::mtp8::preshuffle(&oh, os.len(), hk_r),
-                                ));
+                                let hk_r = k_full / tp_u;
+                                let oh_w = if tp == 1 {
+                                    super::mtp8::preshuffle(&oq, os.len(), hk_r)
+                                } else {
+                                    let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
+                                    super::mtp8::preshuffle(&oh, os.len(), hk_r)
+                                };
+                                out.push((format!("{o_nm}.i8r.w"), oh_w));
                                 out.push((format!("{o_nm}.i8r.ws"), f32_bytes(&os)));
                                 out.push((
                                     group_out(l, true),
@@ -205,21 +218,31 @@ impl Overlay {
                                 tot += 2;
                                 let n_half = 2 * hkd + 2 * hvd;
                                 let mut qm = Vec::with_capacity(n_half * h);
-                                qm.extend_from_slice(&qkv_q[(r * hkd) * h..((r + 1) * hkd) * h]);
-                                qm.extend_from_slice(
-                                    &qkv_q[(kd + r * hkd) * h..(kd + (r + 1) * hkd) * h],
-                                );
-                                qm.extend_from_slice(
-                                    &qkv_q[(2 * kd + r * hvd) * h..(2 * kd + (r + 1) * hvd) * h],
-                                );
-                                qm.extend_from_slice(&z_q[(r * hvd) * h..((r + 1) * hvd) * h]);
+                                if tp == 1 {
+                                    qm.extend_from_slice(&qkv_q);
+                                    qm.extend_from_slice(&z_q);
+                                } else {
+                                    qm.extend_from_slice(&qkv_q[(r * hkd) * h..((r + 1) * hkd) * h]);
+                                    qm.extend_from_slice(
+                                        &qkv_q[(kd + r * hkd) * h..(kd + (r + 1) * hkd) * h],
+                                    );
+                                    qm.extend_from_slice(
+                                        &qkv_q[(2 * kd + r * hvd) * h..(2 * kd + (r + 1) * hvd) * h],
+                                    );
+                                    qm.extend_from_slice(&z_q[(r * hvd) * h..((r + 1) * hvd) * h]);
+                                }
                                 let mut sm = Vec::with_capacity(n_half);
-                                sm.extend_from_slice(&qkv_s[r * hkd..(r + 1) * hkd]);
-                                sm.extend_from_slice(&qkv_s[kd + r * hkd..kd + (r + 1) * hkd]);
-                                sm.extend_from_slice(
-                                    &qkv_s[2 * kd + r * hvd..2 * kd + (r + 1) * hvd],
-                                );
-                                sm.extend_from_slice(&z_s[r * hvd..(r + 1) * hvd]);
+                                if tp == 1 {
+                                    sm.extend_from_slice(&qkv_s);
+                                    sm.extend_from_slice(&z_s);
+                                } else {
+                                    sm.extend_from_slice(&qkv_s[r * hkd..(r + 1) * hkd]);
+                                    sm.extend_from_slice(&qkv_s[kd + r * hkd..kd + (r + 1) * hkd]);
+                                    sm.extend_from_slice(
+                                        &qkv_s[2 * kd + r * hvd..2 * kd + (r + 1) * hvd],
+                                    );
+                                    sm.extend_from_slice(&z_s[r * hvd..(r + 1) * hvd]);
+                                }
                                 let src_m = format!("layer.{l}.gdn.in_proj_qkvz.w");
                                 out.push((
                                     format!("{src_m}.i8r.w"),
@@ -233,12 +256,14 @@ impl Overlay {
                                 zr += usize::from(z3);
                                 tot += 1;
                                 let k_full = sg_out.len();
-                                let hk_r = k_full / 2;
-                                let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
-                                out.push((
-                                    format!("{out_nm}.i8r.w"),
-                                    super::mtp8::preshuffle(&oh, os.len(), hk_r),
-                                ));
+                                let hk_r = k_full / tp_u;
+                                let oh_w = if tp == 1 {
+                                    super::mtp8::preshuffle(&oq, os.len(), hk_r)
+                                } else {
+                                    let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
+                                    super::mtp8::preshuffle(&oh, os.len(), hk_r)
+                                };
+                                out.push((format!("{out_nm}.i8r.w"), oh_w));
                                 out.push((format!("{out_nm}.i8r.ws"), f32_bytes(&os)));
                                 out.push((
                                     group_out(l, false),

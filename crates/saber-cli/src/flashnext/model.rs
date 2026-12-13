@@ -617,11 +617,11 @@ pub fn trunk8_layer(
         }
         Ok((o.up(hip, st, &w)?, o.up(hip, st, &s)?, n))
     };
-    // QW4-WP6: the out / o projections' K a rank at the boot geometry (TP=2 halves; Flash-Next
-    // 48 x 128 / 2 = 24 x 256 / 2 = 3,072, Qwen4 2,048)
+    // QW4-WP6: the out / o projections' K a rank at the boot geometry (`tp ∈ {1, 2}`)
     let g = super::boot_geom();
-    let k_gdn = u64::from(g.gdn_v_heads * g.gdn_v_dim) / 2;
-    let k_qsa = u64::from(g.attn_heads * g.head_dim) / 2;
+    let tp_u = u64::from(p.tp());
+    let k_gdn = u64::from(g.gdn_v_heads * g.gdn_v_dim) / tp_u;
+    let k_qsa = u64::from(g.attn_heads * g.head_dim) / tp_u;
     if l % 4 == 3 {
         let a = format!("{pre}self_attn.");
         let qkv: Vec<String> = ["q_proj", "k_proj", "v_proj"]
@@ -739,15 +739,27 @@ pub fn trunk8i_head(
     hip: &HipThread,
     st: &Stream,
 ) -> anyhow::Result<(u64, u64, u64)> {
+    trunk8i_head_tp(ov, o, hip, st, 2)
+}
+
+/// Rotated int8 (`plain8`) head from the `trunk8i` overlay for `tp ∈ {1, 2}`:
+/// `(preshuffled int8 weight, f32 row scales, f32 head.in signs)`.
+pub fn trunk8i_head_tp(
+    ov: &super::trunk8i::Overlay,
+    o: &mut Owned,
+    hip: &HipThread,
+    st: &Stream,
+    tp: u32,
+) -> anyhow::Result<(u64, u64, u64)> {
     let w = ov.get("lm_head.weight.i8r.w")?;
     let ws = ov.get("lm_head.weight.i8r.ws")?;
     let sg = ov.get("signs.head.in")?;
-    let half = super::exec::VOCAB / 2;
+    let v_loc = super::exec::VOCAB / u64::from(tp);
     ensure!(
-        w.len() as u64 == half * geo_h()
-            && ws.len() as u64 == half * 4
+        w.len() as u64 == v_loc * geo_h()
+            && ws.len() as u64 == v_loc * 4
             && sg.len() as u64 == geo_h() * 4,
-        "trunk8i head: w {} B, ws {} B, sg {} B",
+        "trunk8i head (tp={tp}): w {} B, ws {} B, sg {} B",
         w.len(),
         ws.len(),
         sg.len()

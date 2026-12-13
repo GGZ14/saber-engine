@@ -291,7 +291,7 @@ impl Dims {
     /// MACFN3b: the dims of the MACaQ int4 expert records (`--fn-experts-fmt macaq`, tp2 only).
     #[must_use]
     pub fn experts_macaq(self) -> Dims {
-        assert!(self.xtp2, "--fn-experts-fmt macaq is a tp2 form");
+        assert!(self.xtp2 || self.tp == 1, "--fn-experts-fmt macaq is a tp2 form");
         Dims { xmq: true, ..self }
     }
     /// MACFN5: [`Self::experts_macaq`] with the shared expert on its MACaQ int4 record.
@@ -4389,7 +4389,7 @@ impl<'d> Emitter<'d> {
             && self.t8_cur.is_some()
             && self.rules.hc.i8r
             && self.rules.hc.i8r_b128
-            && Self::i8r_p_fuses(m, geo_h, dm.zn)
+            && (Self::i8r_p_fuses(m, geo_h, dm.zn) || dm.zn % 128 == 0)
             && self.rules.kernels.gdn_norm_bf16_sigmoid
                 == saber_kernels::flashnext::fuse86::GDN_NORM
             && self.fuse86 & saber_kernels::flashnext::fuse86::F1 != 0
@@ -4410,7 +4410,7 @@ impl<'d> Emitter<'d> {
         };
         let f1_r8 = self.rules.hc.i8r
             && (Self::i8r_p_fuses(m, geo_h, dm.zn)
-                || (self.rules.hc.i8r_b128 && dm.zn == 2048));
+                || (self.rules.hc.i8r_b128 && dm.zn % 128 == 0));
         // I8-TRUNK-B4/B6: family 5's twin writes the out_proj's rotated int8 row. Under had128
         // (`i8r_b128`) both the fused twin (b <= 2) and the recurrent twin `I8R_F5_REC_B128`
         // (b = 3..8, m > 16) emit rotated int8 into (q8, s8) whenever `f1_r8` will consume it.
@@ -5384,7 +5384,9 @@ impl<'d> Emitter<'d> {
                 if let Some((blob, sp)) = self.f7_pending.take() {
                     // ATTN-OPT-3 family 7: the decode attention's combine + this gate + quant
                     // (I8-TRUNK-B4: the twin writing the o_proj's rotated int8 row instead)
-                    f7_r8 = self.rules.hc.i8r && Self::i8r_p_fuses(m, geo_h, n);
+                    f7_r8 = self.rules.hc.i8r
+                        && (Self::i8r_p_fuses(m, geo_h, n)
+                            || (self.rules.hc.i8r_b128 && n % 128 == 0));
                     self.next_shared = (sp * 4) as u32;
                     let mut args = vec![
                         Arg::Blob(blob),
@@ -5894,7 +5896,7 @@ impl<'d> Emitter<'d> {
         } else {
             self.run(
                 &self.kv_sym(q19::DECODE_SYMBOL),
-                [sp, 1, nseq],
+                [sp, nkv, nseq],
                 128,
                 vec![Arg::Blob(blob.clone()), Arg::I(sp as i32), Arg::Blob(qa)],
                 Group::Core,
@@ -6064,7 +6066,7 @@ impl<'d> Emitter<'d> {
         ensure!(blob.len() == 136, "SABERArgs is 136 bytes");
         self.run(
             &dsym,
-            [sp, 1, lseq],
+            [sp, nkv, lseq],
             128,
             vec![Arg::Blob(blob.clone()), Arg::I(sp as i32)],
             Group::Core,
@@ -6617,7 +6619,9 @@ impl<'d> Emitter<'d> {
             .mq3
             .context("--fn-experts-fmt macaq: the MACaQ route's boot region is not set")?;
         ensure!(
-            self.dims.xtp2 && self.dims.shared && self.dims.eloc == self.dims.experts,
+            (self.dims.xtp2 || self.dims.tp == 1)
+                && self.dims.shared
+                && self.dims.eloc == self.dims.experts,
             "--fn-experts-fmt macaq: the tp2 form with the shared expert's half on both ranks"
         );
         ensure!(
@@ -6867,10 +6871,11 @@ impl<'d> Emitter<'d> {
             .context("--fn-experts-fmt tqd4: the tqd4 route's boot region is not set")?;
         let inter = self.dims.x_inter();
         ensure!(
-            geo_h == 2048 && inter == 256,
-            "--fn-experts-fmt tqd4: the bodies are Qwen4's tp2 half (H 2048, I/2 256), not H {geo_h} \
-             I/2 {inter}"
+            geo_h == 2048 && (inter == 256 || inter == 512),
+            "--fn-experts-fmt tqd4: the bodies serve Qwen4's tp2 half (H 2048, I 256) or tp1 whole (I 512), not H {geo_h} \
+             I {inter}"
         );
+        let i512 = inter == 512;
         ensure!(
             pcap <= tq4.pcap_cap && tc <= tq4.tc_cap,
             "--fn-experts-fmt tqd4: a route of {pcap} rows / {tc} tiles past the region's {} / {}",
@@ -6926,8 +6931,10 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        // the shared expert: MACFN5's int4 cell over the shared-only tables (capped at tm=4 = 64 rows/tile)
+        // the shared expert: MACFN5's int4 cell over the shared-only tables (capped at tm=4 = 64 rows/tile).
+        // All macfn5 / mqflat / macfn9 cells take runtime (N, K) and serve both IH=256 and IH=512.
         let sh_tm = tm.min(4);
+        let sh_shape = if i512 { moe::ExpertShape::TpHalf } else { shape };
         let shared = |em: &mut Self,
                       g: MoeGemm,
                       a: u64,
@@ -6938,11 +6945,11 @@ impl<'d> Emitter<'d> {
                       k: u64|
          -> anyhow::Result<()> {
             let sym = if em.macaq_prefill_go && sh_tm == 4 {
-                moe::mqflat_prefill_symbol(shape, g, 4)
+                moe::mqflat_prefill_symbol(sh_shape, g, 4)
             } else if em.macaq_prefill_wc && sh_tm == 4 {
-                moe::macfn9_prefill_symbol(shape, g, 4)
+                moe::macfn9_prefill_symbol(sh_shape, g, 4)
             } else {
-                moe::macfn5_symbol(shape, g, sh_tm as u32)
+                moe::macfn5_symbol(sh_shape, g, sh_tm as u32)
             }
             .map_err(|e| anyhow::anyhow!("{e}"))?;
             em.run(
@@ -6980,26 +6987,42 @@ impl<'d> Emitter<'d> {
          -> anyhow::Result<()> {
             // TQD-H (`--fn-tqd4-prefill tqdh`): the tm 4 band's gate_up on the latency-fixed body (byte-equal)
             // TQD-I (`tqdi`): at tm 4 (items <= 64 rows) the 2-n-tile twin (byte-equal)
-            let (sym, thr, cols) = match moe::tqd4h_pf_symbol(g) {
-                Some(_) if em.tqd4_pf_i && tm >= 4 => {
-                    if em.dims.xexl3 {
-                        (moe::TQD4I_GU_SYMBOL.to_string(), moe::TQD4H_THREADS, 256)
-                    } else if em.d.get(moe::TQD4I_GU_N4_SYMBOL).is_ok() {
-                        (
-                            moe::TQD4I_GU_N4_SYMBOL.to_string(),
-                            moe::TQD4H_THREADS,
-                            moe::TQD4I_GU_N4_COLS,
-                        )
-                    } else {
-                        (
-                            moe::TQD4I_GU_SYMBOL.to_string(),
-                            moe::TQD4H_THREADS,
-                            moe::TQD4I_GU_COLS,
-                        )
-                    }
+            let (sym, thr, cols) = if i512 {
+                if g == MoeGemm::GateUp && em.tqd4_pf_i && tm >= 4 {
+                    (
+                        moe::TQD4I_GU_N4_I512_SYMBOL.to_string(),
+                        moe::TQD4H_THREADS,
+                        moe::TQD4I_GU_N4_COLS,
+                    )
+                } else {
+                    (
+                        format!("{}_i512", moe::tqd4_symbol(g, tm as u32)),
+                        moe::tqd4_threads(g),
+                        16,
+                    )
                 }
-                Some(s) if em.tqd4_pf_h && tm >= 4 => (s.to_string(), moe::TQD4H_THREADS, 16),
-                _ => (moe::tqd4_symbol(g, tm as u32), moe::tqd4_threads(g), 16),
+            } else {
+                match moe::tqd4h_pf_symbol(g) {
+                    Some(_) if em.tqd4_pf_i && tm >= 4 => {
+                        if em.dims.xexl3 {
+                            (moe::TQD4I_GU_SYMBOL.to_string(), moe::TQD4H_THREADS, 256)
+                        } else if em.d.get(moe::TQD4I_GU_N4_SYMBOL).is_ok() {
+                            (
+                                moe::TQD4I_GU_N4_SYMBOL.to_string(),
+                                moe::TQD4H_THREADS,
+                                moe::TQD4I_GU_N4_COLS,
+                            )
+                        } else {
+                            (
+                                moe::TQD4I_GU_SYMBOL.to_string(),
+                                moe::TQD4H_THREADS,
+                                moe::TQD4I_GU_COLS,
+                            )
+                        }
+                    }
+                    Some(s) if em.tqd4_pf_h && tm >= 4 => (s.to_string(), moe::TQD4H_THREADS, 16),
+                    _ => (moe::tqd4_symbol(g, tm as u32), moe::tqd4_threads(g), 16),
+                }
             };
             em.run(
                 &sym,
@@ -7050,113 +7073,150 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        match self.tqd_down_rot_in {
-            256 => {
-                self.run(
-                    if self.tqd4_pf_w8 {
-                        moe::TQD4_SILU_W8_SYMBOL
-                    } else {
-                        moe::TQD4_SILU_SYMBOL
-                    },
-                    [tc, 1, 1],
-                    256,
-                    vec![
-                        Arg::P(gu),
-                        Arg::P(xdn),
-                        Arg::P(te),
-                        Arg::P(t0),
-                        Arg::P(tr),
-                        Arg::P(meta),
-                        Arg::P(q),
-                        Arg::P(sc),
-                        Arg::P(tq4.sad),
-                        i(u64::from(self.dims.rank)),
-                        i(e_sh),
-                    ],
-                    Group::Moe,
-                )?;
-            }
-            128 => {
-                self.run(
-                    moe::TQD_SILU_R128_SYMBOL,
-                    [tc, 1, 1],
-                    256,
-                    vec![
-                        Arg::P(gu),
-                        Arg::P(xdn),
-                        Arg::P(te),
-                        Arg::P(t0),
-                        Arg::P(tr),
-                        Arg::P(meta),
-                        Arg::P(q),
-                        Arg::P(sc),
-                        Arg::P(tq4.sad),
-                        i(u64::from(self.dims.rank)),
-                        i(e_sh),
-                    ],
-                    Group::Moe,
-                )?;
-            }
-            512 => {
-                // Reuse `y` ([pcap, 2048] bf16) as temporary `u` ([pcap, 256] bf16) before Down
-                // runs: zero extra scratch arena bytes (preserves exact dry_run / borrow sizing).
-                let u = y;
-                self.run(
-                    moe::TQD_SILU_H512_PRE_SYMBOL,
-                    [tc, 1, 1],
-                    256,
-                    vec![
-                        Arg::P(gu),
-                        Arg::P(xdn),
-                        Arg::P(te),
-                        Arg::P(t0),
-                        Arg::P(tr),
-                        Arg::P(meta),
-                        Arg::P(u),
-                        i(u64::from(self.dims.rank)),
-                        i(e_sh),
-                    ],
-                    Group::Moe,
-                )?;
-                let h512 = self
-                    .h512_next
-                    .take()
-                    .context("rot_in=512: missing TP=2 H512 P2P channel")?;
-                self.run(
-                    moe::TQD_H512_XCHG_Q8_SYMBOL,
-                    [u64::from(moe::TQD_H512_XCHG_BLOCKS), 1, 1],
-                    256,
-                    vec![
-                        Arg::P(u),
-                        Arg::P(h512.peer_scr),
-                        Arg::P(h512.my_scr),
-                        Arg::P(h512.peer_flags),
-                        Arg::P(h512.my_flags),
-                        Arg::P(h512.seq),
-                        Arg::P(meta),
-                        Arg::P(q),
-                        Arg::P(sc),
-                        Arg::P(tq4.sad),
-                        i(pcap),
-                        i(h512.stride16),
-                        i(u64::from(self.dims.rank)),
-                        Arg::I(h512.drain),
-                        Arg::I(h512.acq),
-                    ],
-                    Group::Moe,
-                )?;
-            }
-            other => {
-                anyhow::bail!(
-                    "--fn-experts-fmt tqdmix: unsupported down rot_in {other} (supported: 128, 256, 512)"
-                );
+        if i512 {
+            let rot_code: u64 = match self.tqd_down_rot_in {
+                256 => 0,
+                128 => 1,
+                512 => 2,
+                other => {
+                    anyhow::bail!(
+                        "--fn-experts-fmt tqdmix (TP=1): unsupported down rot_in {other} (supported: 128, 256, 512)"
+                    );
+                }
+            };
+            self.run(
+                moe::TQD4_SILU_W8_I512_SYMBOL,
+                [tc, 1, 1],
+                256,
+                vec![
+                    Arg::P(gu),
+                    Arg::P(xdn),
+                    Arg::P(te),
+                    Arg::P(t0),
+                    Arg::P(tr),
+                    Arg::P(meta),
+                    Arg::P(q),
+                    Arg::P(sc),
+                    Arg::P(tq4.sad),
+                    i(rot_code),
+                    i(e_sh),
+                ],
+                Group::Moe,
+            )?;
+        } else {
+            match self.tqd_down_rot_in {
+                256 => {
+                    self.run(
+                        if self.tqd4_pf_w8 {
+                            moe::TQD4_SILU_W8_SYMBOL
+                        } else {
+                            moe::TQD4_SILU_SYMBOL
+                        },
+                        [tc, 1, 1],
+                        256,
+                        vec![
+                            Arg::P(gu),
+                            Arg::P(xdn),
+                            Arg::P(te),
+                            Arg::P(t0),
+                            Arg::P(tr),
+                            Arg::P(meta),
+                            Arg::P(q),
+                            Arg::P(sc),
+                            Arg::P(tq4.sad),
+                            i(u64::from(self.dims.rank)),
+                            i(e_sh),
+                        ],
+                        Group::Moe,
+                    )?;
+                }
+                128 => {
+                    self.run(
+                        moe::TQD_SILU_R128_SYMBOL,
+                        [tc, 1, 1],
+                        256,
+                        vec![
+                            Arg::P(gu),
+                            Arg::P(xdn),
+                            Arg::P(te),
+                            Arg::P(t0),
+                            Arg::P(tr),
+                            Arg::P(meta),
+                            Arg::P(q),
+                            Arg::P(sc),
+                            Arg::P(tq4.sad),
+                            i(u64::from(self.dims.rank)),
+                            i(e_sh),
+                        ],
+                        Group::Moe,
+                    )?;
+                }
+                512 => {
+                    // Reuse `y` ([pcap, 2048] bf16) as temporary `u` ([pcap, 256] bf16) before Down
+                    // runs: zero extra scratch arena bytes (preserves exact dry_run / borrow sizing).
+                    let u = y;
+                    self.run(
+                        moe::TQD_SILU_H512_PRE_SYMBOL,
+                        [tc, 1, 1],
+                        256,
+                        vec![
+                            Arg::P(gu),
+                            Arg::P(xdn),
+                            Arg::P(te),
+                            Arg::P(t0),
+                            Arg::P(tr),
+                            Arg::P(meta),
+                            Arg::P(u),
+                            i(u64::from(self.dims.rank)),
+                            i(e_sh),
+                        ],
+                        Group::Moe,
+                    )?;
+                    let h512 = self
+                        .h512_next
+                        .take()
+                        .context("rot_in=512: missing TP=2 H512 P2P channel")?;
+                    self.run(
+                        moe::TQD_H512_XCHG_Q8_SYMBOL,
+                        [u64::from(moe::TQD_H512_XCHG_BLOCKS), 1, 1],
+                        256,
+                        vec![
+                            Arg::P(u),
+                            Arg::P(h512.peer_scr),
+                            Arg::P(h512.my_scr),
+                            Arg::P(h512.peer_flags),
+                            Arg::P(h512.my_flags),
+                            Arg::P(h512.seq),
+                            Arg::P(meta),
+                            Arg::P(q),
+                            Arg::P(sc),
+                            Arg::P(tq4.sad),
+                            i(pcap),
+                            i(h512.stride16),
+                            i(u64::from(self.dims.rank)),
+                            Arg::I(h512.drain),
+                            Arg::I(h512.acq),
+                        ],
+                        Group::Moe,
+                    )?;
+                }
+                other => {
+                    anyhow::bail!(
+                        "--fn-experts-fmt tqdmix: unsupported down rot_in {other} (supported: 128, 256, 512)"
+                    );
+                }
             }
         }
         shared(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter)?;
         // TQD-I / QW4-W2: the tm >= 4 prefill band's down with the epi pass folded (byte-equal)
         let fold = self.tqd4_pf_i && tm >= 4;
         if fold {
-            let (dn_sym, dn_thr) = if self.d.get(moe::TQD4I_DN_EPI_W4N2_SYMBOL).is_ok() {
+            let (dn_sym, dn_thr) = if i512 {
+                (
+                    moe::TQD4I_DN_EPI_W4N2_I512_SYMBOL,
+                    u64::from(moe::TQD4I_DN_EPI_W4N2_THREADS),
+                )
+            } else if self.d.get(moe::TQD4I_DN_EPI_W4N2_SYMBOL).is_ok() {
                 (
                     moe::TQD4I_DN_EPI_W4N2_SYMBOL,
                     u64::from(moe::TQD4I_DN_EPI_W4N2_THREADS),
@@ -7233,7 +7293,7 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        self.mq3_added += (if fold { 5 } else { 6 }) + u32::from(self.tqd_down_rot_in == 512);
+        self.mq3_added += (if fold { 5 } else { 6 }) + u32::from(!i512 && self.tqd_down_rot_in == 512);
         Ok(out)
     }
 
@@ -7849,10 +7909,11 @@ impl<'d> Emitter<'d> {
         );
         let inter = self.dims.x_inter();
         ensure!(
-            geo_h == 2048 && inter == 256,
-            "--fn-experts-fmt tqd4: the fused back half is Qwen4's tp2 half (H 2048, I/2 256), not \
-             H {geo_h} I/2 {inter}"
+            geo_h == 2048 && (inter == 256 || inter == 512),
+            "--fn-experts-fmt tqd4: the fused back half serves Qwen4 (H 2048, I in {{256, 512}}), not \
+             H {geo_h} I {inter}"
         );
+        let i512 = inter == 512;
         ensure!(
             tm == 1 && (1..=u64::from(moe::BackTrain::MAX_TOKENS)).contains(&m),
             "the tqd4 fused back half serves tm 1 at T <= {}, not tm {tm} T {m}",
@@ -7970,13 +8031,21 @@ impl<'d> Emitter<'d> {
                 self.taps.push((n.to_string(), a_, b_));
             }
         }
-        let back_grid = if self.dims.xexl3 {
+        let back_grid = if i512 {
+            ensure!(far.is_none(), "TP=1 i512 fused back half does not use far");
+            moe::tqd4_back_grid_i512(m as u32, tc as u32)
+        } else if self.dims.xexl3 {
             moe::exl3_back_grid(m as u32, tc as u32)
         } else {
             moe::tqd4_back_grid(m as u32, tc as u32)
         };
+        let back_sym = if i512 {
+            moe::TQD4_BACK_I512_SYMBOL
+        } else {
+            moe::tqd4_back_symbol(far.is_some())
+        };
         self.run(
-            moe::tqd4_back_symbol(far.is_some()),
+            back_sym,
             [u64::from(back_grid), 1, 1],
             u64::from(moe::BackTrain::THREADS),
             args,
@@ -8763,7 +8832,7 @@ pub fn emit_layer(
         // FN30: the target's MoE block at a decode / verify step of <= 64 rows runs FN26's
         // fused train (the drafter's bf16 experts and prefill chunks keep the seven)
         let fused = !lws[r].mtp
-            && em.tqd_down_rot_in == 256
+            && (em.tqd_down_rot_in == 256 || em.dims.x_inter() == 512)
             && moe_block_fused(em.moe_train, cc[r].decode, m as u32);
         if !lws[r].mtp {
             em.moe_blocks[usize::from(!fused)] += 1;
@@ -9054,10 +9123,11 @@ pub fn emit_head(
         "the bf16 head is not resident (--fn-trunk w8-head) but this post reads it"
     );
     if let Some((hw, hs)) = t8h {
-        ensure!(per == 1, "the W8 head is TP=2 only");
+        let v_loc = VOCAB / u64::from(em.dims.tp);
         if let Some(sg) = em.t8_head_sg {
-            em.i8r_gemm(first, hw, hs, sg, lg, rows, half, geo_h, half, Group::Head)?;
+            em.i8r_gemm(first, hw, hs, sg, lg, rows, v_loc, geo_h, v_loc, Group::Head)?;
         } else {
+            ensure!(per == 1, "the W8 head is TP=2 only");
             em.w8_gemm(first, hw, hs, lg, rows, half, geo_h, half, Group::Head)?;
         }
     } else {

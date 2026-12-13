@@ -1059,6 +1059,8 @@ pub const TQD4_EPI_SYMBOL: &str = "tqd4_epi_t256";
 /// TQD-G: [`TQD4_SILU_SYMBOL`] on one wave a route row (in [`PLUGIN_TQD4_BACK`]; same grid / args,
 /// byte-equal: the fused back half's silu row).
 pub const TQD4_SILU_W8_SYMBOL: &str = "tqd4_silu_w8_t256";
+/// TP=1 (`IH = 512`) wave-per-row routed SiLU + rot (`rot_code` 0/1/2) + int8 quant in `tqd46_back`.
+pub const TQD4_SILU_W8_I512_SYMBOL: &str = "tqd4_silu_w8_t256_i512";
 /// TQD-G: [`TQD4_EPI_SYMBOL`] on one wave a route row (in [`PLUGIN_TQD4_BACK`]; same grid / args,
 /// byte-equal: the fused back half's epi fold over a row's 16 blocks).
 pub const TQD4_EPI_W8_SYMBOL: &str = "tqd4_epi_w8_t256";
@@ -1102,6 +1104,8 @@ pub const TQD4I_DN_EPI_SYMBOL: &str = "tqd4i_dn_pf_epi";
 /// QW4-W8a: 4-wave (128-thread), 2-N-tile/wave, bf16-LDS twin of [`TQD4I_DN_EPI_SYMBOL`] in
 /// `tqd46_back` (17.4 KiB LDS -> 3 WGs/CU, 100% bit-exact across t4 and t6 experts).
 pub const TQD4I_DN_EPI_W4N2_SYMBOL: &str = "tqd4i_dn_pf_epi_w4n2";
+/// TP=1 (`K = 512`) variant of [`TQD4I_DN_EPI_W4N2_SYMBOL`] in `tqd46_back`.
+pub const TQD4I_DN_EPI_W4N2_I512_SYMBOL: &str = "tqd4i_dn_pf_epi_w4n2_i512";
 pub const TQD4I_DN_EPI_W4N2_THREADS: u32 = 128;
 /// TQD-I (`--fn-tqd4-prefill tqdi`): the tm 4 band's routed gate_up at TWO n tiles a workgroup
 /// (`t4i_gu_n2`: each activation fragment feeds both decoded slabs; 64 KiB of LDS; items <= 64 rows),
@@ -1113,6 +1117,8 @@ pub const TQD4I_GU_COLS: u64 = 32;
 /// 4-n-tile/WG (64 cols/WG, grid.x = 8) double-buffered BK=8 compile-time-T6 prefill MoE gate_up
 /// in `tqd46_back` (16 KiB LDS = 4 WGs/CU, halves uncoalesced X loads, 100% bit-exact).
 pub const TQD4I_GU_N4_SYMBOL: &str = "tqd4i_gu_pf_n4_g8";
+/// TP=1 (`N = 1024`, grid.x = 16) variant of [`TQD4I_GU_N4_SYMBOL`] in `tqd46_back`.
+pub const TQD4I_GU_N4_I512_SYMBOL: &str = "tqd4i_gu_pf_n4_g8_i512";
 pub const TQD4I_GU_N4_COLS: u64 = 64;
 /// TQD-H: a [`tqd4h_pf_symbol`] workgroup's threads (8 waves).
 pub const TQD4H_THREADS: u32 = 256;
@@ -1191,6 +1197,23 @@ pub fn tqd4_back_symbol(far: bool) -> &'static str {
 #[must_use]
 pub const fn tqd4_back_grid(tokens: u32, tiles_cap: u32) -> u32 {
     1 + 2 * tokens + tiles_cap * tqd4_back_gut(tokens) + tiles_cap * 16
+}
+/// TP=1 (`IH = 512`) fused back-half symbol in `tqd46_back`.
+pub const TQD4_BACK_I512_SYMBOL: &str = "tqd4_back_h2_tk_i512";
+/// TP=1 (`IH = 512`) routed gate_up workgroups per tile (`N = 1024 = 64` n-tiles: 16 WGs of 4
+/// n-tiles at T <= 1, 8 WGs of 8 n-tiles from T >= 2; shared expert uses NBG = 8 <= GUT).
+#[must_use]
+pub const fn tqd4_back_gut_i512(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        16
+    } else {
+        8
+    }
+}
+/// TP=1 (`IH = 512`) 1-D grid for [`TQD4_BACK_I512_SYMBOL`].
+#[must_use]
+pub const fn tqd4_back_grid_i512(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * tqd4_back_gut_i512(tokens) + tiles_cap * 16
 }
 /// Native EXL3 fused back-half gate_up workgroups per tile:
 /// - `T <= 1`: 8 (4 n-tiles/WG, 2 waves/n-tile split-K -> 80 WGs > 64 CUs)

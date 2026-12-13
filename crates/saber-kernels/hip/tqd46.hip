@@ -132,13 +132,13 @@ __device__ __forceinline__ u32 m46_woff(const char* rec, const char* meta) {
   if constexpr (GU) return 0u;
   return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) + 256u));
 }
-template <bool GU>
+template <bool GU, int IH = 256>
 __device__ __forceinline__ u32 m46_soff(const char* rec, const char* meta) {
-  if constexpr (GU) return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) - 1024u));
+  if constexpr (GU) return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) - (size_t)(4 * IH)));
   const u32 r2 = (u32)__builtin_amdgcn_readfirstlane((int)(*(const u32*)(meta + 8u)));
   if (r2 & 0x80000000u) {
     const u32 dw = (u32)__builtin_amdgcn_readfirstlane((int)(*(const u32*)(meta + 28u)));
-    return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) + 256u + (size_t)dw * 8192u));
+    return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) + 256u + (size_t)dw * (size_t)(32 * IH)));
   }
   return 1180928u;
 }
@@ -227,7 +227,8 @@ __device__ __forceinline__ void body(const unsigned long long* __restrict__ recs
   }
   const float ku_ = m46_ku<WOFF == 0u>(meta_);
   const long long c256_ = m46_is_t6<WOFF == 0u>(meta_) ? 28800ll : 7296ll;
-  const _Float16* srow = (const _Float16*)(rec + m46_soff<WOFF == 0u>(rec, meta_));
+  constexpr int IH_S = (WOFF == 0u) ? (N / 2) : K;
+  const _Float16* srow = (const _Float16*)(rec + m46_soff<WOFF == 0u, IH_S>(rec, meta_));
 #pragma unroll
   for (int m = 0; m < MT; m++) {
     const int tok = 16 * m + (lane & 15);
@@ -264,7 +265,8 @@ __device__ __forceinline__ void body_pf(const unsigned long long* __restrict__ r
   const __amdgpu_buffer_rsrc_t xs = RSRC(X);
   const float ku_ = m46_ku<WOFF == 0u>(meta_);
   const long long c256_ = m46_is_t6<WOFF == 0u>(meta_) ? 28800ll : 7296ll;
-  const _Float16* srow = (const _Float16*)(rec + m46_soff<WOFF == 0u>(rec, meta_));
+  constexpr int IH_S = (WOFF == 0u) ? (N / 2) : K;
+  const _Float16* srow = (const _Float16*)(rec + m46_soff<WOFF == 0u, IH_S>(rec, meta_));
   const int ntt = (cnt + 15) >> 4;
   for (int tt = wave; tt < ntt; tt += NW) {
     const int tok = 16 * tt + (lane & 15);
@@ -314,6 +316,43 @@ extern "C" __global__ __launch_bounds__(128) void tqd4_dn_pf_nw4(const unsigned 
 }
 extern "C" __global__ __launch_bounds__(256) void tqd4_dn_pf_nw8(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
   body_pf<2048, 256, 787712u, 1180928u, 8>(recs, tab, rows, X, sx, sa, Y);
+}
+// TP=1 (IH=512: N_gu=1024, K_dn=512) routed-expert variants (leaves all TP=2 symbols untouched).
+extern "C" __global__ __launch_bounds__(128) void tqd4_gu_m16_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<1024, 2048, 0u, 0u, 4, 1>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_gu_m16_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<1024, 2048, 0u, 0u, 8, 1>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_gu_m32_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<1024, 2048, 0u, 0u, 4, 2>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_gu_m32_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<1024, 2048, 0u, 0u, 8, 2>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_gu_pf_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body_pf<1024, 2048, 0u, 0u, 4>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_gu_pf_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body_pf<1024, 2048, 0u, 0u, 8>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_dn_m16_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<2048, 512, 1u, 0u, 4, 1>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_dn_m16_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<2048, 512, 1u, 0u, 8, 1>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_dn_m32_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<2048, 512, 1u, 0u, 4, 2>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_dn_m32_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body<2048, 512, 1u, 0u, 8, 2>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_dn_pf_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body_pf<2048, 512, 1u, 0u, 4>(recs, tab, rows, X, sx, sa, Y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_dn_pf_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  body_pf<2048, 512, 1u, 0u, 8>(recs, tab, rows, X, sx, sa, Y);
 }
 
 // ------------------------------------------------------------------------------------------------- the route glue

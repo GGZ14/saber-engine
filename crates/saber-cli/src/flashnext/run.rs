@@ -241,8 +241,8 @@ impl FnFlags {
         }
         if self.fn_kv_tier == Some(OnOff::On) {
             ensure!(
-                tp == 2 && self.kv_tier_ok(),
-                "--fn-kv-tier on runs in the worker form at TP=2 with --fn-qsa sparse only"
+                (tp == 2 || tp == 1) && self.kv_tier_ok(),
+                "--fn-kv-tier on runs in the worker form at TP=1/2 with --fn-qsa sparse only"
             );
         }
         if self.kv_dtype() != saber_mem::kv_tier::KvDtype::Fp8 {
@@ -391,20 +391,34 @@ impl FnFlags {
     /// FN45b2: the tier's sizes at this boot (None = the flat pools).
     #[must_use]
     pub fn kv_geom(&self, max_ctx: u32) -> Option<super::kvwire::KvGeom> {
-        self.kv_geom_for(max_ctx, max_ctx)
+        self.kv_geom_for_tp(max_ctx, max_ctx, 2)
+    }
+
+    /// TP-parameterized [`FnFlags::kv_geom`] (`tp ∈ {1, 2}`).
+    #[must_use]
+    pub fn kv_geom_tp(&self, max_ctx: u32, tp: u32) -> Option<super::kvwire::KvGeom> {
+        self.kv_geom_for_tp(max_ctx, max_ctx, tp)
     }
 
     /// [`FnFlags::kv_geom`] with a harness sequence's admission `first` (FN51: its prompt +
     /// decode under admission by reservation; the sizes do not depend on it).
     #[must_use]
     pub fn kv_geom_for(&self, max_ctx: u32, first: u32) -> Option<super::kvwire::KvGeom> {
+        self.kv_geom_for_tp(max_ctx, first, 2)
+    }
+
+    /// TP-parameterized [`FnFlags::kv_geom_for`] (`tp ∈ {1, 2}`).
+    #[must_use]
+    pub fn kv_geom_for_tp(&self, max_ctx: u32, first: u32, tp: u32) -> Option<super::kvwire::KvGeom> {
+        let nkv = (super::boot_geom().attn_kv_heads / tp.max(1)).max(1);
         self.kv_tier().then(|| {
-            let mut g = super::kvwire::KvGeom::new_dt(
+            let mut g = super::kvwire::KvGeom::new_dt_nkv(
                 max_ctx,
                 self.max_chunk(),
                 self.fn_kv_hot_gib,
                 self.fn_kv_ram_gib,
                 self.kv_dtype(),
+                nkv,
             );
             let mut lent = 0;
             if self.vram_elastic() {
@@ -2357,6 +2371,17 @@ pub fn glue_census(
     prompts: &[Prompt],
     xtp2: bool,
 ) -> anyhow::Result<GlueCensus> {
+    glue_census_tp(decls, rules, f, prompts, xtp2, 2)
+}
+
+pub fn glue_census_tp(
+    decls: &Decls,
+    rules: &FlashNextRules,
+    f: &FnFlags,
+    prompts: &[Prompt],
+    xtp2: bool,
+    tp: u32,
+) -> anyhow::Result<GlueCensus> {
     let (max_ctx, pool_w) = super::worker::pools_geometry(f, prompts)?;
     let mut forms = Vec::new();
     for (b, w, short, band) in glue_forms(f, max_ctx, pool_w) {
@@ -2371,9 +2396,10 @@ pub fn glue_census(
             qsa_short: short || f.fn_qsa == saber_kernels::fn19::QsaMode::Dense,
             ..super::exec::ChunkConsts::default()
         };
-        let (zero, ones) = plan::dry_run_glue(
+        let (zero, ones) = plan::dry_run_glue_tp(
             decls,
             rules,
+            tp,
             cc,
             f.fn_verify_class,
             f.fn_moe_train,
@@ -3497,11 +3523,16 @@ impl FnFlags {
     /// before.
     #[must_use]
     pub fn with_experts_fmt_of(&self, pack: &Path) -> FnFlags {
+        self.with_experts_fmt_of_tp(pack, 2)
+    }
+
+    #[must_use]
+    pub fn with_experts_fmt_of_tp(&self, pack: &Path, tp: u32) -> FnFlags {
         let mut f = self.clone();
         // Option A native FITQ: when `--pack` is a `.fitq` file or directory without
         // `manifest.json`, resolve all FitQ-native defaults automatically (zero pack prep).
         if saber_mem::fitq::is_fitq_source(pack) {
-            f.fn_experts = "tp2".to_string();
+            f.fn_experts = if tp == 1 { "ep" } else { "tp2" }.to_string();
             if f.fn_experts_fmt == "auto" {
                 f.fn_experts_fmt = "tqdmix".to_string();
             }
@@ -4256,7 +4287,7 @@ pub fn main(
     // FN16f: `--fn-mtp` absent -> auto under `--fn-serve`, SPEC 0 in the harness
     // MACFN8: `--fn-experts-fmt auto` (the default) -> the pack's format (macaq | mxfp4)
     let given = f.fn_experts_fmt.clone();
-    let f = &f.resolved().with_experts_fmt_of(pack);
+    let f = &f.resolved().with_experts_fmt_of_tp(pack, tp);
     println!(
         "fnxfmt rank{}: --fn-experts-fmt {given} -> {} (--fn-experts {}, {})",
         f.fn_rank,
@@ -4404,19 +4435,26 @@ pub fn main(
         tp == 2 || mixer_ar_push(f) != super::dev::MixPush::B1,
         "--fn-mixer-ar-push b1 (FN164) fuses the TP=2 mixer-out all-reduce; a single-rank boot has none"
     );
+    let fitq_tp1 = tp == 1 && saber_mem::fitq::is_fitq_source(pack);
     // the ledger plans (and refuses) on the host, before a HIP call
-    let boot = if tp == 2 {
-        Some(plan_boot(pack, prebuilt, &prompts, f)?)
+    let boot = if tp == 2 || fitq_tp1 {
+        Some(plan_boot_tp(pack, prebuilt, &prompts, f, tp)?)
     } else {
         None
     };
     // the worker form opens its HIP runtime inside each rank's process
-    let hip0 = if tp == 2 && !f.fn_one_process {
+    let hip0 = if (tp == 2 && !f.fn_one_process) || fitq_tp1 {
         None
     } else {
         Some(crate::open_hip(hip_lib)?)
     };
     let r = match (tp, boot) {
+        (1, Some(boot)) if fitq_tp1 => {
+            drop(hip0);
+            return super::worker::engine_worker(
+                hip_lib, boot, pack, &ckpt, &cfg, prebuilt, &prompts, &out, f,
+            );
+        }
         (1, _) => gate_a(
             hip0.as_ref().context("hip")?,
             pack,
@@ -5869,6 +5907,7 @@ struct ReqStat {
 /// (sized by emitting the widest chunk), the per-rank byte ledger (which REFUSES an over-commit
 /// here, before any HIP call), the host budget and the tier laws.
 pub struct Boot {
+    pub tp: u32,
     pub decls: Decls,
     pub rules: FlashNextRules,
     pub dr: plan::DryRun,
@@ -5993,10 +6032,21 @@ pub fn exact_runtime(
     arena: u64,
     glue: super::exec::GlueRegion,
 ) -> anyhow::Result<Vec<saber_mem::flashnext_budget::Class>> {
+    exact_runtime_tp(f, prompts, r, 2, arena, glue)
+}
+
+pub fn exact_runtime_tp(
+    f: &FnFlags,
+    prompts: &[Prompt],
+    r: u32,
+    tp: u32,
+    arena: u64,
+    glue: super::exec::GlueRegion,
+) -> anyhow::Result<Vec<saber_mem::flashnext_budget::Class>> {
     use saber_mem::flashnext_budget::Class;
     let (max_ctx, pool_w) = super::worker::pools_geometry(f, prompts)?;
-    let dm = super::exec::Dims::new(2, r);
-    let kv = f.kv_geom(max_ctx);
+    let dm = super::exec::Dims::new(tp, r);
+    let kv = f.kv_geom_tp(max_ctx, tp);
     let pools = super::worker::Pools::plan_bytes(
         &dm,
         max_ctx,
@@ -6021,7 +6071,11 @@ pub fn exact_runtime(
         0
     };
     let mb = super::dev::ar_mb(f.max_chunk());
-    let ar = super::dev::ar_ledger_bytes(mb);
+    let ar = if tp == 2 {
+        super::dev::ar_ledger_bytes(mb)
+    } else {
+        0
+    };
     let buffers = (8 << 20)
         + rope_bytes(rope_pos(max_ctx))
         + 2 * rows * h * 2
@@ -6046,12 +6100,12 @@ pub fn exact_runtime(
         mk("fn.arena.prefill", arena),
         mk("fn.buffers", buffers),
         mk("xtier.xptr", geometry::XPTR_BYTES),
-        mk("fn.moe.sync", moe_sync_class(f, r)),
+        mk("fn.moe.sync", moe_sync_class_tp(f, r, tp)),
         mk("fn.glue120", glue_class(f, glue)),
         mk("fn.df120", dataflow_class(f)),
         mk("fn.qsa124", qsa124_class(f)),
         mk("fn.draft.int2", draft_int2_class(f)),
-        mk("fn.pick", super::worker::pick_class_bytes(f.device_pick())),
+        mk("fn.pick", super::worker::pick_class_bytes_tp(f.device_pick(), tp)),
         mk("xtier.hsa.words", hsa_words_class(f)),
         mk("fn.kv.desc", kv_desc_class(f)),
     ]
@@ -6155,10 +6209,15 @@ pub fn kv_desc_on(f: &FnFlags) -> bool {
 /// at TP=2 under `--fn-moe-train fused`, the default since FN30d; one 256 B stub under `legacy`).
 #[must_use]
 pub fn moe_sync_class(f: &FnFlags, r: u32) -> u64 {
+    moe_sync_class_tp(f, r, 2)
+}
+
+#[must_use]
+pub fn moe_sync_class_tp(f: &FnFlags, r: u32, tp: u32) -> u64 {
     if f.fn_moe_train == super::exec::MoeTrain::Fused {
         // FN80b-2: the TP-split form routes 512 local experts (the slot's tile bound doubles)
-        let dm = super::exec::Dims::new(2, r);
-        super::exec::moe_sync_bytes(if f.experts_tp2() {
+        let dm = super::exec::Dims::new(tp, r);
+        super::exec::moe_sync_bytes(if tp == 2 && f.experts_tp2() {
             dm.experts_tp2().eloc
         } else {
             dm.eloc
@@ -6433,8 +6492,10 @@ pub fn mq3_tqd4_offset(f: &FnFlags) -> u64 {
 fn fitq_plan_weights(
     g: &saber_model::qwen4_exp::QwGeom,
     r: u32,
+    tp: u32,
 ) -> Vec<saber_mem::flashnext_budget::Class> {
     use saber_mem::flashnext_budget::Class;
+    let tp64 = u64::from(tp);
     let nl = u64::from(g.layers);
     let qsa = nl / u64::from(g.full_attention_interval);
     let gdn = nl - qsa;
@@ -6443,20 +6504,22 @@ fn fitq_plan_weights(
     let lr = u64::from(g.hc_lowrank);
     let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
     let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
-    let q_n = u64::from(g.attn_heads * g.head_dim) * 2; // Q + gate
-    let kv_n = u64::from(g.attn_kv_heads * g.head_dim);
-    let o_k = u64::from(g.attn_heads * g.head_dim) / 2;
-    let v_h = u64::from(g.gdn_v_heads) / 2;
-    let conv_c = kd + vd / 2;
+    let qkv_z_n = (2 * kd + 2 * vd) / tp64;
+    let vd_loc = vd / tp64;
+    let q_loc = (u64::from(g.attn_heads * g.head_dim) * 2) / tp64; // Q + gate
+    let kv_loc = u64::from(g.attn_kv_heads * g.head_dim) / tp64;
+    let o_k = u64::from(g.attn_heads * g.head_dim) / tp64;
+    let v_h = u64::from(g.gdn_v_heads) / tp64;
+    let conv_c = (2 * kd + vd) / tp64;
     let gdn_rank_b = gdn
-        * ((kd + vd) * h * 2
-            + h * (vd / 2) * 2
+        * (qkv_z_n * h * 2
+            + h * vd_loc * 2
             + 2 * v_h * h * 2
             + conv_c * u64::from(g.gdn_conv_kernel) * 2
             + 2 * v_h * 4);
-    let qsa_qo_b = qsa * ((q_n / 2) * h * 2 + h * o_k * 2);
-    let qsa_kv_b = qsa * (2 * (kv_n / 2) * h * 2);
-    let embed_b = u64::from(g.vocab / 2) * h * 2;
+    let qsa_qo_b = qsa * (q_loc * h * 2 + h * o_k * 2);
+    let qsa_kv_b = qsa * (2 * kv_loc * h * 2);
+    let embed_b = u64::from(g.vocab / tp) * h * 2;
     let hc_b = (2 * nl + 1) * (w * 2 + 2 * lr * w * 2) + 2 * nl * (u64::from(g.hc_count) * w * 2);
     let router_b = nl * ((u64::from(g.experts) + 1) * h * 2);
     let idx_b = qsa * (640 * h * 2 + 2 * u64::from(g.head_dim) * 2 + 2 * 128 * 2);
@@ -6478,40 +6541,46 @@ fn fitq_plan_weights(
     ]
 }
 
-fn fitq_trunk8_rank_bytes(g: &saber_model::qwen4_exp::QwGeom, head: bool) -> u64 {
+fn fitq_trunk8_rank_bytes(g: &saber_model::qwen4_exp::QwGeom, head: bool, tp: u32) -> u64 {
+    let tp64 = u64::from(tp);
     let nl = u64::from(g.layers);
     let qsa = nl / u64::from(g.full_attention_interval);
     let gdn = nl - qsa;
     let h = u64::from(g.hidden);
     let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
     let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
-    let q_n = u64::from(g.attn_heads * g.head_dim) * 2;
-    let kv_n = u64::from(g.attn_kv_heads * g.head_dim);
-    let o_k = u64::from(g.attn_heads * g.head_dim) / 2;
-    let gdn_b = gdn * ((kd + vd) * (h + 4) + h * (vd / 2 + 4) + (h + vd / 2) * 4);
-    let qsa_b = qsa * ((q_n / 2 + kv_n) * (h + 4) + h * (o_k + 4) + (h + o_k) * 4);
+    let qkv_z_n = (2 * kd + 2 * vd) / tp64;
+    let vd_loc = vd / tp64;
+    let q_loc = (u64::from(g.attn_heads * g.head_dim) * 2) / tp64;
+    let kv_loc = u64::from(g.attn_kv_heads * g.head_dim) / tp64;
+    let o_k = u64::from(g.attn_heads * g.head_dim) / tp64;
+    let gdn_b = gdn * (qkv_z_n * (h + 4) + h * (vd_loc + 4) + (h + vd_loc) * 4);
+    let qsa_b = qsa * ((q_loc + 2 * kv_loc) * (h + 4) + h * (o_k + 4) + (h + o_k) * 4);
     let head_b = if head {
-        u64::from(g.vocab / 2) * (h + 4) + h * 4
+        u64::from(g.vocab / tp) * (h + 4) + h * 4
     } else {
         0
     };
     gdn_b + qsa_b + head_b
 }
 
-fn fitq_trunk8_dropped_bf16(g: &saber_model::qwen4_exp::QwGeom) -> Vec<(String, u64)> {
+fn fitq_trunk8_dropped_bf16(g: &saber_model::qwen4_exp::QwGeom, tp: u32) -> Vec<(String, u64)> {
+    let tp64 = u64::from(tp);
     let nl = u64::from(g.layers);
     let qsa = nl / u64::from(g.full_attention_interval);
     let gdn = nl - qsa;
     let h = u64::from(g.hidden);
     let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
     let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
-    let q_n = u64::from(g.attn_heads * g.head_dim) * 2;
-    let kv_n = u64::from(g.attn_kv_heads * g.head_dim);
-    let o_k = u64::from(g.attn_heads * g.head_dim) / 2;
+    let qkv_z_n = (2 * kd + 2 * vd) / tp64;
+    let vd_loc = vd / tp64;
+    let q_loc = (u64::from(g.attn_heads * g.head_dim) * 2) / tp64;
+    let kv_loc = u64::from(g.attn_kv_heads * g.head_dim) / tp64;
+    let o_k = u64::from(g.attn_heads * g.head_dim) / tp64;
     vec![
-        ("gdn".into(), gdn * ((kd + vd) * h * 2 + h * (vd / 2) * 2)),
-        ("attn.qo".into(), qsa * ((q_n / 2) * h * 2 + h * o_k * 2)),
-        ("attn.kv".into(), qsa * (2 * (kv_n / 2) * h * 2)),
+        ("gdn".into(), gdn * (qkv_z_n * h * 2 + h * vd_loc * 2)),
+        ("attn.qo".into(), qsa * (q_loc * h * 2 + h * o_k * 2)),
+        ("attn.kv".into(), qsa * (2 * kv_loc * h * 2)),
     ]
 }
 
@@ -6521,10 +6590,20 @@ pub fn plan_boot(
     prompts: &[Prompt],
     f: &FnFlags,
 ) -> anyhow::Result<Boot> {
-    let b = plan_boot_at(pack, prebuilt, prompts, f, None)?;
+    plan_boot_tp(pack, prebuilt, prompts, f, 2)
+}
+
+pub fn plan_boot_tp(
+    pack: &Path,
+    prebuilt: &Path,
+    prompts: &[Prompt],
+    f: &FnFlags,
+    tp: u32,
+) -> anyhow::Result<Boot> {
+    let b = plan_boot_at_tp(pack, prebuilt, prompts, f, None, tp)?;
     // FN150: an NVFP4 boot prints its ledger (the 676-page slots) and then refuses by name every
     // piece with no NVFP4 body yet -- a half-wired boot cannot start
-    let no = super::xtp2::nvfp4_refusals(f, 2);
+    let no = super::xtp2::nvfp4_refusals(f, tp);
     ensure!(
         no.is_empty(),
         "--fn-experts-fmt nvfp4: the expert cells are wired (FN150) but this boot needs pieces \
@@ -6532,7 +6611,7 @@ pub fn plan_boot(
         no.join("; ")
     );
     // MACFN3b: the MACaQ route runs only where its cells exist
-    let no = super::xtp2::macaq_refusals(f, 2);
+    let no = super::xtp2::macaq_refusals(f, tp);
     ensure!(
         no.is_empty(),
         "--fn-experts-fmt macaq: this boot needs pieces with no MACaQ body: {}",
@@ -6563,14 +6642,25 @@ pub fn plan_boot_at(
     f: &FnFlags,
     xg_at: Option<super::xtp2::XGeom>,
 ) -> anyhow::Result<Boot> {
-    f.kv_tier_check(2)?;
+    plan_boot_at_tp(pack, prebuilt, prompts, f, xg_at, 2)
+}
+
+pub fn plan_boot_at_tp(
+    pack: &Path,
+    prebuilt: &Path,
+    prompts: &[Prompt],
+    f: &FnFlags,
+    xg_at: Option<super::xtp2::XGeom>,
+    tp: u32,
+) -> anyhow::Result<Boot> {
+    f.kv_tier_check(tp)?;
     // FN80b-2: the expert tier's geometry (`--fn-experts`), from the split marker of the header
-    super::xtp2::check(f, 2)?;
-    super::shx114::check(f, 2)?;
+    super::xtp2::check(f, tp)?;
+    super::shx114::check(f, tp)?;
     f.mtp_x()?;
     let xg = match xg_at {
         Some(g) => g,
-        None => super::xtp2::XGeom::of(f, pack)?,
+        None => super::xtp2::XGeom::of_tp(f, pack, tp)?,
     };
     let decls = Decls::load(prebuilt)?;
     let rules = boot_rules(f)?;
@@ -6598,7 +6688,7 @@ pub fn plan_boot_at(
         // FN61f: under `w8` / `w8-head` the prefill chunk runs on the W8 records -> size the
         // arena from THAT train (its activation quants), not the bf16 one
         let (t8, head8) = (f.trunk8_prefill(), f.trunk8_head());
-        let mut dr = plan::dry_run_cap_x(&decls, &rules, 2, m_max, f.fn_dump, t8, head8, xg.tp2)?;
+        let mut dr = plan::dry_run_cap_x(&decls, &rules, tp, m_max, f.fn_dump, t8, head8, xg.tp2)?;
         if f.fn_qsa == saber_kernels::fn19::QsaMode::Sparse
             && pctx > saber_kernels::fn19::DENSE_MAX_POS + 1
         {
@@ -6608,7 +6698,7 @@ pub fn plan_boot_at(
             let s = plan::dry_run_prefill_at_x(
                 &decls,
                 &rules,
-                2,
+                tp,
                 wide,
                 pctx - wide,
                 t8,
@@ -6667,7 +6757,7 @@ pub fn plan_boot_at(
             region: super::exec::GlueRegion { zero: 0, ones: 0 },
         }
     } else {
-        let mut c = glue_census(&decls, &rules, f, prompts, xg.tp2)?;
+        let mut c = glue_census_tp(&decls, &rules, f, prompts, xg.tp2, tp)?;
         // FN120e: the gate control -- a forced zero part (the census still runs and is printed)
         if let Some(z) = f.fn_glue_region_mib {
             c.region.zero = z << 20;
@@ -6692,6 +6782,26 @@ pub fn plan_boot_at(
         std::fs::read_to_string(pack.join("plan.json"))?
     };
     let boot_g = super::pack_geom(pack)?;
+    // TP=1 native FITQ packs every routed expert into a compact {t4,t6} VRAM slab (~18.05 GiB vs
+    // ~30.8 GiB worst-case padded). Bill the compact effective stride so the ledger plans a
+    // complete VRAM-resident tier (0 RAM L2 slots) and leaves ~7+ GiB for KV + D-Flash 2.
+    let plan_stride = if tp == 1 && saber_mem::fitq::is_fitq_source(pack) {
+        if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+            let fq = saber_mem::fitq::FitqFile::open(&fp)?;
+            let (_, compact_bytes) = fq.compact_tqdmix_plan_tp(
+                boot_g.layers,
+                boot_g.experts,
+                boot_g.hidden,
+                boot_g.moe_inter,
+                1,
+            )?;
+            compact_bytes.div_ceil(xg.records.max(1))
+        } else {
+            xg.stride
+        }
+    } else {
+        xg.stride
+    };
     // FN19: the ledger's KV class is the pools' (8 slots x the pools' context) whenever that is
     // more than the budget's default 131,072 tokens: a longer context is paid in expert slots
     // QW4-WP1: the runtime classes at the pack's geometry (Flash-Next's = the old consts)
@@ -6707,14 +6817,14 @@ pub fn plan_boot_at(
     let mut budgets = Vec::new();
     // FN99: the embedding half's bytes a rank moved to pinned RAM (`--fn-embed-placement ram`)
     let mut embed_ram = 0u64;
-    for r in 0..2u32 {
+    for r in 0..tp {
         let mut classes = if exact {
-            exact_runtime(f, prompts, r, dr.sizes.total(), glue.region)?
+            exact_runtime_tp(f, prompts, r, tp, dr.sizes.total(), glue.region)?
         } else {
             let mut c = rt.classes();
             c.push(saber_mem::flashnext_budget::Class {
                 name: "fn.moe.sync".to_string(),
-                bytes: moe_sync_class(f, r),
+                bytes: moe_sync_class_tp(f, r, tp),
             });
             c.push(saber_mem::flashnext_budget::Class {
                 name: "fn.glue120".to_string(),
@@ -6734,7 +6844,7 @@ pub fn plan_boot_at(
             });
             c.push(saber_mem::flashnext_budget::Class {
                 name: "fn.pick".to_string(),
-                bytes: super::worker::pick_class_bytes(f.device_pick()),
+                bytes: super::worker::pick_class_bytes_tp(f.device_pick(), tp),
             });
             c.push(saber_mem::flashnext_budget::Class {
                 name: "xtier.hsa.words".to_string(),
@@ -6785,7 +6895,7 @@ pub fn plan_boot_at(
             });
         }
         let mut weights = if is_fitq {
-            fitq_plan_weights(&boot_g, r)
+            fitq_plan_weights(&boot_g, r, tp)
         } else {
             weights_from_plan(&pj, r)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -6874,7 +6984,7 @@ pub fn plan_boot_at(
                 f.fn_trunk
             );
             let b8 = if is_fitq {
-                fitq_trunk8_rank_bytes(&boot_g, f.trunk8_head())
+                fitq_trunk8_rank_bytes(&boot_g, f.trunk8_head(), tp)
             } else {
                 super::trunk8::rank_bytes(pack, r, f.trunk8_head())?
             };
@@ -6890,7 +7000,7 @@ pub fn plan_boot_at(
             // FN61e: the dropped bf16 records leave their plan classes (gdn / attn.qo / attn.kv)
             if f.trunk8_prefill() {
                 let dropped: Vec<(String, u64)> = if is_fitq {
-                    fitq_trunk8_dropped_bf16(&boot_g)
+                    fitq_trunk8_dropped_bf16(&boot_g, tp)
                 } else {
                     super::trunk8::dropped_bf16(pack, r)?
                 };
@@ -6945,7 +7055,7 @@ pub fn plan_boot_at(
                 let (class, b) = if is_fitq {
                     (
                         "lm_head".to_string(),
-                        u64::from(boot_g.vocab / 2) * u64::from(boot_g.hidden) * 2,
+                        u64::from(boot_g.vocab / tp) * u64::from(boot_g.hidden) * 2,
                     )
                 } else {
                     super::trunk8::head_bf16(pack, r)?
@@ -7083,7 +7193,7 @@ pub fn plan_boot_at(
             (f.fn_budget_mib << 20) + graph_grow,
             weights,
             classes,
-            xg.stride,
+            plan_stride,
             xg.records,
         );
         match b {
@@ -7104,6 +7214,7 @@ pub fn plan_boot_at(
         }
     }
     let mut host = HostBudget::this_box(mem_total()?);
+    host.ranks = u64::from(tp);
     // FN51: the Flash-Next plane pins no park staging (the 27B's 4 GiB `serve.pinned`): its own
     // pinned bytes outside the classes are the warm/verify stage (64 slots), the xptr mirrors and
     // the tier's table mirror -- declared at FN_PLANE_PINNED
@@ -7123,7 +7234,7 @@ pub fn plan_boot_at(
         } else {
             crate::ledger_law::box_p2pmem_mib()
         },
-        xg.stride,
+        plan_stride,
     )?;
     for b in &mut budgets {
         // FN43: the staging ring comes out of the ledger's slots (line `xtier.stage_ring`) and
@@ -7149,7 +7260,7 @@ pub fn plan_boot_at(
                 .with_stage_ring(u64::from(ring))
                 .map_err(|e| anyhow::anyhow!("--xtier-stage: {e}"))?;
         }
-        let l2 = host.default_l2_slots(b.complement().saturating_sub(pool_excl), xg.stride);
+        let l2 = host.default_l2_slots(b.complement().saturating_sub(pool_excl), plan_stride);
         laws.push(
             f.xtier
                 .resolve(
@@ -7163,7 +7274,7 @@ pub fn plan_boot_at(
     }
     // FN45b4: the tier's pinned KV slab counts in the host law; a boot past the pinnable bytes
     // is refused (the expert RAM cache is not shrunk for it) unless `--fn-kv-ram-overcommit`
-    if let Some(g) = f.kv_geom(pctx) {
+    if let Some(g) = f.kv_geom_tp(pctx, tp) {
         // FN45c3: + the prompt cache's pinned staging buffer (declared, refused past it at open)
         let pc = if f.pcache_gib().is_some() {
             super::worker::pcache_staging_bound(pctx, f.max_chunk())
@@ -7180,12 +7291,12 @@ pub fn plan_boot_at(
         if f.vision_mode(pack) == VisionMode::Lazy
             && f.fn_vision_max_patches.is_none()
             && f.xtier.xtier_ram_slots.is_none()
-            && host.check(&l2, xg.stride).is_err()
+            && host.check(&l2, plan_stride).is_err()
         {
             for p in [12_288u32, 8_192, 4_096] {
                 let mut g = f.clone();
                 g.fn_vision_max_patches = Some(p);
-                let b = plan_boot_at(pack, prebuilt, prompts, &g, xg_at)?;
+                let b = plan_boot_at_tp(pack, prebuilt, prompts, &g, xg_at, tp)?;
                 if !b.l2_capped {
                     println!(
                         "fnhost: FN55c lazy vision at {pctx} tokens: the region at {} patches \
@@ -7215,14 +7326,14 @@ pub fn plan_boot_at(
             .collect();
         if f.vision_mode(pack) == VisionMode::Lazy
             && f.xtier.xtier_ram_slots.is_none()
-            && host.check(&l2, xg.stride).is_err()
-            && host.check(&without, xg.stride).is_ok()
+            && host.check(&l2, plan_stride).is_err()
+            && host.check(&without, plan_stride).is_ok()
         {
             // the boot's pins with no L2 slot (the spares counted), then what is left a rank
             let zeros = vec![0u64; l2.len()];
-            let base = host.pinned(&zeros, xg.stride);
+            let base = host.pinned(&zeros, plan_stride);
             let per = host.pinnable().saturating_sub(base) / l2.len().max(1) as u64;
-            let cap = per / xg.stride;
+            let cap = per / plan_stride;
             l2_capped = true;
             for (i, l) in laws.iter_mut().enumerate() {
                 let want = u64::from(l.tier.ram_slots);
@@ -7239,12 +7350,12 @@ pub fn plan_boot_at(
                 l2[i] = got;
             }
         }
-        if let Err(e) = host.check(&l2, xg.stride) {
+        if let Err(e) = host.check(&l2, plan_stride) {
             let ceil = host.kv_ceiling(
                 &l2,
-                xg.stride,
+                plan_stride,
                 g.token_bytes_all(),
-                super::kvwire::page_bytes(f.kv_dtype()),
+                super::kvwire::page_bytes_nkv(f.kv_dtype(), g.nkv),
                 2048,
             );
             if f.fn_kv_ram_overcommit {
@@ -7253,7 +7364,7 @@ pub fn plan_boot_at(
                 // LR-K: the arm's own refusal, the largest slab that pins named (beside the same
                 // L2; a bigger slab's paged index also moves expert slots into the L2, so the
                 // named value is an upper bound -- step down by a few k if it is refused too)
-                let base = host.clone().with_kv_ram(pc).pinned(&l2, xg.stride);
+                let base = host.clone().with_kv_ram(pc).pinned(&l2, plan_stride);
                 let left = host.pinnable().saturating_sub(base) / l2.len().max(1) as u64;
                 let max = g.admit_slab_tokens_in(left);
                 bail!(
@@ -7299,7 +7410,7 @@ pub fn plan_boot_at(
         }
         let l2: Vec<u64> = laws.iter().map(|l| u64::from(l.tier.ram_slots)).collect();
         if why.is_none() {
-            if let Err(e) = host.check(&l2, xg.stride) {
+            if let Err(e) = host.check(&l2, plan_stride) {
                 if f.fn_kv_ram_overcommit {
                     println!("fnembed99: KV RAM OVERCOMMIT (gate arm): {e}");
                 } else {
@@ -7321,7 +7432,7 @@ pub fn plan_boot_at(
             );
             let mut g = f.clone();
             g.fn_embed_placement = Some("vram".to_string());
-            return plan_boot_at(pack, prebuilt, prompts, &g, xg_at);
+            return plan_boot_at_tp(pack, prebuilt, prompts, &g, xg_at, tp);
         }
         println!(
             "fnembed99: placement ram ({}) -- {:.3} GiB a rank pinned ({} B), {} static slots a \
@@ -7335,7 +7446,7 @@ pub fn plan_boot_at(
             embed_ram,
             budgets.first().map_or(0, |b| b.slots),
             laws.first().map_or(0, |l| l.tier.ram_slots),
-            host.pinned(&l2, xg.stride) as f64 / (1u64 << 30) as f64,
+            host.pinned(&l2, plan_stride) as f64 / (1u64 << 30) as f64,
             host.pinnable() as f64 / (1u64 << 30) as f64
         );
     }
@@ -7356,6 +7467,7 @@ pub fn plan_boot_at(
         );
     }
     Ok(Boot {
+        tp,
         decls,
         rules,
         dr,
@@ -7389,6 +7501,7 @@ fn engine_tp2(
 ) -> anyhow::Result<()> {
     let t_boot = Instant::now();
     let Boot {
+        tp: _,
         decls,
         rules,
         dr,

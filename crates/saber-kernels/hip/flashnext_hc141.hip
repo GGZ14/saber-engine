@@ -15,6 +15,15 @@ __device__ __forceinline__ float ld(const __bf16 *p) { return (float)*p; }
 __device__ __forceinline__ floatx8 vg_wmma(bf16x8 a, bf16x8 b, floatx8 c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
+__device__ __forceinline__ void hc141_lds_bar() {
+#ifdef FN_GEOM_QW4
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+  __syncthreads();
+#endif
+}
 union FnVec8 { uint4 u4; __bf16 h[8]; bf16x8 v; };
 
 // ------------------------------------------------------------------------------ constants
@@ -675,7 +684,7 @@ __device__ __forceinline__ void fn_hc8_up2s_body(
       const float xn = bf(tt + tt * wcol);
       s_p[s][rl][lane & 15] = fn_sigmoid(g) * xn;
     }
-  __syncthreads();
+  hc141_lds_bar();
 #pragma unroll
   for (int it = 0; it < MB * 16 / NT; ++it) {
     const int idx = it * NT + tid, rl = idx >> 4, cc = idx & 15, r = m0 + rl;
@@ -943,7 +952,7 @@ __device__ __forceinline__ void fn141_up_tail(const __bf16 *__restrict__ bi,
     q0[u].u4 = *(const uint4 *)(bi + (long)(m0 + r) * FN_H + g * 8);
   }
   for (int i = tid; i < MB; i += NT) s_mx[i] = 0u;
-  __syncthreads();
+  hc141_lds_bar();
 #pragma unroll
   for (int u = 0; u < AU; ++u)
     if (u * NT + tid < tot) atomicMax(&s_mx[rl[u]], __float_as_uint(v[u]));
@@ -958,14 +967,14 @@ __device__ __forceinline__ void fn141_up_tail(const __bf16 *__restrict__ bi,
     for (int u = 0; u < AU; ++u)
       if (base + u * NT + tid < tot) atomicMax(&s_mx[rl[u]], __float_as_uint(v[u]));
   }
-  __syncthreads();
+  hc141_lds_bar();
   for (int r = tid; r < nrow; r += NT) {
     const float vv = __uint_as_float(s_mx[r]);
     const float sc = fmaxf(vv * (1.f / 448.f), 1.f / (448.f * 512.f));
     scale[m0 + r] = sc;
     s_rs[r] = 1.f / sc;
   }
-  __syncthreads();
+  hc141_lds_bar();
   for (int base = 0; base < nq; base += NT * QU) {
     FnVec8 w[QU];
     if (base == 0) {
@@ -1107,7 +1116,7 @@ __device__ __forceinline__ void fn141_up_body(
       const float xn = bf(tt + tt * wcol);
       s_p[s][rl][lane & 15] = fn_sigmoid(g) * xn;
     }
-  __syncthreads();
+  hc141_lds_bar();
 #pragma unroll
   for (int it = 0; it < MB * 16 / NT; ++it) {
     const int idx = it * NT + tid, rl = idx >> 4, cc = idx & 15, r = m0 + rl;

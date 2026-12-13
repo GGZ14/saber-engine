@@ -54,6 +54,12 @@ pub fn page_bytes(dt: KvDtype) -> u64 {
     u64::from(PAGE_TOKENS) * dt.token_layer_bytes()
 }
 
+/// Bytes of one 16-token page of one layer at `dt` for `nkv` local KV heads (`1` at TP=2, `2` at TP=1).
+#[must_use]
+pub fn page_bytes_nkv(dt: KvDtype, nkv: u32) -> u64 {
+    page_bytes(dt) * u64::from(nkv)
+}
+
 /// FN68: the slab's bytes per token per rank at `dt` (13 QSA layers; FN68d: a split boot's is
 /// [`KvGeom::token_bytes_all`]).
 #[must_use]
@@ -257,6 +263,8 @@ pub struct KvGeom {
     /// demand (`KvTier::lazy`) after the scheduler's arena grew it, and the elastic want counts
     /// written blocks. False = today's whole reservation at `start`.
     pub lazy: bool,
+    /// Local KV heads per rank (`1` at TP=2, `2` at TP=1).
+    pub nkv: u32,
 }
 
 /// FN68d: the MTP layer's one-layer twin tier ([`KvGeom::split_mtp`]): its page dtype and byte
@@ -289,7 +297,20 @@ impl KvGeom {
         ram_gib: Option<f64>,
         dt: KvDtype,
     ) -> KvGeom {
-        let bb = page_bytes(dt);
+        Self::new_dt_nkv(max_ctx, max_chunk, hot_gib, ram_gib, dt, 1)
+    }
+
+    /// [`KvGeom::new_dt`] scaled for `nkv` local KV heads per rank (`1` at TP=2, `2` at TP=1).
+    #[must_use]
+    pub fn new_dt_nkv(
+        max_ctx: u32,
+        max_chunk: u32,
+        hot_gib: Option<f64>,
+        ram_gib: Option<f64>,
+        dt: KvDtype,
+        nkv: u32,
+    ) -> KvGeom {
+        let bb = page_bytes_nkv(dt, nkv);
         let flat_nb = u64::from(max_ctx.min(WINDOW_MAX).div_ceil(PAGE_TOKENS) + 1);
         let hot = u64::from(geo_kv_layers()) * 9 * flat_nb * bb;
         let window = ((flat_nb as u32 - 1) * PAGE_TOKENS)
@@ -313,6 +334,7 @@ impl KvGeom {
             layers: geo_kv_layers(),
             mtp: None,
             lazy: false,
+            nkv,
         }
     }
 
@@ -334,7 +356,7 @@ impl KvGeom {
             per(self.ram_bytes),
             per(self.ssd_bytes),
         );
-        let tb = page_bytes(mtp_dt);
+        let tb = page_bytes_nkv(mtp_dt, self.nkv);
         self.layers -= 1;
         let lm = u64::from(self.layers);
         self.hot_bytes = ph * lm * bb + extra_hot.min(self.hot_bytes);
@@ -372,9 +394,9 @@ impl KvGeom {
     /// FN68d: K + V bytes a token a rank over every QSA layer (both tiers).
     #[must_use]
     pub fn token_bytes_all(&self) -> u64 {
-        u64::from(self.layers) * self.dt.token_layer_bytes()
+        u64::from(self.layers) * self.dt.token_layer_bytes_nkv(self.nkv)
             + self.mtp.map_or(0, |t| {
-                u64::from(geo_kv_layers() - self.layers) * t.dt.token_layer_bytes()
+                u64::from(geo_kv_layers() - self.layers) * t.dt.token_layer_bytes_nkv(self.nkv)
             })
     }
 
@@ -399,7 +421,7 @@ impl KvGeom {
     /// FN68: bytes of one 16-token page of one layer at this boot's dtype.
     #[must_use]
     pub fn bb(&self) -> u64 {
-        page_bytes(self.dt)
+        page_bytes_nkv(self.dt, self.nkv)
     }
 
     /// FN51: ADMISSION BY RESERVATION (module [`KvGeom::admit`]): the RAM slab `ram_gib` (absent:
@@ -409,7 +431,10 @@ impl KvGeom {
         let bb = self.bb();
         let gib = |g: f64| ((g * (1u64 << 30) as f64) as u64 / bb) * bb;
         self.admit = true;
-        self.ram_bytes = ram_gib.map_or_else(|| admit_slab_bytes_dt(self.max_ctx, self.dt), gib);
+        self.ram_bytes = ram_gib.map_or_else(
+            || admit_slab_bytes_dt(self.max_ctx, self.dt) * u64::from(self.nkv),
+            gib,
+        );
         self.first_admit = first.clamp(PAGE_TOKENS, self.max_ctx);
         self
     }
@@ -419,7 +444,7 @@ impl KvGeom {
     /// call after [`KvGeom::with_admission`], before [`KvGeom::split_mtp`]).
     #[must_use]
     pub fn with_admit_slab_tokens(mut self, tokens: u64) -> KvGeom {
-        self.ram_bytes = admit_slab_bytes_tokens(tokens, self.dt);
+        self.ram_bytes = admit_slab_bytes_tokens(tokens, self.dt) * u64::from(self.nkv);
         self
     }
 
@@ -484,7 +509,7 @@ impl KvGeom {
     /// The tier plan (refuses a RAM budget under 8 x max context, a hot pool under the floor).
     pub fn plan(&self) -> anyhow::Result<KvTierPlan> {
         if self.admit {
-            return KvTierPlan::new_admitted_dt(
+            return KvTierPlan::new_admitted_dt_nkv(
                 self.layers,
                 PAGE_TOKENS,
                 self.window,
@@ -494,6 +519,7 @@ impl KvGeom {
                 self.hot_bytes,
                 self.ram_bytes,
                 self.dt,
+                self.nkv,
             )
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -503,7 +529,7 @@ impl KvGeom {
                 )
             });
         }
-        KvTierPlan::new_dt(
+        KvTierPlan::new_dt_nkv(
             self.layers,
             PAGE_TOKENS,
             self.window,
@@ -514,6 +540,7 @@ impl KvGeom {
             self.ram_bytes,
             self.ssd_bytes,
             self.dt,
+            self.nkv,
         )
         .map_err(|e| anyhow::anyhow!("--fn-kv-tier: {e}"))
     }
@@ -1864,6 +1891,7 @@ mod tests {
             first_admit: 1024,
             dt: KvDtype::Bf16,
             layers: geo_kv_layers(),
+            nkv: 1,
             mtp: None,
             lazy: false,
         };
@@ -2094,6 +2122,7 @@ mod tests {
             first_admit: 1024,
             dt: KvDtype::Bf16,
             layers: geo_kv_layers(),
+            nkv: 1,
             mtp: None,
             lazy: false,
         }

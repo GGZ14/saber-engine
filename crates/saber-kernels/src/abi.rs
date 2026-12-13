@@ -6409,7 +6409,7 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "qw4_df2_silu_q8" => SIG_QW4_DF2_SILU_Q8,
         "qw4_df2_qkv_hnr" => SIG_QW4_DF2_QKV_HNR,
         "qw4_df2_attn4_bf16_kvh1" => SIG_INK_DF2_ATTN,
-        "qw4_df2_hnr_ring5_bf16" => SIG_QW4_DF2_HNR_RING5,
+        "qw4_df2_hnr_ring5_bf16" | "qw4_df2_hnr_ring5_bf16_kvh2" => SIG_QW4_DF2_HNR_RING5,
         "qw4_df2_ar_f32" => SIG_QW4_DF2_AR_F32,
         "qw4_df2_top16_bf16" => SIG_QW4_DF2_TOP16_BF16,
         "qw4_df2_top16_p2p_send" => SIG_QW4_DF2_TOP16_SEND,
@@ -6428,15 +6428,17 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "qw4_df2_top16_bf16_s2" => SIG_QW4_DF2_TOP16_S2,
         "qw4_df2_conv_rot128_q8_n" => SIG_QW4_DF2_CONV_ROT128_Q8_N,
         "qw4_df2_rot128_q8" => SIG_QW4_DF2_ROT128_Q8,
-        "qw4_df2_silu_rot128_q8" => SIG_QW4_DF2_SILU_ROT128_Q8,
+        "qw4_df2_silu_rot128_q8" | "qw4_df2_silu_rot128_q8_tp1" => SIG_QW4_DF2_SILU_ROT128_Q8,
         "qw4_df2_cat5_rot128_q8" => SIG_QW4_DF2_CAT5_ROT128_Q8,
         "qw4_df2_tq_mt1" | "qw4_df2_tq_mt2" | "qw4_df2_tq_mt4" => SIG_QW4_DF2_TQ_GEMM,
         "qw4_df2_top16_bf16_s1_hot" => SIG_QW4_DF2_TOP16_BF16_HOT,
         "qw4_df2_walk_couple_p2p" => SIG_QW4_DF2_WALK_COUPLE_P2P,
         "qw4_df2_ptoks_p2p_recv" => SIG_QW4_DF2_PTOKS_P2P_RECV,
-        "qw4_df2_attn_wmma_split" => SIG_QW4_DF2_ATTN_WMMA_SPLIT,
-        "qw4_df2_attn_wmma_reduce" => SIG_QW4_DF2_ATTN_WMMA_REDUCE,
-        "qw4_df2_attn_wmma_reduce_rot128_q8" => SIG_QW4_DF2_ATTN_WMMA_REDUCE_ROT128_Q8,
+        "qw4_df2_attn_wmma_split" | "qw4_df2_attn_wmma_split_kvh2" => SIG_QW4_DF2_ATTN_WMMA_SPLIT,
+        "qw4_df2_attn_wmma_reduce" | "qw4_df2_attn_wmma_reduce_kvh2" => SIG_QW4_DF2_ATTN_WMMA_REDUCE,
+        "qw4_df2_attn_wmma_reduce_rot128_q8" | "qw4_df2_attn_wmma_reduce_rot128_q8_kvh2" => {
+            SIG_QW4_DF2_ATTN_WMMA_REDUCE_ROT128_Q8
+        }
         "qw4_df2_rows_rms_rot128_q8" => SIG_QW4_DF2_ROWS_RMS_ROT128_Q8,
         "qw4_df2_prep_ahead" => SIG_QW4_DF2_PREP_AHEAD,
         "qw4_df2_anch_emb_i8" => SIG_QW4_DF2_ANCH_EMB_I8,
@@ -7005,7 +7007,7 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_MOE_GROUPED
     } else if kernel == "tqd4_back_h2_far_tk" {
         SIG_TQD4_BACK_FAR
-    } else if kernel == "tqd4_back_h2_tk" {
+    } else if kernel == "tqd4_back_h2_tk" || kernel == "tqd4_back_h2_tk_i512" {
         SIG_TQD4_BACK
     } else if kernel.starts_with("tqd4i_dn_pf_epi") {
         SIG_TQD4_GEMM_EPI
@@ -7022,6 +7024,7 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_TQD4_TOK
     } else if kernel == "tqd4_silu_t256"
         || kernel == "tqd4_silu_w8_t256"
+        || kernel == "tqd4_silu_w8_t256_i512"
         || kernel == "tqd_silu_r128_w8_t256"
     {
         SIG_TQD4_SILU

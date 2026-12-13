@@ -17,6 +17,15 @@ __device__ __forceinline__ float ld(const __bf16 *p) { return (float)*p; }
 __device__ __forceinline__ floatx8 vg_wmma(bf16x8 a, bf16x8 b, floatx8 c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
+__device__ __forceinline__ void hc8p_lds_bar() {
+#ifdef FN_GEOM_QW4
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+  __syncthreads();
+#endif
+}
 union FnVec8 { uint4 u4; __bf16 h[8]; bf16x8 v; };
 
 // ------------------------------------------------------------------------------ constants
@@ -394,7 +403,7 @@ __device__ __forceinline__ void fn_hc8_down2_body(
       *(uint4 *)(&s_a[b][rl * LDA + g * 8]) = make_uint4(0u, 0u, 0u, 0u);
     }
   }
-  __syncthreads();
+  hc8p_lds_bar();
 
   // ---- the A slab of chunk c, formed ONCE per workgroup (B3), loads batched FB deep
   auto form = [&](int c, int buf) {
@@ -437,7 +446,7 @@ __device__ __forceinline__ void fn_hc8_down2_body(
       for (int e = 0; e < 8; ++e) acc[mf][t][e] = 0.f;
 
   form(0, 0);
-  __syncthreads();
+  hc8p_lds_bar();
   // ---- phase 2: the slice's chains (B4), A from the slab, W through the ring
   for (int c = 0; c < nchunk; ++c) {
     const __bf16 *ab = s_a[c & 1];
@@ -463,7 +472,7 @@ __device__ __forceinline__ void fn_hc8_down2_body(
     }
     if (c + 1 < nchunk) {
       form(c + 1, (c + 1) & 1);
-      __syncthreads();
+      hc8p_lds_bar();
     }
   }
 #pragma unroll
@@ -541,7 +550,7 @@ __device__ __forceinline__ void fn_hc_up2_tail(const __bf16 *__restrict__ bi,
                                                int nrow, unsigned *s_mx, float *s_rs) {
   const int tid = threadIdx.x;
   for (int i = tid; i < MB; i += NT) s_mx[i] = 0u;
-  __syncthreads();
+  hc8p_lds_bar();
   const int ng = (int)gridDim.x, tot = nrow * ng;
   constexpr int AU = 4;
   for (int base = 0; base < tot; base += NT * AU) {
@@ -557,14 +566,14 @@ __device__ __forceinline__ void fn_hc_up2_tail(const __bf16 *__restrict__ bi,
     for (int u = 0; u < AU; ++u)
       if (base + u * NT + tid < tot) atomicMax(&s_mx[rl[u]], __float_as_uint(v[u]));
   }
-  __syncthreads();
+  hc8p_lds_bar();
   for (int rl = tid; rl < nrow; rl += NT) {
     const float v = __uint_as_float(s_mx[rl]);
     const float sc = fmaxf(v * (1.f / 448.f), 1.f / (448.f * 512.f));
     scale[m0 + rl] = sc;
     s_rs[rl] = 1.f / sc;
   }
-  __syncthreads();
+  hc8p_lds_bar();
   constexpr int GPR = FN_H / 8;
   constexpr int QU = 4;
   const int nq = nrow * GPR;
@@ -677,7 +686,7 @@ __device__ __forceinline__ void fn_hc8_up2s_body(
       const float xn = bf(tt + tt * wcol);
       s_p[s][rl][lane & 15] = fn_sigmoid(g) * xn;
     }
-  __syncthreads();
+  hc8p_lds_bar();
 #pragma unroll
   for (int it = 0; it < MB * 16 / NT; ++it) {
     const int idx = it * NT + tid, rl = idx >> 4, cc = idx & 15, r = m0 + rl;
@@ -817,7 +826,7 @@ __device__ __forceinline__ void fn_hc8_up2p_body(
     fl(min(ks + 2, KS - 1), a0, w0);
     fm(a1, w1);
   }
-  if (TAB) __syncthreads();
+  if (TAB) hc8p_lds_bar();
   __builtin_amdgcn_sched_barrier(0);           // the epilogue's loads stay out of the chain
 
   // ---- the epilogue, row-major: lane (row, h) -> row m0 + 16 mf + row, columns col8 .. col8 + 7;
@@ -887,7 +896,7 @@ __device__ __forceinline__ void fn_hc8_up2p_body(
     }
   }
   if (!QUANT) return;
-  __syncthreads();
+  hc8p_lds_bar();
   for (int rl = tid; rl < MB; rl += NT) {
     float v = s_amax[0][rl];
 #pragma unroll
@@ -1120,7 +1129,8 @@ __device__ __forceinline__ void fn_hc8_down2q_body(
       *(uint4 *)(&s_a[b][rl * LDA + g * 8]) = make_uint4(0u, 0u, 0u, 0u);
     }
   }
-  __syncthreads();
+  if constexpr (XH && MODE == 2) __syncthreads();
+  else hc8p_lds_bar();
 
   // ---- FN122b: the A slab of chunk c in TWO halves -- `fload` issues chunk c's loads into
   // registers (raw bf16 words; PIPE: before chunk c - 1's chain), `fstore` forms and stores them;
@@ -1182,7 +1192,7 @@ __device__ __forceinline__ void fn_hc8_down2q_body(
 
   fload(0);
   fstore(0);
-  __syncthreads();
+  hc8p_lds_bar();
   // ---- phase 2: the slice's chains (B4), A from the slab, W through the ring
   for (int c = 0; c < nchunk; ++c) {
     const __bf16 *ab = s_a[c & 1];
@@ -1210,7 +1220,7 @@ __device__ __forceinline__ void fn_hc8_down2q_body(
     if (c + 1 < nchunk) {
       if (!PIPE) fload(c + 1);
       fstore((c + 1) & 1);
-      __syncthreads();
+      hc8p_lds_bar();
     }
   }
 #pragma unroll
@@ -1347,7 +1357,7 @@ __device__ __forceinline__ void fn_hc8_up2x_body(
       *(uint4 *)(s_la + r * LDL + g * 8) =
           *(const uint4 *)(lora + (long)min(m0 + r, m - 1) * FN_R + g * 8);
     }
-    __syncthreads();
+    hc8p_lds_bar();
   }
   fl(0, a0, w0);
   if (TAB) fn_sig_build<NT>(s_tab);            // VALU while the first fragments fly
@@ -1366,7 +1376,7 @@ __device__ __forceinline__ void fn_hc8_up2x_body(
     fm(a1, w1);
   }
   }
-  if (TAB) __syncthreads();
+  if (TAB) hc8p_lds_bar();
   __builtin_amdgcn_sched_barrier(0);           // the epilogue's loads stay out of the chain
 
   // ---- the epilogue, row-major: lane (row, h) -> row m0 + 16 mf + row, columns col8 .. col8 + 7;
@@ -1436,7 +1446,7 @@ __device__ __forceinline__ void fn_hc8_up2x_body(
     }
   }
   if (!QUANT) return;
-  __syncthreads();
+  hc8p_lds_bar();
   for (int rl = tid; rl < MB; rl += NT) {
     float v = s_amax[0][rl];
 #pragma unroll
@@ -1529,7 +1539,8 @@ __device__ __forceinline__ void fn_hc8_down2f_body(
       *(uint4 *)(&s_a[b][rl * LDA + g * 8]) = make_uint4(0u, 0u, 0u, 0u);
     }
   }
-  __syncthreads();
+  if constexpr (MODE == 2) __syncthreads();
+  else hc8p_lds_bar();
 
   // ---- the slab of chunk q = (stream, chunk), in two halves (the `q` down's FORM_Q, per stream)
   uint4 qv[NG], qb[NG], qw[NG];
@@ -1589,7 +1600,7 @@ __device__ __forceinline__ void fn_hc8_down2f_body(
   uint4 wr[PF];
   fload(0);
   fstore(0, 0);
-  __syncthreads();
+  hc8p_lds_bar();
 #pragma unroll 1
   for (int q = 0; q < Q; ++q) {
     const int s = q / NCH, c = q - s * NCH;
@@ -1628,7 +1639,7 @@ __device__ __forceinline__ void fn_hc8_down2f_body(
     }
     if (q + 1 < Q) {
       fstore(q + 1, (q + 1) & 1);
-      __syncthreads();
+      hc8p_lds_bar();
     }
   }
   // ---- the epilogue: the shipped last arrival's per-element law
@@ -1804,7 +1815,8 @@ __device__ __forceinline__ void fn_hc_down2qb_body(
       *(uint4 *)(&s_a[b][rl * LDA + g * 8]) = make_uint4(0u, 0u, 0u, 0u);
     }
   }
-  __syncthreads();
+  if constexpr (XH && MODE == 2) __syncthreads();
+  else hc8p_lds_bar();
 
   // ---- FN122b: the A slab of chunk c in TWO halves -- `fload` issues chunk c's loads into
   // registers (raw bf16 words; PIPE: before chunk c - 1's chain), `fstore` forms and stores them;
@@ -1866,7 +1878,7 @@ __device__ __forceinline__ void fn_hc_down2qb_body(
 
   fload(0);
   fstore(0);
-  __syncthreads();
+  hc8p_lds_bar();
   // ---- phase 2: the slice's chains (B4), A from the slab, W through the ring
   for (int c = 0; c < nchunk; ++c) {
     const __bf16 *ab = s_a[c & 1];
@@ -1893,7 +1905,7 @@ __device__ __forceinline__ void fn_hc_down2qb_body(
     if (c + 1 < nchunk) {
       if (!PIPE) fload(c + 1);
       fstore((c + 1) & 1);
-      __syncthreads();
+      hc8p_lds_bar();
     }
   }
 #pragma unroll

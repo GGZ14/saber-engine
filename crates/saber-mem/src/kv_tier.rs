@@ -116,6 +116,13 @@ impl KvDtype {
         }
     }
 
+    /// K + V bytes per token per attention layer per rank for `nkv` local KV heads (`1` at TP=2,
+    /// `2` at TP=1).
+    #[must_use]
+    pub fn token_layer_bytes_nkv(self, nkv: u32) -> u64 {
+        self.token_layer_bytes() * u64::from(nkv)
+    }
+
     /// The flag's spelling.
     #[must_use]
     pub fn name(self) -> &'static str {
@@ -282,6 +289,65 @@ impl KvTierPlan {
             ssd_bytes,
             false,
             dt.token_layer_bytes(),
+        )
+    }
+
+    /// [`KvTierPlan::new_dt`] scaled for `nkv` local KV heads per rank (`1` at TP=2, `2` at TP=1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_dt_nkv(
+        layers: u32,
+        block_tokens: u32,
+        window_tokens: u32,
+        chunk_tokens: u32,
+        max_seqs: u32,
+        max_ctx: u32,
+        hot_bytes: u64,
+        ram_bytes: u64,
+        ssd_bytes: u64,
+        dt: KvDtype,
+        nkv: u32,
+    ) -> Result<KvTierPlan, KvTierError> {
+        Self::build(
+            layers,
+            block_tokens,
+            window_tokens,
+            chunk_tokens,
+            max_seqs,
+            max_ctx,
+            hot_bytes,
+            ram_bytes,
+            ssd_bytes,
+            false,
+            dt.token_layer_bytes_nkv(nkv),
+        )
+    }
+
+    /// [`KvTierPlan::new_admitted_dt`] scaled for `nkv` local KV heads per rank (`1` at TP=2, `2` at TP=1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_admitted_dt_nkv(
+        layers: u32,
+        block_tokens: u32,
+        window_tokens: u32,
+        chunk_tokens: u32,
+        max_seqs: u32,
+        max_ctx: u32,
+        hot_bytes: u64,
+        ram_bytes: u64,
+        dt: KvDtype,
+        nkv: u32,
+    ) -> Result<KvTierPlan, KvTierError> {
+        Self::build(
+            layers,
+            block_tokens,
+            window_tokens,
+            chunk_tokens,
+            max_seqs,
+            max_ctx,
+            hot_bytes,
+            ram_bytes,
+            0,
+            true,
+            dt.token_layer_bytes_nkv(nkv),
         )
     }
 

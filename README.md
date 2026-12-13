@@ -16,7 +16,8 @@ Measured on **2× Radeon AI PRO R9700** (`TP=2`, 210 W/card cap, cold prefix cac
 
 | Model & Format | Single-Stream Decode (`b=1`) | Concurrency (`c=8`) | Prefill (`8k` / `32k` / `64k`) | Context |
 |---|---:|---:|---:|---:|
-| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(preferred)* | **427.5 med / up to 611 tok/s** *(9.8–10.0 ms update)* | **940.0 agg tok/s** *(145.0/req)* | **15,050 / 14,760 / 14,112 tok/s** | 1,048,576 |
+| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(TP=2, preferred)* | **427.5 med / up to 611 tok/s** *(9.8–10.0 ms update)* | **940.0 agg tok/s** *(145.0/req)* | **15,050 / 14,760 / 14,112 tok/s** | 1,048,576 |
+| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(1 GPU · TP=1)* | **300.6 med / up to 421 tok/s** *(13.4–13.8 ms update)* | **636.7 agg tok/s** *(99.9/req)* | **10,509 / 10,148 / 9,595 tok/s** | 1,048,576 |
 | **Qwen4-35B-A3B · EXL3 v2** *(native, zero repack)* | **376–412 tok/s** *(10.6 ms update)* | **833.1 agg tok/s** | **13,465 / 13,424 / 12,826 tok/s** | 1,048,576 |
 | **Qwen3.8-27B · MACaQ W4A8-NARI3 + D-Flash 2** *(TP=2 / TP=1)* | **229–237 tok/s** *(TTFT 38 ms)* | **644 agg tok/s** | **~5,200 tok/s** | 262,144 |
 | **Inkling 2 Mini · NVFP4 + D-Flash 2** *(TP=2 / TP=1)* | Fast MoE *(22 GB self-contained)* | Multi-stream | High-throughput MXFP8/NVFP4 | Full |
@@ -27,6 +28,11 @@ Measured on **2× Radeon AI PRO R9700** (`TP=2`, 210 W/card cap, cold prefix cac
 - **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`358.1 / 508.8 / 700.0 / 940.0 agg tok/s`** (`422.8 / 314.3 / 210.5 / 145.0` per-request median tok/s).
 - **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`12,282 / 15,050 / 14,853 / 14,760 / 14,112 tok/s`**.
 
+**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` — 1-GPU `TP=1` highlights (`26.12.3.1`, single R9700 32 GB):**
+- **Single-stream (`b=1`):** `300.6 tok/s` weighted median (`math 420.8`, `json 405.7`, `code 334.9` tok/s), `13.4–13.8 ms` update p50 (`17.3 ms` p99), `53 ms` TTFT p50.
+- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`253.5 / 349.6 / 479.8 / 636.7 agg tok/s`** (`99.9` per-request median at `c=8`).
+- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`8,868 / 10,509 / 10,330 / 10,148 / 9,595 tok/s`**.
+
 ---
 
 ## Quick Start (Qwen4-35B-A3B FITQ in 3 Steps)
@@ -35,7 +41,7 @@ Measured on **2× Radeon AI PRO R9700** (`TP=2`, 210 W/card cap, cold prefix cac
 
 | Component | Requirement |
 |---|---|
-| **GPUs** | 2× AMD Radeon AI PRO R9700 (`gfx1201`) for `TP=2` (1 card works for `TP=1` models) |
+| **GPUs** | 1× or 2× AMD Radeon AI PRO R9700 (`gfx1201`) — `TP=2` default, `TP=1` single-card supported for Qwen4 FITQ, Qwen3.8-27B, and Inkling 2 Mini |
 | **OS & Runtime** | Linux with ROCm kernel driver (`/dev/kfd`, `/dev/dri`) and **Podman or Docker** |
 | **Storage** | Fast NVMe (`/mnt/nvme` by default, override with `SABER_NVME`) — `~34 GB` for Qwen4 FITQ + drafter |
 | **Permissions** | User in `video` and `render` groups (`sudo usermod -aG video,render $USER`, then re-login) |
@@ -62,11 +68,15 @@ This downloads [`Launch80/Qwen4-35B-A3B-FITQ`](https://huggingface.co/Launch80/Q
 ### 3. Serve and Send a Request
 
 ```bash
-# Builds the release binary on first run, boots both GPUs, and waits for /v1/models on :8080
+# Builds the release binary on first run, boots both GPUs (TP=2), and waits for /v1/models on :8080
 tools/serve_qwen4.sh
+
+# Single-GPU (TP=1) on one 32 GB R9700:
+tools/serve_qwen4.sh --tp 1
 
 # On subsequent boots, skip the Rust build:
 tools/serve_qwen4.sh --no-build
+tools/serve_qwen4.sh --tp 1 --no-build
 ```
 
 Test the OpenAI-compatible API:

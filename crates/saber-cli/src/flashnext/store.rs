@@ -148,6 +148,8 @@ pub struct PackRecs {
     fitq: Option<Arc<FitqFile>>,
     /// Native EXL3 v2 checkpoint directory (zero-repack direct boot).
     exl3: Option<Arc<Exl3Ckpt>>,
+    /// Tensor-parallel degree (`2` default, `1` for single-GPU FITQ).
+    tp: u32,
 }
 
 /// FITQ-I4: the int8row embedding table (its `Debug` prints the size, never the bytes).
@@ -246,11 +248,17 @@ impl PackRecs {
             emb_i8: EmbI8::default(),
             fitq: None,
             exl3: None,
+            tp: 2,
         })
     }
 
-    /// Open a native FITQ container directly as a zero-repack weight store.
+    /// Open a native FITQ container directly as a zero-repack weight store (TP=2 default).
     pub fn open_fitq(fitq: Arc<FitqFile>, model_dir: &Path) -> PackRecs {
+        Self::open_fitq_tp(fitq, model_dir, 2)
+    }
+
+    /// Open a native FITQ container directly as a zero-repack weight store for `tp ∈ {1, 2}`.
+    pub fn open_fitq_tp(fitq: Arc<FitqFile>, model_dir: &Path, tp: u32) -> PackRecs {
         PackRecs {
             dir: model_dir.to_path_buf(),
             ckpt_dir: model_dir.to_path_buf(),
@@ -260,6 +268,7 @@ impl PackRecs {
             emb_i8: EmbI8::default(),
             fitq: Some(fitq),
             exl3: None,
+            tp,
         }
     }
 
@@ -274,7 +283,14 @@ impl PackRecs {
             emb_i8: EmbI8::default(),
             fitq: None,
             exl3: Some(exl3),
+            tp: 2,
         }
+    }
+
+    /// Tensor-parallel degree of this pack store (`1` or `2`).
+    #[must_use]
+    pub fn tp(&self) -> u32 {
+        self.tp
     }
 
     /// The underlying native FITQ container, if this store is FITQ-backed.
@@ -443,7 +459,7 @@ impl PackRecs {
     /// container when FITQ-backed).
     pub fn raw(&self, rank: u32, name: &str) -> anyhow::Result<Vec<u8>> {
         if let Some(fq) = &self.fitq {
-            return fitq_dense_record(fq, rank, name);
+            return fitq_dense_record(fq, rank, self.tp, name);
         }
         if let Some(exl3) = &self.exl3 {
             return exl3_dense_record(exl3, rank, name);
@@ -609,10 +625,11 @@ pub fn embed_rows_into(p: &PackRecs, ids: &[u32], out: &mut [u8]) -> anyhow::Res
     Ok(())
 }
 
-/// Option A native FITQ dense-record resolver: slices TP=2 exact tensors and quantizes HC8 mixers
-/// on the fly directly from the opened `.fitq` container (zero disk pack needed).
-fn fitq_dense_record(fq: &FitqFile, rank: u32, name: &str) -> anyhow::Result<Vec<u8>> {
+/// Option A native FITQ dense-record resolver: slices `tp`-sharded exact tensors (`tp ∈ {1, 2}`)
+/// and quantizes HC8 mixers on the fly directly from the opened `.fitq` container.
+fn fitq_dense_record(fq: &FitqFile, rank: u32, tp: u32, name: &str) -> anyhow::Result<Vec<u8>> {
     let r = rank as usize;
+    let tp_u = tp as usize;
     let g = super::boot_geom();
 
     // 1. HC8 mixer matrices (`<src>.hc8`): quantize exact BF16 mixer on the fly (`hc8::quantize`).
@@ -627,13 +644,13 @@ fn fitq_dense_record(fq: &FitqFile, rank: u32, name: &str) -> anyhow::Result<Vec
         return super::hc8::quantize(&raw, t.shape[0] as usize, t.shape[1] as usize);
     }
 
-    // 2. Merged GDN `layer.<L>.gdn.in_proj_ba.w`: concat rank r's half of `in_proj_b` + `in_proj_a`.
+    // 2. Merged GDN `layer.<L>.gdn.in_proj_ba.w`: concat rank r's shard of `in_proj_b` + `in_proj_a`.
     if let Some(rest) = name.strip_prefix("layer.") {
         if let Some(ls) = rest.strip_suffix(".gdn.in_proj_ba.w") {
             let l: u32 = ls.parse().with_context(|| format!("bad layer in {name}"))?;
             let pre = format!("model.language_model.layers.{l}.linear_attn.");
             let vh = g.gdn_v_heads as usize;
-            let hh = vh / 2;
+            let hh = vh / tp_u;
             let row_bytes = g.hidden as usize * 2;
             let mut out = Vec::with_capacity(2 * hh * row_bytes);
             for suf in ["in_proj_b.weight", "in_proj_a.weight"] {
@@ -645,7 +662,7 @@ fn fitq_dense_record(fq: &FitqFile, rank: u32, name: &str) -> anyhow::Result<Vec
         }
     }
 
-    // 3. GDN `linear_attn.conv1d.weight`: TP=2 slice of Q, K, V channel ranges.
+    // 3. GDN `linear_attn.conv1d.weight`: `tp` slice of Q, K, V channel ranges.
     if name.ends_with(".linear_attn.conv1d.weight") {
         let raw = fq.read_part(name, "data")?;
         let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
@@ -658,20 +675,23 @@ fn fitq_dense_record(fq: &FitqFile, rank: u32, name: &str) -> anyhow::Result<Vec
             raw.len(),
             2 * kd + vd
         );
-        let hkd = kd / 2;
-        let hvd = vd / 2;
-        let mut out = Vec::with_capacity((kd + hvd) * elem);
+        if tp == 1 {
+            return Ok(raw);
+        }
+        let hkd = kd / tp_u;
+        let hvd = vd / tp_u;
+        let mut out = Vec::with_capacity((2 * hkd + hvd) * elem);
         out.extend_from_slice(&raw[(r * hkd) * elem..((r + 1) * hkd) * elem]);
         out.extend_from_slice(&raw[(kd + r * hkd) * elem..(kd + (r + 1) * hkd) * elem]);
         out.extend_from_slice(&raw[(2 * kd + r * hvd) * elem..(2 * kd + (r + 1) * hvd) * elem]);
         return Ok(out);
     }
 
-    // 4. GDN `linear_attn.A_log` and `dt_bias`: TP=2 half widened BF16 -> F32.
+    // 4. GDN `linear_attn.A_log` and `dt_bias`: `tp` shard widened BF16 -> F32.
     if name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias") {
         let raw = fq.read_part(name, "data")?;
         let vh = g.gdn_v_heads as usize;
-        let hh = vh / 2;
+        let hh = vh / tp_u;
         ensure!(raw.len() == vh * 2, "{name}: {} B != {}", raw.len(), vh * 2);
         return Ok(bf16_bytes_to_f32_bytes(&raw[r * hh * 2..(r + 1) * hh * 2]));
     }

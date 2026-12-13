@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_hc8p_qw4.hip"
 source_sha256 = "f8ff14a9a48e8023046a1eac86dc9930aa4a5958532b22654952bd8cba4981a9"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "9610ccdd92b9ea8b077c9b9d62e8ff9e81ba5d2113e4e1cdf1114d694f1f1fe9"
+build_hash = "55252cbe0ea05636a704e30b2f2a304bbcf6cde8f5beb9994198048627dbb3ce"
 hsaco = "flashnext_hc8p_qw4.hsaco"
-hsaco_sha256 = "5ba9908d590003fcb9fa54bdad67bde5e06e3d9489bc76db045d0bca698e76a9"
+hsaco_sha256 = "d23747fb30420dc55021a5fe9a00021e1f41e913ad85148070dbd82f23dcc537"
 
 [[kernel]]
 name = "fn122_hc8_dequant"

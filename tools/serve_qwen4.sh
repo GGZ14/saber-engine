@@ -48,11 +48,14 @@ if [ -z "${PACK+x}" ]; then
     PACK="$NVME/saber-packs/qwen4-35b-macaq-tp2-trunk8"
   fi
 fi
+TP=${TP:-2}
 FN_TRUNK_SET=${FN_TRUNK+1}
 FN_TRUNK=${FN_TRUNK:-w8-hc8-head}
 FN_KV_SET=${FN_KV+1}
 FN_KV=${FN_KV:-fp8}
+FN_ELASTIC_KV_MAX_SET=${FN_ELASTIC_KV_MAX+1}
 FN_ELASTIC_KV_MAX=${FN_ELASTIC_KV_MAX:-4.0}
+FN_EXPERTS_SET=${FN_EXPERTS+1}
 FN_EXPERTS=${FN_EXPERTS:-tp2}
 FN_SPEC=${FN_SPEC:-auto}
 if [ -z "${FN_DRAFT_PACK+x}" ]; then
@@ -87,9 +90,15 @@ BUILD=1; [ -n "${SABER_BIN:-}" ] && BUILD=0
 while :; do
   case "${1:-}" in
     --no-build) BUILD=0; shift ;;
+    --tp) TP=${2:-}; shift 2 ;;
+    --tp=*) TP=${1#*=}; shift ;;
     *) break ;;
   esac
 done
+if [ "$TP" = 1 ]; then
+  [ -z "$FN_EXPERTS_SET" ] && FN_EXPERTS=ep
+  [ -z "$FN_ELASTIC_KV_MAX_SET" ] && FN_ELASTIC_KV_MAX=0
+fi
 ARGS=("$@")
 if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
   for d in "--fn-kv-lazy 1024" "--fn-prefix-tree-ram-gib 4.5" "--fn-prefill-yield 1" "--fn-ring-idle" "--spec-couple on"; do
@@ -140,7 +149,7 @@ if [ "$FN_SPEC" = dflash2 ]; then
   case " ${ARGS[*]:-} " in *" --fn-draft-pack "*|*" --fn-draft-pack="*) ;; *) ARGS+=(--fn-draft-pack "$FN_DRAFT_PACK") ;; esac
 fi
 ENGINE_CMD="$SABER engine --pack $PACK --fn-trunk $FN_TRUNK --fn-kv-dtype $FN_KV --fn-vram-elastic-kv-max-gib $FN_ELASTIC_KV_MAX \
-  --fn-experts $FN_EXPERTS --fn-mtp $FN_MTP --fn-mtp-experts $FN_MTP_EXPERTS --tp 2 \
+  --fn-experts $FN_EXPERTS --fn-mtp $FN_MTP --fn-mtp-experts $FN_MTP_EXPERTS --tp $TP \
   --hip-lib /opt/rocm/lib/libamdhip64.so.7 --prebuilt /work/prebuilt/gfx1201 --fn-out $OUT/run \
   --fn-serve $PORT ${ARGS[*]}"
 if [ "${SABER_PRINT_CMD:-0}" = 1 ]; then printf '%s\n' $ENGINE_CMD; exit 0; fi
@@ -187,10 +196,11 @@ for _p in "$PACK" "$FN_DRAFT_PACK"; do
     *) EXTRA_MOUNTS+=(-v "$_dir":"$_dir":ro) ;;
   esac
 done
+HIP_DEVS=${HIP_VISIBLE_DEVICES:-$([ "$TP" = 1 ] && echo "${GPU:-0}" || echo "0,1")}
 $CTR rm -f "$CNAME" >/dev/null 2>&1 || true
 $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=unconfined \
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
-  -e HIP_VISIBLE_DEVICES=0,1 -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" "${P2P[@]}" \
+  -e HIP_VISIBLE_DEVICES="$HIP_DEVS" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" "${P2P[@]}" \
   -v "$SHARED":"$SHARED" -v "$NVME"/models:"$NVME"/models:ro -v "$NVME"/saber-packs:"$NVME"/saber-packs:ro \
   -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} ${BINMOUNT[@]+"${BINMOUNT[@]}"} -w /work --entrypoint /bin/bash "$IMG" \
   -c "ulimit -c 0; exec ${SERVE_PREFIX:-} $ENGINE_CMD" >/dev/null || { echo "$CTR run failed" >&2; exit 1; }

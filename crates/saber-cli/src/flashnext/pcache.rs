@@ -506,9 +506,12 @@ pub(super) fn staging_bytes(pools: &Pools, max_ctx: u32, max_chunk: u32, extra_r
     let regs: u64 = regions(pools, 0, max_ctx, 0, 0, IxView::Sizes)
         .map_or(0, |r| flat(&r).iter().map(|x| x.1).sum())
         + extra_regs;
-    let kv = u64::from(max_chunk.div_ceil(PAGE_TOKENS) + 2)
-        * u64::from(crate::flashnext::kvwire::geo_kv_layers())
-        * super::super::kvwire::BB;
+    let set_bb = pools
+        .kvt
+        .as_ref()
+        .map_or(0, |k| k.borrow().block_set_bytes())
+        .max(u64::from(crate::flashnext::kvwire::geo_kv_layers()) * super::super::kvwire::BB);
+    let kv = u64::from(max_chunk.div_ceil(PAGE_TOKENS) + 2) * set_bb;
     hdr_len(super::geo_w() as usize * 2) as u64 + kv + regs
 }
 
@@ -1024,11 +1027,14 @@ pub(super) fn probe(
             |k, t| c.get(k).is_some_and(|e| e.tokens == t),
         )
     };
+    let Some(peer) = rk.peer.as_ref() else {
+        return Ok(mine.into_iter().next());
+    };
     let mut b = Vec::with_capacity(mine.len() * 4);
     for (t, _) in &mine {
         b.extend_from_slice(&t.to_le_bytes());
     }
-    let peer = rk.peer.exchange().xchg_bytes("fn.pcache.t", &b)?;
+    let peer = peer.exchange().xchg_bytes("fn.pcache.t", &b)?;
     let theirs: Vec<u32> = peer
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().expect("4")))
@@ -1050,7 +1056,11 @@ pub(super) fn reload(
     let t0 = Instant::now();
     let (had, parsed) = read_drive(pc, lv, ids, &key);
     let ok = u8::from(parsed.is_some());
-    let peer = rk.peer.exchange().xchg_bytes("fn.pcache", &[ok])?;
+    let peer = if let Some(peer) = rk.peer.as_ref() {
+        peer.exchange().xchg_bytes("fn.pcache", &[ok])?
+    } else {
+        vec![ok]
+    };
     let Some((h, mine)) = parsed.filter(|_| peer.first() == Some(&1)) else {
         if had || peer.first() == Some(&1) {
             pc.fallbacks += 1;
@@ -2160,10 +2170,11 @@ pub(super) fn probe_piece(
         }
     }
     let mine = ram || pc.lock().get(key).is_some_and(|e| e.tokens == t);
-    let peer = rk
-        .peer
-        .exchange()
-        .xchg_bytes("fn.ptree.p", &[u8::from(mine)])?;
+    let peer = if let Some(peer) = rk.peer.as_ref() {
+        peer.exchange().xchg_bytes("fn.ptree.p", &[u8::from(mine)])?
+    } else {
+        vec![u8::from(mine)]
+    };
     Ok(mine && peer.first() == Some(&1))
 }
 
@@ -2199,10 +2210,11 @@ pub(super) fn tree_reload(
         None
     };
     let ok = ram.is_some() || drive.is_some();
-    let peer = rk
-        .peer
-        .exchange()
-        .xchg_bytes("fn.ptree.r", &[u8::from(ok)])?;
+    let peer = if let Some(peer) = rk.peer.as_ref() {
+        peer.exchange().xchg_bytes("fn.ptree.r", &[u8::from(ok)])?
+    } else {
+        vec![u8::from(ok)]
+    };
     if !(ok && peer.first() == Some(&1)) {
         if let Some(t) = pc.tree.as_mut() {
             t.c.fallbacks += 1;

@@ -19,6 +19,12 @@ __device__ __forceinline__ float qw4_hc_fast_sigmoid(float v) {
   return __builtin_amdgcn_rcpf(1.f + __expf(-v));
 }
 
+__device__ __forceinline__ void qw4_hc_lds_bar() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 __device__ __forceinline__ void qw4_hc_grid_bar0(unsigned int *bar, unsigned int nwg) {
   // Agent-scope (L1<->L2) barrier: waits for local stores to reach L2 and invalidates L1 on exit,
   // without triggering a full L2->GDDR6 writeback (`__threadfence()`).
@@ -95,7 +101,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
 #pragma unroll
       for (int o = 16; o; o >>= 1) acc = acc + fn_dpp_xor(acc, o);
       if (lane == 0) s_wsum[wave] = acc;
-      __syncthreads();
+      qw4_hc_lds_bar();
       const float tot = ((s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3]))
                       + ((s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]));
       const float f = 1.f / sqrtf(tot / (float)FN_H + eps);
@@ -138,7 +144,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
     }
 #pragma unroll
     for (int e = 0; e < 8; ++e) sm.red[wave][(lane >> 4) * 8 + e][lane & 15] = acc[e];
-    __syncthreads();
+    qw4_hc_lds_bar();
     if (wave == 0) {
       const int col = tile * 16 + (lane & 15);
 #pragma unroll
@@ -155,7 +161,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
     }
     if constexpr (NINJ > 0) {
       if (tile == 0) {
-        __syncthreads();
+        qw4_hc_lds_bar();
         const __bf16 *wp = wij + (long)min(row, FN_NI - 1) * FN_W + s * FN_H + k0 + kh;
         floatx8 iacc = {0,0,0,0,0,0,0,0};
 #pragma unroll
@@ -163,7 +169,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
           iacc = vg_wmma(*(const bf16x8 *)(ap + ks * 16), *(const bf16x8 *)(wp + ks * 16), iacc);
 #pragma unroll
         for (int e = 0; e < 8; ++e) sm.red[wave][(lane >> 4) * 8 + e][lane & 15] = iacc[e];
-        __syncthreads();
+        qw4_hc_lds_bar();
         if (wave == 0 && (lane & 15) < FN_NI) {
           const int col = FN_R + (lane & 15);
 #pragma unroll
@@ -198,7 +204,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
       inj_out[(long)r * FN_NI + c] = (__bf16)bf(v);
     }
   }
-  __syncthreads();
+  qw4_hc_lds_bar();
 
   // ---- Phase 3b: Up FP8 GEMM (64 WGs x 32 cols = 2048; 8 waves = 4 streams x 2 col-tiles)
   {
@@ -239,7 +245,7 @@ __device__ __forceinline__ void qw4_hc_du_64wg_body(
       }
     }
   }
-  __syncthreads();
+  qw4_hc_lds_bar();
   for (int idx = tid; idx < m * 32; idx += 256) {
     const int r = idx >> 5, cc = idx & 31;
     const float a = (s_up[0][r][cc] + s_up[1][r][cc]) + (s_up[2][r][cc] + s_up[3][r][cc]);
@@ -359,7 +365,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
 #pragma unroll
         for (int o = 16; o; o >>= 1) acc = acc + fn_dpp_xor(acc, o);
         if (lane == 0) s_wsum[wave] = acc;
-        __syncthreads();
+        qw4_hc_lds_bar();
         const float tot = ((s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3]))
                         + ((s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]));
         const float f = 1.f / sqrtf(tot / (float)FN_H + eps);
@@ -370,7 +376,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
           a.h[j] = (__bf16)(tt + tt * (float)wn.h[j]);
         }
         *(uint4 *)(xnorm + ((long)s * 32 + r) * FN_H + col8) = a.u4;
-        if (mf == 0) __syncthreads();
+        if (mf == 0) qw4_hc_lds_bar();
       }
     }
   }
@@ -416,7 +422,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
       sm.red[wave][(lane >> 4) * 8 + e][lane & 15] = acc0[e];
       sm.red[wave][16 + (lane >> 4) * 8 + e][lane & 15] = acc1[e];
     }
-    __syncthreads();
+    qw4_hc_lds_bar();
     if (wave == 0) {
       const int col = tile * 16 + (lane & 15);
 #pragma unroll
@@ -435,7 +441,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
     }
     if constexpr (NINJ > 0) {
       if (tile == 0) {
-        __syncthreads();
+        qw4_hc_lds_bar();
         const __bf16 *wp = wij + (long)min(row, FN_NI - 1) * FN_W + s * FN_H + k0 + kh;
         floatx8 iacc0 = {0,0,0,0,0,0,0,0}, iacc1 = {0,0,0,0,0,0,0,0};
 #pragma unroll
@@ -449,7 +455,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
           sm.red[wave][(lane >> 4) * 8 + e][lane & 15] = iacc0[e];
           sm.red[wave][16 + (lane >> 4) * 8 + e][lane & 15] = iacc1[e];
         }
-        __syncthreads();
+        qw4_hc_lds_bar();
         if (wave == 0 && (lane & 15) < FN_NI) {
           const int col = FN_R + (lane & 15);
 #pragma unroll
@@ -486,7 +492,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
       inj_out[(long)r * FN_NI + c] = (__bf16)bf(v);
     }
   }
-  __syncthreads();
+  qw4_hc_lds_bar();
 
   // ---- Phase 3b: Up FP8 GEMM (64 WGs x 32 cols, 2 chunks of 8 steps = 2x weight reuse)
   const int s = wave & 3, ct = wave >> 2;
@@ -530,14 +536,14 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
       s_up[s][r][out_c] = qw4_hc_fast_sigmoid(g) * xn;
     }
   }
-  __syncthreads();
+  qw4_hc_lds_bar();
   const int m0_rows = min(16, m);
   for (int idx = tid; idx < m0_rows * 32; idx += 256) {
     const int r = idx >> 5, cc = idx & 31;
     const float a = (s_up[0][r][cc] + s_up[1][r][cc]) + (s_up[2][r][cc] + s_up[3][r][cc]);
     bi[(long)r * FN_H + wg * 32 + cc] = (__bf16)(a * 0.25f);
   }
-  __syncthreads();
+  qw4_hc_lds_bar();
   // Epilogue pass 1: rows 16..m
 #pragma unroll
   for (int e = 0; e < 8; ++e) {
@@ -548,7 +554,7 @@ __device__ __forceinline__ void qw4_hc_du_m32_body(
       s_up[s][rl][out_c] = qw4_hc_fast_sigmoid(g) * xn;
     }
   }
-  __syncthreads();
+  qw4_hc_lds_bar();
   const int m1_rows = max(0, m - 16);
   for (int idx = tid; idx < m1_rows * 32; idx += 256) {
     const int rl = idx >> 5, cc = idx & 31;

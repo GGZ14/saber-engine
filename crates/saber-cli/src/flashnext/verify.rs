@@ -610,19 +610,22 @@ pub(super) fn decode_mtp(
             } else {
                 0
             };
-            let theirs = rk
-                .peer
-                .exchange()
-                .xchg_bytes("fn.depth", &mine.to_le_bytes())?;
-            let d = if rk.rank == 0 {
-                mine
+            let d = if let Some(peer) = rk.peer.as_ref() {
+                let theirs = peer
+                    .exchange()
+                    .xchg_bytes("fn.depth", &mine.to_le_bytes())?;
+                if rk.rank == 0 {
+                    mine
+                } else {
+                    u32::from_le_bytes(
+                        theirs
+                            .get(..4)
+                            .and_then(|b| b.try_into().ok())
+                            .context("FN92: the leader's depth frame")?,
+                    )
+                }
             } else {
-                u32::from_le_bytes(
-                    theirs
-                        .get(..4)
-                        .and_then(|b| b.try_into().ok())
-                        .context("FN92: the leader's depth frame")?,
-                )
+                mine
             };
             c.follow(d as usize);
         }
@@ -711,8 +714,11 @@ fn df2_drafts(
         }
         None => (vec![0u32; k], 0.0),
     };
+    let Some(peer) = rk.peer.as_ref() else {
+        return Ok((mine, t.elapsed().as_secs_f64() * 1e3, dev));
+    };
     let b: Vec<u8> = mine.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let theirs = rk.peer.exchange().xchg_bytes("qw4dfp.drafts", &b)?;
+    let theirs = peer.exchange().xchg_bytes("qw4dfp.drafts", &b)?;
     let d = if rk.rank == 0 {
         mine
     } else {

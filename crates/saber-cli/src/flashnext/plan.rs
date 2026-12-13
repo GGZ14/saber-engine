@@ -632,11 +632,26 @@ pub fn dry_run_glue(
     head8: bool,
     xtp2: bool,
 ) -> anyhow::Result<(u64, u64)> {
+    dry_run_glue_tp(d, rules, 2, cc, vc, train, t8, head8, xtp2)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dry_run_glue_tp(
+    d: &Decls,
+    rules: &FlashNextRules,
+    tp: u32,
+    cc: ChunkConsts,
+    vc: VerifyClass,
+    train: MoeTrain,
+    t8: bool,
+    head8: bool,
+    xtp2: bool,
+) -> anyhow::Result<(u64, u64)> {
     let big = super::exec::GlueRegion {
         zero: 1 << 40,
         ones: 1 << 40,
     };
-    dry_run_glue_at(d, rules, cc, vc, train, t8, head8, xtp2, big)
+    dry_run_glue_at_tp(d, rules, tp, cc, vc, train, t8, head8, xtp2, big)
 }
 
 /// FN120e: [`dry_run_glue`] in a SERVED (non-strict) region `region`: the whole dry run (its
@@ -684,10 +699,26 @@ pub fn dry_run_glue_at(
     xtp2: bool,
     region: super::exec::GlueRegion,
 ) -> anyhow::Result<(u64, u64)> {
+    dry_run_glue_at_tp(d, rules, 2, cc, vc, train, t8, head8, xtp2, region)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dry_run_glue_at_tp(
+    d: &Decls,
+    rules: &FlashNextRules,
+    tp: u32,
+    cc: ChunkConsts,
+    vc: VerifyClass,
+    train: MoeTrain,
+    t8: bool,
+    head8: bool,
+    xtp2: bool,
+    region: super::exec::GlueRegion,
+) -> anyhow::Result<(u64, u64)> {
     let r = dry_run_cc_glue(
         d,
         rules,
-        2,
+        tp,
         false,
         cc,
         vc,

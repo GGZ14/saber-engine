@@ -23,35 +23,37 @@ extern "C" __global__ __launch_bounds__(256) void fn_gdn_norm_r8b_sig_t256(
   x += (long)row * N; z += (long)row * zs;
   if (out) out += (long)row * N;
   q += (long)row * N; scales += (long)row * (N >> 7);
-  const int g = tid;
-  float sv[8];
-  I8Brnq vx, vz, vw;
-  vx.u4 = ((const uint4 *)x)[g];
+  const int ng = N >> 3;
+  for (int g = tid; g < ng; g += 256) {
+    float sv[8];
+    I8Brnq vx, vz, vw;
+    vx.u4 = ((const uint4 *)x)[g];
 #pragma unroll
-  for (int j = 0; j < 8; ++j) sv[j] = (float)vx.h[j];
-  float ssq = sv[1] * sv[1];
-  ssq = __builtin_fmaf(sv[0], sv[0], ssq);
+    for (int j = 0; j < 8; ++j) sv[j] = (float)vx.h[j];
+    float ssq = sv[1] * sv[1];
+    ssq = __builtin_fmaf(sv[0], sv[0], ssq);
 #pragma unroll
-  for (int j = 2; j < 8; ++j) ssq = __builtin_fmaf(sv[j], sv[j], ssq);
-  for (int o = 8; o; o >>= 1) ssq += __shfl_xor(ssq, o, 16);
-  const float inv = rsqrtf(ssq * (1.f / 128.f) + eps);
-  vz.u4 = ((const uint4 *)z)[g];
-  vw.u4 = ((const uint4 *)w)[g & 15];
-  I8Brnq o;
+    for (int j = 2; j < 8; ++j) ssq = __builtin_fmaf(sv[j], sv[j], ssq);
+    for (int o = 8; o; o >>= 1) ssq += __shfl_xor(ssq, o, 16);
+    const float inv = rsqrtf(ssq * (1.f / 128.f) + eps);
+    vz.u4 = ((const uint4 *)z)[g];
+    vw.u4 = ((const uint4 *)w)[g & 15];
+    I8Brnq o;
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const float zz = (float)vz.h[j];
-    const float sgm = __builtin_amdgcn_rcpf(1.f + __expf(-zz));
-    o.h[j] = (__bf16)(((sv[j] * inv) * (float)vw.h[j]) * sgm);
+    for (int j = 0; j < 8; ++j) {
+      const float zz = (float)vz.h[j];
+      const float sgm = __builtin_amdgcn_rcpf(1.f + __expf(-zz));
+      o.h[j] = (__bf16)(((sv[j] * inv) * (float)vw.h[j]) * sgm);
+    }
+    if (out) ((uint4 *)out)[g] = o.u4;
+    const float4 sg0 = *reinterpret_cast<const float4 *>(sg + g * 8);
+    const float4 sg1 = *reinterpret_cast<const float4 *>(sg + g * 8 + 4);
+    float v[8] = {
+      (float)o.h[0] * sg0.x, (float)o.h[1] * sg0.y, (float)o.h[2] * sg0.z, (float)o.h[3] * sg0.w,
+      (float)o.h[4] * sg1.x, (float)o.h[5] * sg1.y, (float)o.h[6] * sg1.z, (float)o.h[7] * sg1.w,
+    };
+    i8r::rot8_b128(v, q + g * 8, scales + (g >> 4));
   }
-  if (out) ((uint4 *)out)[g] = o.u4;
-  const float4 sg0 = *reinterpret_cast<const float4 *>(sg + g * 8);
-  const float4 sg1 = *reinterpret_cast<const float4 *>(sg + g * 8 + 4);
-  float v[8] = {
-    (float)o.h[0] * sg0.x, (float)o.h[1] * sg0.y, (float)o.h[2] * sg0.z, (float)o.h[3] * sg0.w,
-    (float)o.h[4] * sg1.x, (float)o.h[5] * sg1.y, (float)o.h[6] * sg1.z, (float)o.h[7] * sg1.w,
-  };
-  i8r::rot8_b128(v, q + g * 8, scales + (g >> 4));
 }
 
 // QW4-W2: family 1's QSA attention-gate twin for had_128 rotated int8 o_proj (arbitrary M rows,

@@ -791,7 +791,23 @@ impl FitqFile {
         inter: u32,
         dst: &mut [u8],
     ) -> Result<(), FitqError> {
-        let ih = inter / 2;
+        self.gather_tqdmix_shard_into(layer, expert, rank, 2, hidden, inter, dst)
+    }
+
+    /// Gather rank `rank`'s shard (`tp ∈ {1, 2}`) for routed expert `(layer, expert)` into `dst`
+    /// (`record_layout_tqdmix(hidden, inter / tp)` layout, tag 5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_tqdmix_shard_into(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        dst: &mut [u8],
+    ) -> Result<(), FitqError> {
+        let ih = inter / tp;
         let (sub, _payload, stride) = record_layout_tqdmix(u64::from(hidden), u64::from(ih));
         if dst.len() < stride as usize {
             return Err(FitqError::Format {
@@ -800,7 +816,7 @@ impl FitqFile {
             });
         }
         dst[..stride as usize].fill(0);
-        self.gather_tqdmix_with_layout(layer, expert, rank, hidden, inter, &sub, false, dst)
+        self.gather_tqdmix_with_layout_tp(layer, expert, rank, tp, hidden, inter, &sub, false, dst)
     }
 
     /// Compact 256-byte-aligned sub-record layout for a single TP=2 routed expert with codes
@@ -837,7 +853,7 @@ impl FitqFile {
     }
 
     /// Build a compact VRAM packing plan `(vram_offset, sub, rec_bytes)` for every routed expert
-    /// `(layer, expert)` and return `(entries, total_bytes)`.
+    /// `(layer, expert)` and return `(entries, total_bytes)` (TP=2 half records).
     #[allow(clippy::type_complexity)]
     pub fn compact_tqdmix_plan(
         &self,
@@ -846,7 +862,20 @@ impl FitqFile {
         hidden: u32,
         inter: u32,
     ) -> Result<(Vec<(u64, [(u64, u64); 6], u64)>, u64), FitqError> {
-        let ih = u64::from(inter / 2);
+        self.compact_tqdmix_plan_tp(layers, experts, hidden, inter, 2)
+    }
+
+    /// Build a compact VRAM packing plan for `tp ∈ {1, 2}` (`ih = inter / tp`).
+    #[allow(clippy::type_complexity)]
+    pub fn compact_tqdmix_plan_tp(
+        &self,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter: u32,
+        tp: u32,
+    ) -> Result<(Vec<(u64, [(u64, u64); 6], u64)>, u64), FitqError> {
+        let ih = u64::from(inter / tp);
         let h = u64::from(hidden);
         let mut entries = Vec::with_capacity((layers * experts) as usize);
         let mut cursor = 0u64;
@@ -883,23 +912,40 @@ impl FitqFile {
         sub: &[(u64, u64); 6],
         dst: &mut [u8],
     ) -> Result<(), FitqError> {
-        dst.fill(0);
-        self.gather_tqdmix_with_layout(layer, expert, rank, hidden, inter, sub, true, dst)
+        self.gather_tqdmix_compact_into_tp(layer, expert, rank, 2, hidden, inter, sub, dst)
     }
 
+    /// Gather rank `rank`'s shard (`tp ∈ {1, 2}`) into `dst` using a compact per-expert `sub` layout.
     #[allow(clippy::too_many_arguments)]
-    fn gather_tqdmix_with_layout(
+    pub fn gather_tqdmix_compact_into_tp(
         &self,
         layer: u32,
         expert: u32,
         rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        sub: &[(u64, u64); 6],
+        dst: &mut [u8],
+    ) -> Result<(), FitqError> {
+        dst.fill(0);
+        self.gather_tqdmix_with_layout_tp(layer, expert, rank, tp, hidden, inter, sub, true, dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_tqdmix_with_layout_tp(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        tp: u32,
         hidden: u32,
         inter: u32,
         sub: &[(u64, u64); 6],
         compact: bool,
         dst: &mut [u8],
     ) -> Result<(), FitqError> {
-        let ih = inter / 2;
+        let ih = inter / tp;
 
         let ng = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.gate_up");
         let nd = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.down");
@@ -913,11 +959,11 @@ impl FitqFile {
             path: self.path.display().to_string(),
             what: format!("{nd}: missing code"),
         })?;
-        // Allow TP=2 half-aligned down rotations (rot_in == ih or ih/2, e.g. 256 / 128) AND
-        // full-width community rotations (rot_in == inter, e.g. 512 via cross-rank H512 butterfly).
-        let rot_code: u32 = if d.rot_in == ih {
+        // Encode rot_code uniformly by absolute block size relative to `inter`:
+        // 0 = inter/2 (256), 1 = inter/4 (128), 2 = inter (512).
+        let rot_code: u32 = if d.rot_in * 2 == inter {
             0
-        } else if d.rot_in * 2 == ih {
+        } else if d.rot_in * 4 == inter {
             1
         } else if d.rot_in == inter {
             2
@@ -925,9 +971,10 @@ impl FitqFile {
             return Err(FitqError::Format {
                 path: self.path.display().to_string(),
                 what: format!(
-                    "{nd}: down rot_in {} unsupported for TP=2 ih={ih} (supported: {}, {ih}, {inter})",
+                    "{nd}: down rot_in {} unsupported for inter={inter} (supported: {}, {}, {inter})",
                     d.rot_in,
-                    ih / 2
+                    inter / 4,
+                    inter / 2
                 ),
             });
         };
@@ -938,35 +985,43 @@ impl FitqFile {
         let i_tiles = (inter / 16) as usize;
         let r = rank as usize;
 
-        // 0: gate_up.streams — tile rows [ih_tiles*r .. +ih_tiles] and [i_tiles + ih_tiles*r .. +ih_tiles]
-        let (g_st_off, _) = self.part_extent(&ng, "streams")?;
+        // 0: gate_up.streams
+        let (g_st_off, g_st_len) = self.part_extent(&ng, "streams")?;
         let gu_row_bytes = h_tiles * sg.w * 4;
         let half_gu_bytes = ih_tiles * gu_row_bytes;
         let s0 = sub[0].0 as usize;
-        self.read_exact_at(
-            &mut dst[s0..s0 + half_gu_bytes],
-            g_st_off + (ih_tiles * r * gu_row_bytes) as u64,
-        )?;
-        self.read_exact_at(
-            &mut dst[s0 + half_gu_bytes..s0 + 2 * half_gu_bytes],
-            g_st_off + ((i_tiles + ih_tiles * r) * gu_row_bytes) as u64,
-        )?;
+        if tp == 1 {
+            self.read_exact_at(&mut dst[s0..s0 + g_st_len as usize], g_st_off)?;
+        } else {
+            self.read_exact_at(
+                &mut dst[s0..s0 + half_gu_bytes],
+                g_st_off + (ih_tiles * r * gu_row_bytes) as u64,
+            )?;
+            self.read_exact_at(
+                &mut dst[s0 + half_gu_bytes..s0 + 2 * half_gu_bytes],
+                g_st_off + ((i_tiles + ih_tiles * r) * gu_row_bytes) as u64,
+            )?;
+        }
 
-        // 1: gate_up.s_row — fp16 rows [ih*r .. +ih] and [inter + ih*r .. +ih]
-        let (g_sr_off, _) = self.part_extent(&ng, "s_row")?;
+        // 1: gate_up.s_row
+        let (g_sr_off, g_sr_len) = self.part_extent(&ng, "s_row")?;
         let ih_s_bytes = (ih as usize) * 2;
         let s1 = sub[1].0 as usize;
-        self.read_exact_at(
-            &mut dst[s1..s1 + ih_s_bytes],
-            g_sr_off + (ih as usize * r * 2) as u64,
-        )?;
-        self.read_exact_at(
-            &mut dst[s1 + ih_s_bytes..s1 + 2 * ih_s_bytes],
-            g_sr_off + ((inter as usize + ih as usize * r) * 2) as u64,
-        )?;
+        if tp == 1 {
+            self.read_exact_at(&mut dst[s1..s1 + g_sr_len as usize], g_sr_off)?;
+        } else {
+            self.read_exact_at(
+                &mut dst[s1..s1 + ih_s_bytes],
+                g_sr_off + (ih as usize * r * 2) as u64,
+            )?;
+            self.read_exact_at(
+                &mut dst[s1 + ih_s_bytes..s1 + 2 * ih_s_bytes],
+                g_sr_off + ((inter as usize + ih as usize * r) * 2) as u64,
+            )?;
+        }
 
         // 2: meta — <8I: layer, expert, rank, codes, gu_unit_bits, dn_unit_bits, Wg, Wd
-        // bits 16..23 of `codes` carry `rot_code` (0 = rot_in == ih [256], 1 = ih/2 [128], 2 = inter [512]).
+        // bits 16..23 of `codes` carry `rot_code` (0 = 256, 1 = 128, 2 = 512).
         let gu_unit = g.unit.unwrap_or(0.0).to_bits();
         let dn_unit = d.unit.unwrap_or(0.0).to_bits();
         let codes = sg.idx | (sd.idx << 8) | (rot_code << 16) | (TQDMIX_CODES_TAG << 24);
@@ -985,32 +1040,34 @@ impl FitqFile {
             dst[s2 + 4 * i..s2 + 4 * (i + 1)].copy_from_slice(&w.to_le_bytes());
         }
 
-        // 3: down.streams — tile columns [ih_tiles*r .. +ih_tiles] of every tile row 0..h_tiles
-        // Read whole down.streams in ONE pread into a thread-local scratch buffer (avoids 10,240
-        // ~393 KB heap alloc/zero/free cycles per rank) then slice rank r's columns.
+        // 3: down.streams
         let (d_st_off, d_st_len) = self.part_extent(&nd, "streams")?;
-        thread_local! {
-            static DN_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let dn_full_row = i_tiles * sd.w * 4;
-        let dn_half_row = ih_tiles * sd.w * 4;
-        let dn_col_off = ih_tiles * r * sd.w * 4;
         let s3 = sub[3].0 as usize;
-        DN_SCRATCH.with(|cell| -> Result<(), FitqError> {
-            let mut dn_all = cell.borrow_mut();
-            let need = d_st_len as usize;
-            if dn_all.len() < need {
-                dn_all.resize(need, 0);
+        if tp == 1 {
+            self.read_exact_at(&mut dst[s3..s3 + d_st_len as usize], d_st_off)?;
+        } else {
+            thread_local! {
+                static DN_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
             }
-            self.read_exact_at(&mut dn_all[..need], d_st_off)?;
-            for tr in 0..h_tiles {
-                let src_a = tr * dn_full_row + dn_col_off;
-                let dst_a = s3 + tr * dn_half_row;
-                dst[dst_a..dst_a + dn_half_row]
-                    .copy_from_slice(&dn_all[src_a..src_a + dn_half_row]);
-            }
-            Ok(())
-        })?;
+            let dn_full_row = i_tiles * sd.w * 4;
+            let dn_half_row = ih_tiles * sd.w * 4;
+            let dn_col_off = ih_tiles * r * sd.w * 4;
+            DN_SCRATCH.with(|cell| -> Result<(), FitqError> {
+                let mut dn_all = cell.borrow_mut();
+                let need = d_st_len as usize;
+                if dn_all.len() < need {
+                    dn_all.resize(need, 0);
+                }
+                self.read_exact_at(&mut dn_all[..need], d_st_off)?;
+                for tr in 0..h_tiles {
+                    let src_a = tr * dn_full_row + dn_col_off;
+                    let dst_a = s3 + tr * dn_half_row;
+                    dst[dst_a..dst_a + dn_half_row]
+                        .copy_from_slice(&dn_all[src_a..src_a + dn_half_row]);
+                }
+                Ok(())
+            })?;
+        }
 
         // 4: down.s_row — whole [hidden] fp16
         let (d_sr_off, d_sr_len) = self.part_extent(&nd, "s_row")?;
@@ -1338,10 +1395,25 @@ impl FitqFile {
         inter: u32,
         experts: u32,
     ) -> Result<(Vec<u8>, [(u64, u64); 6]), FitqError> {
-        let ih = (inter / 2) as usize;
+        self.build_macaq_shq_shard(layer, rank, 2, hidden, inter, experts)
+    }
+
+    /// Build rank `rank`'s MACaQ int4 tag-3 shared-expert shard (`tp ∈ {1, 2}`, `ih = inter / tp`)
+    /// directly in memory from `.fitq`'s `shared_expert.{gate,up,down}_proj.weight`.
+    #[allow(clippy::type_complexity)]
+    pub fn build_macaq_shq_shard(
+        &self,
+        layer: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        experts: u32,
+    ) -> Result<(Vec<u8>, [(u64, u64); 6]), FitqError> {
+        let ih = (inter / tp) as usize;
         let h = hidden as usize;
         let r = rank as usize;
-        let (sub, _payload, stride) = record_layout_macaq(u64::from(hidden), u64::from(inter / 2));
+        let (sub, _payload, stride) = record_layout_macaq(u64::from(hidden), u64::from(inter / tp));
 
         let pre = format!("model.language_model.layers.{layer}.mlp.shared_expert");
         let (gate, gn, gk) = self.decode_matrix_f32(&format!("{pre}.gate_proj.weight"))?;

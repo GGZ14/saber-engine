@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_hc141_qw4"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_hc141_qw4.hip"
-source_sha256 = "f2794a980c3df3d76066a9a75eda908199a76137b086a6a5ef94df6f09010698"
+source_sha256 = "2fdf5d9013accaea3c104820db725cfdb66957efe3ba5ce2ae50be945b62497a"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "f3b98dd138a459bd85ceb1343fe28aa72942ed86f57328435fc75a85aa88823d"
+build_hash = "aa574528073d11effb71d84953b42b30dabcf651418625f9d46a084ba0a6f41e"
 hsaco = "flashnext_hc141_qw4.hsaco"
-hsaco_sha256 = "b28cd7368fac2f9a9d936a1e5de3c852c14b66674b78d05c0ab8a46574fccaba"
+hsaco_sha256 = "f61b3c70b0230565a257d5c4e0e9ddb439af3e4ee1dfb057251342d069ae514e"
 
 [[kernel]]
 name = "fn141_up_bf16_v2_s1d_h8"

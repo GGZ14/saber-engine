@@ -280,10 +280,21 @@ impl XGeom {
     /// (zero `.xtier` file on disk).
     #[must_use]
     pub fn of_fitq() -> XGeom {
-        let (_, _, stride) = record_layout_tqdmix(xsplit::geo_hidden(), xsplit::geo_inter_h());
+        Self::of_fitq_tp(2)
+    }
+
+    /// Native FITQ `TqdMix` expert geometry for `tp ∈ {1, 2}`.
+    #[must_use]
+    pub fn of_fitq_tp(tp: u32) -> XGeom {
+        let ih = if tp == 1 {
+            u64::from(super::boot_geom().moe_inter)
+        } else {
+            xsplit::geo_inter_h()
+        };
+        let (_, _, stride) = record_layout_tqdmix(xsplit::geo_hidden(), ih);
         let records = xsplit::geo_layers() * xsplit::geo_experts();
         XGeom {
-            tp2: true,
+            tp2: tp == 2,
             stride,
             records,
             entries: xsplit::geo_experts() as usize + 1,
@@ -308,13 +319,25 @@ impl XGeom {
 
     /// This boot's geometry: `ep` = [`XGeom::EP`]; `tp2` = both ranks' split headers (equal).
     pub fn of(f: &FnFlags, pack: &Path) -> anyhow::Result<XGeom> {
-        // Option A native FITQ: directly derive TP=2 TqdMix geometry without on-disk .xtier files.
+        Self::of_tp(f, pack, 2)
+    }
+
+    /// This boot's geometry parameterized on `tp ∈ {1, 2}`.
+    pub fn of_tp(f: &FnFlags, pack: &Path, tp: u32) -> anyhow::Result<XGeom> {
+        // Option A native FITQ: directly derive TqdMix geometry without on-disk .xtier files.
         if saber_mem::fitq::is_fitq_source(pack) {
+            if tp == 1 {
+                ensure!(
+                    f.experts_fmt() == XtierFormat::TqdMix,
+                    "native FITQ TP=1 boot requires --fn-experts-fmt tqdmix"
+                );
+                return Ok(XGeom::of_fitq_tp(1));
+            }
             ensure!(
                 f.experts_fmt() == XtierFormat::TqdMix && f.experts_tp2(),
                 "native FITQ boot requires --fn-experts-fmt tqdmix --fn-experts tp2"
             );
-            return Ok(XGeom::of_fitq());
+            return Ok(XGeom::of_fitq_tp(2));
         }
         // Native EXL3 v2: directly derive TP=2 Exl3 geometry without on-disk .xtier files.
         if saber_mem::exl3::is_exl3_source(pack) {
@@ -522,14 +545,16 @@ pub fn nvfp4_refusals(f: &FnFlags, tp: u32) -> Vec<String> {
 pub fn macaq_refusals(f: &FnFlags, tp: u32) -> Vec<String> {
     let mut v = Vec::new();
     if f.tqd_family() {
-        // TQD-B: the tqd4 route = MACFN5's shared expert + the tqd4 bodies (TQD-D: fused by default)
-        if tp != 2 {
+        // TQD-B: the tqd4 route = MACFN5's shared expert + the tqd4 bodies (TQD-D: fused by default).
+        // Native FITQ TqdMix supports both TP=2 and TP=1.
+        let allow_tp1 = tp == 1 && f.experts_fmt() == XtierFormat::TqdMix;
+        if tp != 2 && !allow_tp1 {
             v.push("TP=1 (the tqd4 tier is tp2 half records; --tp 2 only)".to_string());
         }
         if f.fn_one_process {
             v.push("the one-process form (--fn-one-process; the worker form only)".to_string());
         }
-        if !f.experts_tp2() {
+        if !allow_tp1 && !f.experts_tp2() {
             v.push(
                 "--fn-experts ep (the tqd4 tier is tp2 half records: --fn-experts tp2)".to_string(),
             );
@@ -608,7 +633,7 @@ pub fn macaq_refusals(f: &FnFlags, tp: u32) -> Vec<String> {
 
 /// Refuse a tp2 boot where it cannot run (FN80b-2's arm: TP=2, the worker form).
 pub fn check(f: &FnFlags, tp: u32) -> anyhow::Result<()> {
-    if !f.experts_tp2() {
+    if !f.experts_tp2() || (tp == 1 && f.experts_fmt() == XtierFormat::TqdMix) {
         return Ok(());
     }
     ensure!(tp == 2, "--fn-experts tp2 is a TP=2 form (--tp 2)");
@@ -748,6 +773,19 @@ pub fn shared_macaq_halves_from_fitq(
     st: &Stream,
     rank: u32,
 ) -> anyhow::Result<Vec<[u64; 6]>> {
+    shared_macaq_from_fitq_tp(fitq, o, hip, st, rank, 2)
+}
+
+/// Native FITQ: build rank `rank`'s MACaQ int4 shared-expert records (`tp ∈ {1, 2}`) across all
+/// layers in parallel directly from the `.fitq` container and upload to VRAM.
+pub fn shared_macaq_from_fitq_tp(
+    fitq: &std::sync::Arc<saber_mem::fitq::FitqFile>,
+    o: &mut Owned,
+    hip: &HipThread,
+    st: &Stream,
+    rank: u32,
+    tp: u32,
+) -> anyhow::Result<Vec<[u64; 6]>> {
     let g = super::boot_geom();
     let nl = g.layers;
     let h = g.hidden;
@@ -768,7 +806,7 @@ pub fn shared_macaq_halves_from_fitq(
                 scope.spawn(move || -> anyhow::Result<Vec<LayerShq>> {
                     let mut out = Vec::with_capacity(ch.len());
                     for &l in ch {
-                        let (rec, sub) = fq.build_macaq_shq_half(l, rank, h, inter, experts)?;
+                        let (rec, sub) = fq.build_macaq_shq_shard(l, rank, tp, h, inter, experts)?;
                         out.push((l, rec, sub));
                     }
                     Ok(out)

@@ -805,13 +805,13 @@ __device__ __forceinline__ u32 m46_woff(const char* rec, const char* meta) {
   if constexpr (GU) return 0u;
   return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) + 256u));
 }
-template <bool GU>
+template <bool GU, int IH = 256>
 __device__ __forceinline__ u32 m46_soff(const char* rec, const char* meta) {
-  if constexpr (GU) return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) - 1024u));
+  if constexpr (GU) return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) - (size_t)(4 * IH)));
   const u32 r2 = (u32)__builtin_amdgcn_readfirstlane((int)(*(const u32*)(meta + 8u)));
   if (r2 & 0x80000000u) {
     const u32 dw = (u32)__builtin_amdgcn_readfirstlane((int)(*(const u32*)(meta + 28u)));
-    return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) + 256u + (size_t)dw * 8192u));
+    return (u32)__builtin_amdgcn_readfirstlane((int)((size_t)(meta - rec) + 256u + (size_t)dw * (size_t)(32 * IH)));
   }
   return 1180928u;
 }
@@ -1012,7 +1012,8 @@ __device__ __forceinline__ void t4b_body_t6(const unsigned long long* __restrict
         for (int i = 0; i < 8; i++) acc[m][i] += red[rg + w][m][i * 32 + lane];
   }
   const float ku_ = m46_ku<WOFF == 0u>(meta_);
-  const _Float16* srow = (const _Float16*)(rec + m46_soff<WOFF == 0u>(rec, meta_));
+  constexpr int IH_S = (WOFF == 0u) ? (N / 2) : K;
+  const _Float16* srow = (const _Float16*)(rec + m46_soff<WOFF == 0u, IH_S>(rec, meta_));
 #pragma unroll
   for (int m = 0; m < MT; m++) {
     const int tok = 16 * m + (lane & 15);
@@ -1136,6 +1137,96 @@ static __device__ __forceinline__ void t4b_silu_row_wave(const int r, const unsi
   const u32 sg_u = sig[(512 + 256 * rank + 8 * lane) >> 5];
   const u32 sg_d = sig[96 + ((256 * rank + 8 * lane) >> 5)];
   t4b_silu_row_wave_sig(r, G, sg_g, sg_u, sg_d, Q, sc, sa);
+}
+
+// TP=1 (IH = 512) routed SiLU + down-input Hadamard + q8: 1 wave per row, 0 barriers, 0 LDS.
+// Supports rot_code 0 (H_256), 1 (H_128), and 2 (H_512) completely in registers.
+static __device__ __forceinline__ void t4b_silu_row_wave_i512(
+    const int r, const unsigned short* __restrict__ G, const u32* __restrict__ sig,
+    signed char* __restrict__ Q, float* __restrict__ sc, int* __restrict__ sa, const int rot_code) {
+#pragma clang fp contract(off)
+  const int lane = threadIdx.x & 31;
+  const int b0 = (8 * lane) & 31;
+  float w[2][8];
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    const uint4 rg = *reinterpret_cast<const uint4*>(G + (size_t)r * 1024 + 256 * c + 8 * lane);
+    const uint4 ru = *reinterpret_cast<const uint4*>(G + (size_t)r * 1024 + 512 + 256 * c + 8 * lane);
+    const u32 wg[4] = {rg.x, rg.y, rg.z, rg.w}, wu[4] = {ru.x, ru.y, ru.z, ru.w};
+    float g[8], u[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      g[j] = bf16f((unsigned short)((j & 1) ? (wg[j >> 1] >> 16) : (wg[j >> 1] & 0xFFFFu)));
+      u[j] = bf16f((unsigned short)((j & 1) ? (wu[j >> 1] >> 16) : (wu[j >> 1] & 0xFFFFu)));
+    }
+    t4b_bfly8(g);
+    t4b_bfly8(u);
+#pragma unroll
+    for (int m = 1; m < 16; m <<= 1)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        g[j] = t4b_bfly(g[j], lane, m);
+        u[j] = t4b_bfly(u[j], lane, m);
+      }
+    const u32 sg_g = sig[(256 * c + 8 * lane) >> 5];
+    const u32 sg_u = sig[(512 + 256 * c + 8 * lane) >> 5];
+    const u32 sg_d = sig[96 + ((256 * c + 8 * lane) >> 5)];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float gv = ((sg_g >> (b0 + j)) & 1u) ? -(g[j] * INV128) : (g[j] * INV128);
+      const float uv = ((sg_u >> (b0 + j)) & 1u) ? -(u[j] * INV128) : (u[j] * INV128);
+      const float p = (gv * __builtin_amdgcn_rcpf(1.f + __expf(-gv))) * uv;
+      w[c][j] = ((sg_d >> (b0 + j)) & 1u) ? -p : p;
+    }
+    t4b_bfly8(w[c]);
+#pragma unroll
+    for (int m = 1; m < 16; m <<= 1)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) w[c][j] = t4b_bfly(w[c][j], lane, m);
+    if (rot_code != 1) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) w[c][j] = t4b_bfly(w[c][j], lane, 16);
+    }
+  }
+  if (rot_code == 2) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float a = w[0][j], b = w[1][j];
+      w[0][j] = a + b;
+      w[1][j] = a - b;
+    }
+  }
+  const float inv_rot = (rot_code == 1) ? INV128 : ((rot_code == 2) ? (INV128 * 0.5f) : 0.0625f);
+  float am = 0.f;
+#pragma unroll
+  for (int c = 0; c < 2; ++c)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      w[c][j] = w[c][j] * inv_rot;
+      am = fmaxf(am, fabsf(w[c][j]));
+    }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, t4b_xor32_f(am, o));
+  const float scl = fmaxf(am * (1.f / 127.f), 1e-30f);
+  const float inv_scl = am > 0.f ? __fdiv_rn(127.f, am) : 1.f;
+  int sum = 0;
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    u32 lo = 0, hi = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int q = (int)fminf(fmaxf(rintf(w[c][j] * inv_scl), -127.f), 127.f);
+      sum += q;
+      if (j < 4) lo |= ((u32)q & 0xFFu) << (8 * j); else hi |= ((u32)q & 0xFFu) << (8 * (j - 4));
+    }
+    *reinterpret_cast<uint2*>(Q + (size_t)r * 512 + 256 * c + 8 * lane) = make_uint2(lo, hi);
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += t4b_xor32_i(sum, o);
+  if (lane == 0) {
+    sc[r] = scl;
+    sa[r] = sum;
+  }
 }
 
 // ================================================================ TQD-D: `tqd4_epi_t256` on ONE 128-column block
@@ -1297,7 +1388,7 @@ static __device__ __forceinline__ void t4b_tok_row(const unsigned short* __restr
 // (the token count at [23 + 3 tc] counts 2 T rows: the MACaQ ones and the tqd4 ones). Grid: 1 + 2 T + tc * GUT +
 // tc * 16 workgroups of 256 (1-D). A / As = the MACaQ token rows (the shared expert), XT / XS / XA = the tqd4 token rows
 // (the routed experts), tqs = the layer's gate_up input signs; Q / QS = the down input (+ SAD = its sa, routed rows).
-template <int FMODE>
+template <int FMODE, int IH = 256>
 __device__ __forceinline__ void tqd4_back_impl(
     signed char *__restrict__ A, float *__restrict__ As,
     const unsigned long long *__restrict__ xgu, const unsigned long long *__restrict__ xdn,
@@ -1312,7 +1403,7 @@ __device__ __forceinline__ void tqd4_back_impl(
     const int tc, const float *__restrict__ tsh, const u32 *__restrict__ tqs, signed char *__restrict__ XT,
     float *__restrict__ XS, int *__restrict__ XA, int *__restrict__ SAD, const int e_sh, const int rank,
     const FarArgs fa) {
-  constexpr int IH = 256, NBG = 2 * IH / 128, NBD = 2048 / 128, K = 2048;
+  constexpr int NBG = 2 * IH / 128, NBD = 2048 / 128, K = 2048;
   __shared__ int s_v, s_f0, s_f1, s_sl;
   // QW4-W8d: 1-barrier register FWHT-2048 needs only 2,048 floats (8 KiB) -> drops kernel LDS
   // from 19,952 B to 11,760 B, lifting decode MoE occupancy from 3 WGs/CU to 5 WGs/CU!
@@ -1400,17 +1491,28 @@ __device__ __forceinline__ void tqd4_back_impl(
       __threadfence();
     };
     const int row0 = tile_row0[tile], M = tile_rows[tile];
-    if (shr)
+    if (shr) {
       m7_i4_impl<8, 1, 1, true, true, false>(A, xgu, tile_expert, tile_row0, tile_rows, row_tok, meta, As, Pgu,
                                              cgu, GU, 2 * IH, K, Pmax, j, tile, 0, NBG, wait_tok);
-    else if (GUT == 8)
-      t4b_body<512, 2048, 0u, 786432u, 2, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 4 * j + (tid >> 6), 3 * e,
+    } else if constexpr (IH == 256) {
+      if (GUT == 8)
+        t4b_body<512, 2048, 0u, 786432u, 2, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 4 * j + (tid >> 6), 3 * e,
+                                                            M, row0, reinterpret_cast<int *>(t4l),
+                                                            reinterpret_cast<unsigned short *>(t4l), wait_tok);
+      else
+        t4b_body<512, 2048, 0u, 786432u, 1, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 8 * j + (tid >> 5), 3 * e,
+                                                            M, row0, nullptr,
+                                                            reinterpret_cast<unsigned short *>(t4l), wait_tok);
+    } else {
+      if (GUT == 16)
+        t4b_body<2 * IH, 2048, 0u, 0u, 2, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 4 * j + (tid >> 6), 3 * e,
                                                           M, row0, reinterpret_cast<int *>(t4l),
                                                           reinterpret_cast<unsigned short *>(t4l), wait_tok);
-    else
-      t4b_body<512, 2048, 0u, 786432u, 1, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 8 * j + (tid >> 5), 3 * e,
+      else
+        t4b_body<2 * IH, 2048, 0u, 0u, 1, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 8 * j + (tid >> 5), 3 * e,
                                                           M, row0, nullptr,
                                                           reinterpret_cast<unsigned short *>(t4l), wait_tok);
+    }
     __syncthreads();
     if (tid == 0) {
       __threadfence();
@@ -1425,7 +1527,13 @@ __device__ __forceinline__ void tqd4_back_impl(
       for (int m = tid >> 5; m < M; m += 8) m7_silu_row_wave(row0 + m, GU, tdn, Q, QS, IH);
     } else {
       const u32 *__restrict__ sig = (const u32 *)(uintptr_t)xdn[3 * (size_t)e + 2];
-      for (int m = tid >> 5; m < M; m += 8) t4b_silu_row_wave(row0 + m, GU16, sig, Q, QS, SAD, rank);
+      if constexpr (IH == 256) {
+        for (int m = tid >> 5; m < M; m += 8) t4b_silu_row_wave(row0 + m, GU16, sig, Q, QS, SAD, rank);
+      } else {
+        const char *meta_e = (const char *)(uintptr_t)xgu[3 * (size_t)e + 2];
+        const int rot_code = __builtin_amdgcn_readfirstlane((int)((*(const u32 *)(meta_e + 12u) >> 16) & 0xFFu));
+        for (int m = tid >> 5; m < M; m += 8) t4b_silu_row_wave_i512(row0 + m, GU16, sig, Q, QS, SAD, rot_code);
+      }
     }
     __syncthreads();
     if (tid == 0) {
@@ -1451,8 +1559,12 @@ __device__ __forceinline__ void tqd4_back_impl(
   } else {
     const int row0 = tile_row0[tile], M = tile_rows[tile];
     unsigned short *const L16 = reinterpret_cast<unsigned short *>(t4l);
-    t4b_body<2048, 256, 787712u, 1180928u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),
-                                                            3 * e, M, row0, nullptr, L16, wait_silu);
+    if constexpr (IH == 256)
+      t4b_body<2048, 256, 787712u, 1180928u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),
+                                                                3 * e, M, row0, nullptr, L16, wait_silu);
+    else
+      t4b_body<2048, IH, 1u, 0u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),
+                                                    3 * e, M, row0, nullptr, L16, wait_silu);
     m3_bar();
     t4b_epi_block_hw16(Y16, (const u32 *)(uintptr_t)xdn[3 * (size_t)e + 2] + 32, row0, M, nb, L16);
   }
@@ -1540,6 +1652,19 @@ extern "C" __global__ __launch_bounds__(256) void tqd4_silu_w8_t256(
   const u32 sg_u = sig[(512 + 256 * rank + 8 * lane) >> 5];
   const u32 sg_d = sig[96 + ((256 * rank + 8 * lane) >> 5)];
   for (int m = threadIdx.x >> 5; m < M; m += 8) t4b_silu_row_wave_sig(row0 + m, G, sg_g, sg_u, sg_d, Q, sc, sa);
+}
+
+extern "C" __global__ __launch_bounds__(256) void tqd4_silu_w8_t256_i512(
+    const unsigned short* __restrict__ G, const unsigned long long* __restrict__ xdn, const int* __restrict__ te,
+    const int* __restrict__ t0, const int* __restrict__ tr, const int* __restrict__ meta, signed char* __restrict__ Q,
+    float* __restrict__ sc, int* __restrict__ sa, int rot_code, int e_shared) {
+  const int tile = blockIdx.x;
+  if (tile >= meta[0]) return;
+  const int e = te[tile];
+  if (e == e_shared) return;
+  const int row0 = t0[tile], M = tr[tile];
+  const u32* __restrict__ sig = (const u32*)(uintptr_t)xdn[3 * (size_t)e + 2];
+  for (int m = threadIdx.x >> 5; m < M; m += 8) t4b_silu_row_wave_i512(row0 + m, G, sig, Q, sc, sa, rot_code);
 }
 
 extern "C" __global__ __launch_bounds__(256) void tqd4_epi_w8_t256(
@@ -2215,6 +2340,156 @@ static __device__ __forceinline__ void t4i_dn_pf_epi_w4n2_impl(
   }
 }
 
+// TP=1 (K = 512, KT = 32) prefill MoE down with folded epi: 2 K-halves of 256 through the same
+// 8,704 B unioned LDS (4 WGs/CU, 0 spills, 100% bit-exact across t4 and t6).
+template <bool T6>
+static __device__ __forceinline__ void t4i_dn_pf_epi_w4n2_i512_impl(
+    const char* rec, const char* meta_, const u32* __restrict__ sig,
+    const int nb, const int cnt, const int r0,
+    const int* __restrict__ rows, const signed char* __restrict__ X,
+    const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y,
+    unsigned short (&L16)[32 * T4I_LS], signed char (&sX)[32 * 272]) {
+  constexpr int K = 512, KH = 256, KT = 32, KTH = 16, SX_STR = KH + 16, tb_ = T6 ? 192 : 128;
+  constexpr long long c256_ = T6 ? 28800ll : 7296ll;
+  const int tid = threadIdx.x, lane = tid & 31, h = lane >> 4;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int ntt = (cnt + 15) >> 4;
+  const int lr = tid >> 4, lc = (tid & 15) * 16;
+  const int lrow0 = lane & 15, lrow1 = 16 + lrow0;
+
+  const u32 woff_ = m46_woff<false>(rec, meta_);
+  const Plan46W8d<T6> P(lane);
+  const int nt0 = nb * 8 + wave * 2, nt1 = nt0 + 1;
+  const __amdgpu_buffer_rsrc_t ws0 = RSRC(t4b_uni(rec + woff_ + (size_t)nt0 * KT * tb_));
+  const __amdgpu_buffer_rsrc_t ws1 = RSRC(t4b_uni(rec + woff_ + (size_t)nt1 * KT * tb_));
+  const float ku_ = m46_ku<false>(meta_);
+  const _Float16* srow = (const _Float16*)(rec + m46_soff<false, 512>(rec, meta_));
+  const uint4 sr0 = *reinterpret_cast<const uint4*>(srow + 16 * nt0 + 8 * h);
+  const uint4 sr1 = *reinterpret_cast<const uint4*>(srow + 16 * nt1 + 8 * h);
+  const int n0_sig = nb * 128 + 8 * (tid & 15);
+  const u32 sig8 = (sig[n0_sig >> 5] >> (n0_sig & 31)) & 0xFFu;
+
+  for (int tb = 0; tb < ntt; tb += 2) {
+    const bool has1 = (tb + 1) < ntt;
+    v8i acc00 = {0, 0, 0, 0, 0, 0, 0, 0}, acc01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8i acc10 = {0, 0, 0, 0, 0, 0, 0, 0}, acc11 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      const int k_off = kh * KH;
+      for (int rbase = 0; rbase < (has1 ? 32 : 16); rbase += 8) {
+        const int tok_l = 16 * tb + rbase + lr;
+        const int src_r = tok_l < cnt ? rows[r0 + tok_l] : 0;
+        *(uint4*)(sX + (rbase + lr) * SX_STR + lc) = *(const uint4*)(X + (size_t)src_r * K + k_off + lc);
+      }
+      // Overlap first 8 k-tiles of weight loads with sX staging before the LDS barrier.
+      v2i a0[8], a1[8];
+      {
+        u32 w[8][3];
+#pragma unroll
+        for (int j = 0; j < 8; j++) ldw46_w8d<T6>(ws0, (kh * KTH + j) * tb_, P, w[j]);
+#pragma unroll
+        for (int j = 0; j < 8; j++) a0[j] = frag46_w8d<T6>(w[j], P);
+#pragma unroll
+        for (int j = 0; j < 8; j++) ldw46_w8d<T6>(ws1, (kh * KTH + j) * tb_, P, w[j]);
+#pragma unroll
+        for (int j = 0; j < 8; j++) a1[j] = frag46_w8d<T6>(w[j], P);
+      }
+      m3_bar();
+      const signed char* px0 = sX + lrow0 * SX_STR + 8 * h;
+      const signed char* px1 = sX + lrow1 * SX_STR + 8 * h;
+      if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          const v2i x0 = *(const v2i*)(px0 + 16 * j);
+          const v2i x1 = *(const v2i*)(px1 + 16 * j);
+          acc00 = mmaq(a0[j], x0, acc00);
+          acc01 = mmaq(a1[j], x0, acc01);
+          acc10 = mmaq(a0[j], x1, acc10);
+          acc11 = mmaq(a1[j], x1, acc11);
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          const v2i x0 = *(const v2i*)(px0 + 16 * j);
+          acc00 = mmaq(a0[j], x0, acc00);
+          acc01 = mmaq(a1[j], x0, acc01);
+        }
+      }
+      {
+        u32 w[8][3];
+#pragma unroll
+        for (int j = 0; j < 8; j++) ldw46_w8d<T6>(ws0, (kh * KTH + 8 + j) * tb_, P, w[j]);
+#pragma unroll
+        for (int j = 0; j < 8; j++) a0[j] = frag46_w8d<T6>(w[j], P);
+#pragma unroll
+        for (int j = 0; j < 8; j++) ldw46_w8d<T6>(ws1, (kh * KTH + 8 + j) * tb_, P, w[j]);
+#pragma unroll
+        for (int j = 0; j < 8; j++) a1[j] = frag46_w8d<T6>(w[j], P);
+      }
+      if (has1) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          const v2i x0 = *(const v2i*)(px0 + 16 * (8 + j));
+          const v2i x1 = *(const v2i*)(px1 + 16 * (8 + j));
+          acc00 = mmaq(a0[j], x0, acc00);
+          acc01 = mmaq(a1[j], x0, acc01);
+          acc10 = mmaq(a0[j], x1, acc10);
+          acc11 = mmaq(a1[j], x1, acc11);
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          const v2i x0 = *(const v2i*)(px0 + 16 * (8 + j));
+          acc00 = mmaq(a0[j], x0, acc00);
+          acc01 = mmaq(a1[j], x0, acc01);
+        }
+      }
+      m3_bar();
+    }
+    const int tok0 = 16 * tb + lrow0, tok1 = 16 * tb + lrow1;
+    if (tok0 < cnt) {
+      const int xrow0 = rows[r0 + tok0];
+      const float s0 = sx[xrow0];
+      const long long z0 = c256_ * (long long)sa[xrow0];
+      t4i_epi_l16_srow(acc00, nt0, h, lrow0, s0, z0, sr0, L16, ku_);
+      t4i_epi_l16_srow(acc01, nt1, h, lrow0, s0, z0, sr1, L16, ku_);
+    }
+    if (has1 && tok1 < cnt) {
+      const int xrow1 = rows[r0 + tok1];
+      const float s1 = sx[xrow1];
+      const long long z1 = c256_ * (long long)sa[xrow1];
+      t4i_epi_l16_srow(acc10, nt0, h, lrow1, s1, z1, sr0, L16, ku_);
+      t4i_epi_l16_srow(acc11, nt1, h, lrow1, s1, z1, sr1, L16, ku_);
+    }
+    m3_bar();
+    const int mr = cnt - 16 * tb < 32 ? cnt - 16 * tb : 32;
+    t4i_epi_rows16_hw16<4>(Y, sig8, r0 + 16 * tb, mr, nb, L16);
+    if (tb + 2 < ntt) m3_bar();
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2_i512(
+    const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
+    const int* __restrict__ rows, const signed char* __restrict__ X,
+    const float* __restrict__ sx, const int* __restrict__ sa,
+    unsigned short* __restrict__ Y, const unsigned long long* __restrict__ xdn) {
+  __shared__ __attribute__((aligned(16))) union {
+    unsigned short L16[32 * T4I_LS];
+    signed char sX[32 * 272];
+  } sh;
+  const int nb = blockIdx.x, item = blockIdx.y;
+  const int slot = tab[3 * item], cnt = tab[3 * item + 1], r0 = tab[3 * item + 2];
+  if (cnt == 0) return;
+  const int us = __builtin_amdgcn_readfirstlane(slot);
+  const char* rec = (const char*)recs[us];
+  const char* meta_ = (const char*)recs[us + 2];
+  const u32* __restrict__ sig = (const u32*)(uintptr_t)xdn[us + 2] + 32;
+  if (m46_is_t6<false>(meta_))
+    t4i_dn_pf_epi_w4n2_i512_impl<true>(rec, meta_, sig, nb, cnt, r0, rows, X, sx, sa, Y, sh.L16, sh.sX);
+  else
+    t4i_dn_pf_epi_w4n2_i512_impl<false>(rec, meta_, sig, nb, cnt, r0, rows, X, sx, sa, Y, sh.L16, sh.sX);
+}
+
 extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
     const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
     const int* __restrict__ rows, const signed char* __restrict__ X,
@@ -2431,13 +2706,13 @@ extern "C" __global__ __launch_bounds__(256) void tqd4i_gu_pf_n2_g8(const unsign
 //   - Same 16,384 B LDS (`slab[2][4][8 * 32]`, 4 WGs/CU!) as `tqd4i_gu_pf_n2_g8`,
 //   - Halves uncoalesced `X` global/L2 gathers (each `raw_buffer_load_b64` feeds 4 WMMAs instead of 2),
 //   - Halves `rows`/`sx`/`sa` reads and WG launches, 100% bit-exact across t4 and t6!
-template <bool T6>
+template <bool T6, int N = 512>
 static __device__ __forceinline__ void t4i_gu_db8_n4_impl(
     const char* rec, const char* meta_, int np, int cnt, int r0,
     const int* __restrict__ rows, const signed char* __restrict__ X,
     const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y,
     v2i (&slab)[2][4][8 * 32]) {
-  constexpr int N = 512, K = 2048, KT = 128, BK = 8, NCH = KT / BK, tb = T6 ? 192 : 128;
+  constexpr int K = 2048, KT = 128, BK = 8, NCH = KT / BK, tb = T6 ? 192 : 128;
   const int lane = threadIdx.x & 31, h = lane >> 4;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const Plan46W8d<T6> P(lane);
@@ -2449,7 +2724,7 @@ static __device__ __forceinline__ void t4i_gu_db8_n4_impl(
   const __amdgpu_buffer_rsrc_t xs = RSRC(X);
   const float ku_ = m46_ku<true>(meta_);
   constexpr long long c256_ = T6 ? 28800ll : 7296ll;
-  const _Float16* srow = (const _Float16*)(rec + m46_soff<true>(rec, meta_));
+  const _Float16* srow = (const _Float16*)(rec + m46_soff<true, N / 2>(rec, meta_));
   const int ntt = (cnt + 15) >> 4;
 
   if (ntt <= 4) {
@@ -2607,6 +2882,38 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
   const char* meta_ = (const char*)recs[us + 2];
   if (m46_is_t6<true>(meta_)) t4i_gu_db8_n4_impl<true>(rec, meta_, np, cnt, r0, rows, X, sx, sa, Y, slab);
   else t4i_gu_db8_n4_impl<false>(rec, meta_, np, cnt, r0, rows, X, sx, sa, Y, slab);
+}
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 12))) void tqd4i_gu_pf_n4_g8_i512(
+    const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
+    const int* __restrict__ rows, const signed char* __restrict__ X,
+    const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  __shared__ v2i slab[2][4][8 * 32];  // shared across t4/t6 arms: exactly 16,384 B LDS (4 WGs/CU!)
+  const int np = blockIdx.x, item = blockIdx.y;
+  const int slot = tab[3 * item], cnt = tab[3 * item + 1], r0 = tab[3 * item + 2];
+  if (cnt == 0) return;
+  const int us = __builtin_amdgcn_readfirstlane(slot);
+  const char* rec = (const char*)recs[us];
+  const char* meta_ = (const char*)recs[us + 2];
+  if (m46_is_t6<true>(meta_)) t4i_gu_db8_n4_impl<true, 1024>(rec, meta_, np, cnt, r0, rows, X, sx, sa, Y, slab);
+  else t4i_gu_db8_n4_impl<false, 1024>(rec, meta_, np, cnt, r0, rows, X, sx, sa, Y, slab);
+}
+
+extern "C" __global__ __launch_bounds__(256) void tqd4_back_h2_tk_i512(
+    signed char *__restrict__ A, float *__restrict__ As,
+    const unsigned long long *__restrict__ xgu, const unsigned long long *__restrict__ xdn,
+    const int *__restrict__ tile_expert, const int *__restrict__ tile_row0,
+    const int *__restrict__ tile_rows, const int *__restrict__ row_tok,
+    const int *__restrict__ meta, int *__restrict__ Pgu, int *__restrict__ Pdn,
+    int *__restrict__ cgu, int *__restrict__ cdn, __bf16 *__restrict__ GU,
+    signed char *__restrict__ Q, float *__restrict__ QS, __bf16 *__restrict__ Y,
+    const float *__restrict__ topk_w, const int *__restrict__ route_pos,
+    const __bf16 *__restrict__ wsg, const __bf16 *__restrict__ bi, __bf16 *__restrict__ sg,
+    __bf16 *__restrict__ out, int *__restrict__ sync, int T, int Pmax, int tc,
+    const float *__restrict__ tsh, const u32 *__restrict__ tqs, signed char *__restrict__ XT,
+    float *__restrict__ XS, int *__restrict__ XA, int *__restrict__ SAD, int e_sh, int rank) {
+  tqd4_back_impl<-1, 512>(A, As, xgu, xdn, tile_expert, tile_row0, tile_rows, row_tok, meta, Pgu, Pdn, cgu, cdn, GU, Q, QS, Y,
+      topk_w, route_pos, wsg, bi, sg, out, sync, T, Pmax, tc, tsh, tqs, XT, XS, XA, SAD, e_sh, rank, FarArgs{});
 }
 
 extern "C" __global__ __launch_bounds__(256) void tqd4_back_h2_tk(

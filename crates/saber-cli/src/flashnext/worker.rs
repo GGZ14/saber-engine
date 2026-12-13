@@ -737,6 +737,7 @@ impl Drop for Child {
 
 /// Everything one rank owns (the boot's product).
 pub(super) struct Rank<'h, 'x> {
+    tp: u32,
     rank: u32,
     hip: &'h HipThread,
     dev: RankDev<'h>,
@@ -749,7 +750,7 @@ pub(super) struct Rank<'h, 'x> {
     head8: Option<(u64, u64)>,
     tier: TierRank<'h, 'x>,
     pools: Pools,
-    peer: RankPeer,
+    peer: Option<RankPeer>,
     pair: ArPair,
     /// FN100: the row-scaled buffers -- ONE allocation (`super::bufs::layout`), each buffer's
     /// head (its first `--xtier-lend-arena-top-rows` rows) at its base, its tail after it.
@@ -1479,8 +1480,14 @@ pub(super) struct DevPick {
 /// FN57: the bytes of the `fn.pick` class: the device pick's rows, or a 256 B stub (host pick).
 #[must_use]
 pub fn pick_class_bytes(device: bool) -> u64 {
+    pick_class_bytes_tp(device, 2)
+}
+
+/// TP-parameterized device pick output buffer bytes (TP=1 holds two `SEAM_K` halves per row).
+pub fn pick_class_bytes_tp(device: bool, tp: u32) -> u64 {
     if device {
-        u64::from(MAX_SEQS) * u64::from(crate::flashnext::exec::wmax()) * 512
+        let halves = if tp == 1 { 2u64 } else { 1u64 };
+        halves * u64::from(MAX_SEQS) * u64::from(crate::flashnext::exec::wmax()) * 512
     } else {
         256
     }
@@ -1957,7 +1964,10 @@ fn conf_pass(rk: &mut Rank<'_, '_>, n: usize, first: bool) -> anyhow::Result<()>
         mine.extend_from_slice(&(lse as f32).to_le_bytes());
         mine.extend_from_slice(&(mean as f32).to_le_bytes());
     }
-    let theirs = rk.peer.exchange().xchg_bytes("fn154.conf", &mine)?;
+    let Some(peer) = rk.peer.as_ref() else {
+        anyhow::bail!("FN154: conf_read requires TP=2");
+    };
+    let theirs = peer.exchange().xchg_bytes("fn154.conf", &mine)?;
     ensure!(
         theirs.len() == mine.len(),
         "FN154: the peer's conf frame differs in size"
@@ -1990,7 +2000,7 @@ fn conf_pass(rk: &mut Rank<'_, '_>, n: usize, first: bool) -> anyhow::Result<()>
         let p = (f64::from(hi.1) - lse).exp() as f32;
         rows.push((hi.0, p, hi.1 - t2, (lse - mean) as f32));
     }
-    let tc = rk.peer.exchange().xchg_bytes("fn174.cand", &mc)?;
+    let tc = peer.exchange().xchg_bytes("fn174.cand", &mc)?;
     ensure!(
         tc.len() == mc.len(),
         "FN174: the peer's candidate frame differs in size"
@@ -2367,7 +2377,8 @@ pub fn engine_worker(
         None => f,
     };
     let rank = f.fn_rank;
-    ensure!(rank < 2, "--fn-rank 0|1");
+    let tp_size = boot.tp;
+    ensure!(rank < tp_size, "--fn-rank {rank} out of range for --tp {tp_size}");
     // QW4-KV8b: the allocator's thresholds before the boot's allocations (both ranks: rank 1 is
     // this argv re-executed)
     if f.fn_malloc == "fixed" {
@@ -2391,32 +2402,36 @@ pub fn engine_worker(
     // FN73: rank 0 watches rank 1 (an unasked exit = the process's fatal; rank 1's stderr is
     // forwarded through rank 0, its `saber: FATAL rank 1:` line the reason)
     let mut watch: Option<saber_serve::fatal::RankWatch> = None;
-    let ex: Arc<dyn IpcExchange> = if rank == 0 {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        let exe = std::env::current_exe()?;
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(std::env::args().skip(1))
-            .arg("--fn-rank")
-            .arg("1")
-            .arg("--fn-peer-port")
-            .arg(port.to_string());
-        cmd.stderr(std::process::Stdio::piped());
-        let mut c = cmd.spawn().context("spawning rank 1")?;
-        watch = Some(saber_serve::fatal::RankWatch::start(
-            c.id(),
-            1,
-            c.stderr.take(),
-        ));
-        child.0 = Some(c);
-        Arc::new(TcpExchange::accept(&listener, Duration::from_secs(300))?)
+    let peer: Option<RankPeer> = if tp_size == 1 {
+        None
     } else {
-        Arc::new(TcpExchange::connect(
-            f.fn_peer_port,
-            Duration::from_secs(300),
-        )?)
+        let ex: Arc<dyn IpcExchange> = if rank == 0 {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let exe = std::env::current_exe()?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(std::env::args().skip(1))
+                .arg("--fn-rank")
+                .arg("1")
+                .arg("--fn-peer-port")
+                .arg(port.to_string());
+            cmd.stderr(std::process::Stdio::piped());
+            let mut c = cmd.spawn().context("spawning rank 1")?;
+            watch = Some(saber_serve::fatal::RankWatch::start(
+                c.id(),
+                1,
+                c.stderr.take(),
+            ));
+            child.0 = Some(c);
+            Arc::new(TcpExchange::accept(&listener, Duration::from_secs(300))?)
+        } else {
+            Arc::new(TcpExchange::connect(
+                f.fn_peer_port,
+                Duration::from_secs(300),
+            )?)
+        };
+        Some(RankPeer::new(ex))
     };
-    let peer = RankPeer::new(ex);
     let hip = crate::open_hip(hip_lib)?;
     let r = run_rank(
         &hip, rank, peer, boot, pack, ckpt, cfg, prebuilt, prompts, out, f, t_boot,
@@ -2452,7 +2467,7 @@ pub fn engine_worker(
 fn run_rank(
     hip: &HipThread,
     rank: u32,
-    peer: RankPeer,
+    peer: Option<RankPeer>,
     boot: Boot,
     pack: &Path,
     ckpt: &Path,
@@ -2464,6 +2479,7 @@ fn run_rank(
     t_boot: Instant,
 ) -> anyhow::Result<()> {
     let Boot {
+        tp: tp_size,
         decls,
         rules,
         dr,
@@ -2489,25 +2505,31 @@ fn run_rank(
     if f.host_wait == saber_exec::HostWait::Block {
         hip.set_device_schedule(saber_hip::DeviceSchedule::BlockingSync)?;
     }
-    peer.agree("fn13.argv", {
-        // every plan input the pair shares (the argv minus the rank's own two flags)
-        let mut d = saber_exec::ProtocolDigest::new();
-        let mut skip = false;
-        for a in std::env::args().skip(1) {
-            if std::mem::take(&mut skip) {
-                continue;
+    if let Some(peer) = peer.as_ref() {
+        peer.agree("fn13.argv", {
+            // every plan input the pair shares (the argv minus the rank's own two flags)
+            let mut d = saber_exec::ProtocolDigest::new();
+            let mut skip = false;
+            for a in std::env::args().skip(1) {
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                if a == "--fn-rank" || a == "--fn-peer-port" {
+                    skip = true;
+                    continue;
+                }
+                d.text(&a);
             }
-            if a == "--fn-rank" || a == "--fn-peer-port" {
-                skip = true;
-                continue;
-            }
-            d.text(&a);
-        }
-        d.finish()
-    })?;
+            d.finish()
+        })?;
+    }
     // FN117b (`--fn-hand`): the slices' state; S6's shared pick line is made here (rank 0 creates
     // the file, rank 1 maps it by the name rank 0 sends, both meet, rank 0 removes the name)
-    let hand = hand_boot(f, rank, &peer)?;
+    let hand = if let Some(peer) = peer.as_ref() {
+        hand_boot(f, rank, peer)?
+    } else {
+        None
+    };
     let prof_path = f.profile_path(pack);
     // QW4-WP6b: a COMPLETE tier (every record in a static VRAM slot) has nothing to warm: the
     // IMPLICIT pack profile stands down when the pack has none (a named flag still refuses)
@@ -2571,7 +2593,7 @@ fn run_rank(
         None
     };
     let recs = match (&fitq_file, &exl3_ckpt) {
-        (Some(fq), _) => PackRecs::open_fitq(Arc::clone(fq), ckpt),
+        (Some(fq), _) => PackRecs::open_fitq_tp(Arc::clone(fq), ckpt, tp_size),
         (_, Some(ck)) => PackRecs::open_exl3(Arc::clone(ck), ckpt),
         (None, None) => PackRecs::open(pack, ckpt)?,
     };
@@ -2625,6 +2647,11 @@ fn run_rank(
     if t46 {
         decls.overlay_manifest(
             prebuilt,
+            saber_kernels::moe::PLUGIN_TQD46,
+            saber_kernels::moe::PLUGIN_TQD4,
+        )?;
+        decls.overlay_manifest(
+            prebuilt,
             saber_kernels::moe::PLUGIN_TQD46_BACK,
             saber_kernels::moe::PLUGIN_TQD4_BACK,
         )?;
@@ -2675,7 +2702,7 @@ fn run_rank(
     }
     dev.host_wait = f.host_wait;
     // FN57: the device pick's region (the ledger class `fn.pick`; a stub under the host pick)
-    let dpick_out = hip.malloc(pick_class_bytes(f.device_pick()))?;
+    let dpick_out = hip.malloc(pick_class_bytes_tp(f.device_pick(), tp_size))?;
     // FN-STACK2: the device pick's body (`--fn-pick-reg`; refused by name without the device pick)
     let pick_reg = f.pick_reg()?;
     // FN112 (`--fn-overlap on`): the queued reads' pinned staging (inside the serve plane's pinned
@@ -2683,10 +2710,10 @@ fn run_rank(
     let ov112 = if f.overlap()? {
         let lay = super::overlap::Layout::of(
             (MAX_SEQS * crate::flashnext::exec::wmax()) as usize,
-            SEAM_K * 8,
+            if tp_size == 1 { 2 * SEAM_K * 8 } else { SEAM_K * 8 },
             geo_layers() as usize,
             super::exec::rid_w() as usize,
-            VOCAB as usize / 2,
+            VOCAB as usize / tp_size as usize,
         );
         let stg = hip.host_malloc(lay.total as u64)?;
         let ev = hip.create_event(EventFlags::Default)?;
@@ -2732,23 +2759,28 @@ fn run_rank(
         ArRules::prod()?
     };
     let ar_mb = super::dev::ar_mb(f.max_chunk());
-    let mine = dev.ar_alloc(&arules, ar_mb)?;
-    // the reduce's peer-visible regions cross as IPC handles (the 27B's form)
-    let (hs, hf) = {
-        let a = dev.ar.as_ref().context("ar")?;
-        (hip.ipc_export(&a.0)?, hip.ipc_export(&a.1)?)
-    };
-    let ps_ = hip.ipc_import(peer.swap_handle("fn.ar.scratch", hs)?)?;
-    let pf_ = hip.ipc_import(peer.swap_handle("fn.ar.flags", hf)?)?;
-    let theirs = ArState {
-        scratch: ps_.as_u64(),
-        flags: pf_.as_u64(),
-        seq: 0,
-        loc: 0,
-    };
     let mut st = [ArState::default(); 2];
-    st[ri] = mine;
-    st[1 - ri] = theirs;
+    let _ar_ipc = if let Some(peer) = peer.as_ref() {
+        let mine = dev.ar_alloc(&arules, ar_mb)?;
+        // the reduce's peer-visible regions cross as IPC handles (the 27B's form)
+        let (hs, hf) = {
+            let a = dev.ar.as_ref().context("ar")?;
+            (hip.ipc_export(&a.0)?, hip.ipc_export(&a.1)?)
+        };
+        let ps_ = hip.ipc_import(peer.swap_handle("fn.ar.scratch", hs)?)?;
+        let pf_ = hip.ipc_import(peer.swap_handle("fn.ar.flags", hf)?)?;
+        let theirs = ArState {
+            scratch: ps_.as_u64(),
+            flags: pf_.as_u64(),
+            seq: 0,
+            loc: 0,
+        };
+        st[ri] = mine;
+        st[1 - ri] = theirs;
+        Some((ps_, pf_))
+    } else {
+        None
+    };
     let pair = ArPair {
         rules: arules,
         st,
@@ -2847,9 +2879,10 @@ fn run_rank(
         let ov = if f.i8r() {
             if let Some(fq) = recs.fitq() {
                 let t_ov = Instant::now();
-                let (ov, zr, tot) = super::trunk8i::Overlay::from_fitq(fq, rank, &f.fn_i8r_rot)?;
+                let (ov, zr, tot) =
+                    super::trunk8i::Overlay::from_fitq_tp(fq, rank, tp_size, &f.fn_i8r_rot)?;
                 println!(
-                    "fni8r rank{rank}: native FITQ trunk8i ({}, {} records, zero-requant {zr}/{tot}) \
+                    "fni8r rank{rank}: native FITQ trunk8i ({}, {} records, zero-requant {zr}/{tot}, tp={tp_size}) \
                      built in memory in {:.2} s (zero disk repack)",
                     ov.rot,
                     ov.records(),
@@ -2940,9 +2973,10 @@ fn run_rank(
         // `lm_head.weight.i8r.w` in the overlay, load FitQ `plain8` rotated int8 head natively!
         let (h, hsg) = if f.trunk8_head() {
             if let Some(ov) = ov.as_ref().filter(|o| o.has("lm_head.weight.i8r.w")) {
-                let (hw, hs, sg) = model::trunk8i_head(ov, &mut owned, hip, &dev.stream)?;
+                let (hw, hs, sg) =
+                    model::trunk8i_head_tp(ov, &mut owned, hip, &dev.stream, tp_size)?;
                 println!(
-                    "fni8r rank{rank}: WS-7 native FitQ plain8 lm_head resident (shared by target + TP=2 DFlash2, rot {})",
+                    "fni8r rank{rank}: WS-7 native FitQ plain8 lm_head resident (shared by target + TP={tp_size} DFlash2, rot {})",
                     ov.rot
                 );
                 (Some((hw, hs)), Some(sg))
@@ -2988,16 +3022,22 @@ fn run_rank(
         (None, None)
     };
     let mut shared = Vec::new();
-    if xg.tp2 && f.macaq_shared() {
-        // MACFN5 / Option A native FITQ: build shared-expert int4 halves directly from `.fitq`
+    if (xg.tp2 || (tp_size == 1 && recs.fitq().is_some())) && f.macaq_shared() {
+        // MACFN5 / Option A native FITQ: build shared-expert int4 shard directly from `.fitq`
         // in memory when FITQ-backed, else read `rank<r>/experts.shq.xtier`.
         let t = Instant::now();
         let nl = geo_layers();
         if let Some(fq) = recs.fitq() {
-            shared =
-                super::xtp2::shared_macaq_halves_from_fitq(fq, &mut owned, hip, &dev.stream, rank)?;
+            shared = super::xtp2::shared_macaq_from_fitq_tp(
+                fq,
+                &mut owned,
+                hip,
+                &dev.stream,
+                rank,
+                tp_size,
+            )?;
             println!(
-                "fnshq rank{rank}: native FITQ shared expert int4 half {rank} of {nl} layers \
+                "fnshq rank{rank}: native FITQ shared expert int4 shard {rank}/{tp_size} of {nl} layers \
                  built in memory (tsh=1.0, Had32 Layout-17) in {:.2} s",
                 t.elapsed().as_secs_f64()
             );
@@ -3260,9 +3300,10 @@ fn run_rank(
     // FN80b-2 / Option A native FITQ: open direct zero-repack FITQ tier or on-disk .xtier
     let xt = if let Some(fq) = recs.fitq() {
         let g = super::boot_geom();
-        XtierFile::open_fitq(
+        XtierFile::open_fitq_tp(
             Arc::clone(fq),
             rank,
+            tp_size,
             g.layers,
             g.experts,
             g.hidden,
@@ -3326,7 +3367,7 @@ fn run_rank(
         if let Some(fq) = recs.fitq() {
             let g = super::boot_geom();
             Some(
-                fq.compact_tqdmix_plan(h.layers, h.experts, h.hidden, g.moe_inter)
+                fq.compact_tqdmix_plan_tp(h.layers, h.experts, h.hidden, g.moe_inter, tp_size)
                     .map_err(|e| anyhow::anyhow!("{e}"))?,
             )
         } else if let Some(ck) = recs.exl3() {
@@ -3747,10 +3788,11 @@ fn run_rank(
                                 let (_, sub, rlen) = &entries[idx];
                                 let off = rel_ref[k] - chunk_start;
                                 if let Some(fq) = fq_opt {
-                                    fq.gather_tqdmix_compact_into(
+                                    fq.gather_tqdmix_compact_into_tp(
                                         l,
                                         e,
                                         rank,
+                                        tp_size,
                                         h.hidden,
                                         g.moe_inter,
                                         sub,
@@ -3953,7 +3995,7 @@ fn run_rank(
     let rows = pools_rows(f, pool_w)?;
     // FN80b-2: the TP-split expert form routes all 512 experts as local (the MTP's stay EP)
     // QW4-WP1: the rank's dense dims from the pack's geometry (Flash-Next's = `Dims::new`)
-    let dm = Dims::of(&super::pack_geom(pack)?, 2, rank)?;
+    let dm = Dims::of(&super::pack_geom(pack)?, tp_size, rank)?;
     let dm = if xg.tp2 { dm.experts_tp2() } else { dm };
     // FN150: the NVFP4 records' cells (the boot refuses every piece without an NVFP4 body)
     let dm = if xg.fmt == saber_mem::xtier::XtierFormat::Nvfp4E4m3G16 {
@@ -3979,7 +4021,7 @@ fn run_rank(
     } else {
         dm
     };
-    let kvg = f.kv_geom_for(max_ctx, super::run::harness_tokens(f, prompts));
+    let kvg = f.kv_geom_for_tp(max_ctx, super::run::harness_tokens(f, prompts), tp_size);
     let mut pools = Pools::new(
         hip,
         &dm,
@@ -4033,7 +4075,11 @@ fn run_rank(
         );
     }
     if let Some(g) = kvg {
-        ensure!(dm.nkv == 1, "the tiered KV needs one KV head a rank (TP=2)");
+        ensure!(
+            dm.nkv == 1 || dm.nkv == 2,
+            "the tiered KV supports 1 or 2 local KV heads per rank (got {})",
+            dm.nkv
+        );
         let ssd = f.kv_ssd_path(rank);
         let k = super::kvwire::KvDev::new(hip, &dev.stream, g, ssd.as_deref())?;
         println!("{}", k.boot_line(rank));
@@ -4660,7 +4706,9 @@ fn run_rank(
         Some("host-keepalive") => {}
         Some(c) => bail!("--fn-control {c}: swap-arg | certified-scan | drop-carry"),
     }
-    peer.rendezvous("fn13.boot")?;
+    if let Some(peer) = peer.as_ref() {
+        peer.rendezvous("fn13.boot")?;
+    }
     println!(
         "fnboot rank{rank}: WORKER-PROCESS form (pid {}, one HipThread on card {rank}); reduce scratch/flags \
          exchanged as IPC handles; arena {:.1} MiB; pools {:.1} MiB for {MAX_SEQS} sequences x {max_ctx} ctx \
@@ -4689,6 +4737,7 @@ fn run_rank(
         );
     }
     let mut rk = Rank {
+        tp: tp_size,
         rank,
         hip,
         dev,
@@ -4851,21 +4900,21 @@ fn run_rank(
     // QW4-DFP-A3 / QW4-DF2 Phase 2 (WS-3 + WS-4): boot TP=2 fused drafter sharing the target's
     // already-resident FP8 `t8_head` across BOTH ranks when TP=2 + `t8_head` (reclaims ~1.76 GiB
     // on rank 0); fall back to rank-0-only single-card drafter otherwise (`QW4DF2_SINGLE=1` control).
-    let df2_tp2 = super::df2spec::drafter(f)
-        && em.dims.tp == 2
+    let df2_tp = super::df2spec::drafter(f)
         && em.t8_head.is_some()
-        && super::df2::tp2_enabled();
-    if df2_tp2 {
+        && (em.dims.tp == 1 || (em.dims.tp == 2 && super::df2::tp2_enabled()));
+    if df2_tp {
         let pack_df2 = f.fn_draft_pack.as_deref().context("--fn-draft-pack")?;
-        let t8h = em.t8_head.context("df2 tp2 needs t8_head")?;
+        let t8h = em.t8_head.context("df2 tp needs t8_head")?;
         let t8h_sg = em.t8_head_sg.map(|sg| (sg, em.rules.hc.i8r_b128));
-        let mut d = super::df2::Df2Rank::boot_tp2(
+        let mut d = super::df2::Df2Rank::boot_tp(
             hip,
             prebuilt,
             pack_df2,
             &recs,
-            &rk.peer,
+            rk.peer.as_ref(),
             rank,
+            em.dims.tp,
             t8h,
             t8h_sg,
             fitq_file.as_ref(),
@@ -5352,7 +5401,9 @@ fn run_rank(
     );
     std::fs::write(out.join(&name), serde_json::to_string_pretty(&full)?)?;
     println!("fnresult rank{rank}: wrote {}", out.join(&name).display());
-    rk.peer.rendezvous("fn13.end")?;
+    if let Some(peer) = rk.peer.as_ref() {
+        peer.rendezvous("fn13.end")?;
+    }
     drop(em);
     if f.fn_kv_pages {
         kv_pages_lines(&rk)?;
@@ -5383,33 +5434,48 @@ type Pick = (Vec<u32>, Vec<Vec<(u32, f32)>>, Vec<f32>);
 
 /// Each rank's top-20 over its vocabulary half per row, swapped, merged: the greedy pick.
 fn pick(rk: &mut Rank<'_, '_>, lg: u64, rows: usize, keep_logits: bool) -> anyhow::Result<Pick> {
-    let half = VOCAB as usize / 2;
-    let raw = d2h_in(&rk.dev, &rk.dev.arena, lg, rows * half * 2)?;
+    let row_elems = VOCAB as usize / rk.tp as usize;
+    let raw = d2h_in(&rk.dev, &rk.dev.arena, lg, rows * row_elems * 2)?;
     let mut mine = Vec::with_capacity(rows * TOPK * 8);
     let mut row0 = Vec::new();
     for r in 0..rows {
-        let v = bf16_to_f32(&raw[r * half * 2..(r + 1) * half * 2]);
-        let mut ix: Vec<usize> = (0..half).collect();
+        let v = bf16_to_f32(&raw[r * row_elems * 2..(r + 1) * row_elems * 2]);
+        let mut ix: Vec<usize> = (0..row_elems).collect();
         ix.select_nth_unstable_by(TOPK, |&a, &b| v[b].total_cmp(&v[a]).then(a.cmp(&b)));
         let mut top: Vec<usize> = ix[..TOPK].to_vec();
         top.sort_by(|&a, &b| v[b].total_cmp(&v[a]).then(a.cmp(&b)));
         for &i in &top {
-            mine.extend_from_slice(&((i + rk.rank as usize * half) as u32).to_le_bytes());
+            mine.extend_from_slice(&((i + rk.rank as usize * row_elems) as u32).to_le_bytes());
             mine.extend_from_slice(&v[i].to_le_bytes());
         }
         if keep_logits && r == 0 {
             row0 = v;
         }
     }
-    let theirs = rk.peer.exchange().xchg_bytes("fn.pick", &mine)?;
+    let Some(peer) = rk.peer.as_ref() else {
+        let rd = |b: &[u8], k: usize| -> (u32, f32) {
+            (
+                u32::from_le_bytes(b[k * 8..k * 8 + 4].try_into().expect("4")),
+                f32::from_le_bytes(b[k * 8 + 4..k * 8 + 8].try_into().expect("4")),
+            )
+        };
+        let mut ids = Vec::with_capacity(rows);
+        let mut tops = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let all: Vec<(u32, f32)> = (0..TOPK).map(|k| rd(&mine, r * TOPK + k)).collect();
+            ids.push(all[0].0);
+            tops.push(all);
+        }
+        return Ok((ids, tops, row0));
+    };
+    let theirs = peer.exchange().xchg_bytes("fn.pick", &mine)?;
     ensure!(
         theirs.len() == mine.len(),
         "the peer's pick frame differs in size"
     );
     let theirs_logits = if keep_logits {
-        rk.peer
-            .exchange()
-            .xchg_bytes("fn.logits", &raw[..half * 2])?
+        peer.exchange()
+            .xchg_bytes("fn.logits", &raw[..row_elems * 2])?
     } else {
         Vec::new()
     };
@@ -8084,7 +8150,11 @@ fn layer(
         }
     }
     let outs = {
-        let mut ar: Option<&mut dyn Reduce> = Some(&mut rk.pair);
+        let mut ar: Option<&mut dyn Reduce> = if rk.tp == 2 {
+            Some(&mut rk.pair)
+        } else {
+            None
+        };
         if complete && ringed {
             // FN43: the layer's route half runs, then the stream waits for the layer's ring
             // arrivals before its expert half (the grouped GEMMs read the ring)
@@ -8171,7 +8241,8 @@ fn layer(
     } else {
         saber_model::qwen4_exp::layer_graph::Form::Prefill
     };
-    let want = plan::declared_form_qsa(em.rules, l, 2, m, form, em.qsa_sparse(&cc), em.moe_train)
+    let want =
+        plan::declared_form_qsa(em.rules, l, em.dims.tp, m, form, em.qsa_sparse(&cc), em.moe_train)
         + if (cc.decode || em.t8_prefill) && lw[0].t8.is_some() {
             super::exec::T8_LAYER_EXTRA
         } else {
@@ -9249,8 +9320,10 @@ fn prefill_with(
         rk.hip.record_event(&ev.0, &rk.dev.stream)?;
         let mut input = LayerIn::Embed(rk.emb.addr().as_u64() + u64::from(srow) * geo_h() * 2);
         let rows = rk.rows.addr().as_u64() + u64::from(srow) * geo_h() * 2;
-        em.pf_ar_pipe =
-            cap.is_none() && tap.is_none() && std::env::var("SABER_PF_SDMA_AR").as_deref() != Ok("0");
+        em.pf_ar_pipe = rk.tp == 2
+            && cap.is_none()
+            && tap.is_none()
+            && std::env::var("SABER_PF_SDMA_AR").as_deref() != Ok("0");
         for l in 0..geo_layers() {
             em.taps.clear();
             em.qsa_sel = None;
@@ -9864,10 +9937,10 @@ fn front_stage_at(
 /// FN119e: the chunk's last logits row (this rank's half) into FN112's pinned staging (its event:
 /// the dense fallback's read waits on it) before the front reuses the arena.
 fn front_backup(rk: &mut Rank<'_, '_>, lg: u64) -> anyhow::Result<()> {
-    let half = VOCAB as usize / 2;
+    let row_bytes = (VOCAB as usize / rk.tp as usize) * 2;
     let base = rk.dev.arena.addr().as_u64();
     ensure!(
-        lg >= base && lg - base + (half * 2) as u64 <= rk.dev.arena.len(),
+        lg >= base && lg - base + row_bytes as u64 <= rk.dev.arena.len(),
         "FN119e: the logits row outside the arena"
     );
     let src = rk
@@ -9880,7 +9953,7 @@ fn front_backup(rk: &mut Rank<'_, '_>, lg: u64) -> anyhow::Result<()> {
     let at = o.lay.raw_off;
     rk.hip.memcpy_d2h_addr(
         o.stg
-            .slice_mut(at, half * 2)
+            .slice_mut(at, row_bytes)
             .context("FN119e: the logits backup")?,
         src,
         &rk.dev.stream,
@@ -10078,11 +10151,18 @@ pub const SEAM_K: usize = 64;
 fn device_top(rk: &mut Rank<'_, '_>, lg: u64, rows: usize) -> anyhow::Result<Vec<u8>> {
     let out = device_top_launch(rk, lg, rows)?;
     let dp = rk.dpick.as_ref().context("the device pick's region")?;
-    d2h_in(&rk.dev, &dp.out, out, rows * SEAM_K * 8)
+    let mut a = d2h_in(&rk.dev, &dp.out, out, rows * SEAM_K * 8)?;
+    if rk.tp == 1 {
+        let out_b = out + (dp.rows_max * SEAM_K * 8) as u64;
+        let b = d2h_in(&rk.dev, &dp.out, out_b, rows * SEAM_K * 8)?;
+        a.extend_from_slice(&b);
+    }
+    Ok(a)
 }
 
 /// FN57 / FN112: [`device_top`]'s launch alone (the region's address returned; the caller reads
-/// `rows x SEAM_K x 8` bytes there after the launch).
+/// `rows x SEAM_K x 8` bytes there after the launch; at TP=1 half B is at fixed offset
+/// `dp.rows_max * SEAM_K * 8`).
 fn device_top_launch(rk: &mut Rank<'_, '_>, lg: u64, rows: usize) -> anyhow::Result<u64> {
     let half = VOCAB as usize / 2;
     let dp = rk.dpick.as_ref().context("the device pick's region")?;
@@ -10092,6 +10172,7 @@ fn device_top_launch(rk: &mut Rank<'_, '_>, lg: u64, rows: usize) -> anyhow::Res
         dp.rows_max
     );
     let out = dp.out.addr().as_u64();
+    let rows_max = dp.rows_max;
     // FN-STACK2: the body (the parent's arguments and grid; the twin runs 1,024 threads a row)
     let (plugin, symbol, block) = if dp.reg {
         (PICK_REG_PLUGIN, PICK_REG_SYMBOL, PICK_REG_BLOCK)
@@ -10111,25 +10192,30 @@ fn device_top_launch(rk: &mut Rank<'_, '_>, lg: u64, rows: usize) -> anyhow::Res
         "{symbol}: the manifest's kernargs are {} B, the launch packs 32",
         decl.kernarg_segment_size
     );
-    let mut args = Vec::with_capacity(32);
-    args.extend_from_slice(&lg.to_le_bytes());
-    args.extend_from_slice(&out.to_le_bytes());
-    for v in [
-        rows as i32,
-        half as i32,
-        half as i32,
-        (rk.rank as usize * half) as i32,
-    ] {
-        args.extend_from_slice(&v.to_le_bytes());
+    let launch_half = |src_ptr: u64, dst_ptr: u64, stride: usize, id_base: usize| -> anyhow::Result<()> {
+        let mut args = Vec::with_capacity(32);
+        args.extend_from_slice(&src_ptr.to_le_bytes());
+        args.extend_from_slice(&dst_ptr.to_le_bytes());
+        for v in [rows as i32, half as i32, stride as i32, id_base as i32] {
+            args.extend_from_slice(&v.to_le_bytes());
+        }
+        rk.hip.launch(
+            func,
+            [rows as u32, 1, 1],
+            [block, 1, 1],
+            0,
+            &rk.dev.stream,
+            &mut args,
+        )?;
+        Ok(())
+    };
+    if rk.tp == 1 {
+        let out_b = out + (rows_max * SEAM_K * 8) as u64;
+        launch_half(lg, out, 2 * half, 0)?;
+        launch_half(lg + (half * 2) as u64, out_b, 2 * half, half)?;
+    } else {
+        launch_half(lg, out, half, rk.rank as usize * half)?;
     }
-    rk.hip.launch(
-        func,
-        [rows as u32, 1, 1],
-        [block, 1, 1],
-        0,
-        &rk.dev.stream,
-        &mut args,
-    )?;
     let dp = rk.dpick.as_mut().context("the device pick's region")?;
     dp.rows += rows as u64;
     Ok(out)
@@ -10164,13 +10250,27 @@ fn ov112_queue(
     };
     let o = rk.ov112.as_mut().context("FN112: the arm")?;
     if let Some(at) = seam_at {
-        let dst = o
-            .stg
-            .slice_mut(lay.seam_off, rows * lay.seam_row)
-            .context("FN112: the seam staging")?;
         let dp = rk.dpick.as_ref().context("the device pick's region")?;
         ensure!(at == dp.out.addr().as_u64(), "FN112: the seam region moved");
+        let half_bytes = rows * SEAM_K * 8;
+        let dst = o
+            .stg
+            .slice_mut(lay.seam_off, half_bytes)
+            .context("FN112: the seam staging")?;
         rk.hip.memcpy_d2h_addr(dst, dp.out.addr(), &rk.dev.stream)?;
+        if rk.tp == 1 {
+            let off_b = lay.rows_max * SEAM_K * 8;
+            let dst_b = o
+                .stg
+                .slice_mut(lay.seam_off + off_b, half_bytes)
+                .context("FN112: the seam B staging")?;
+            let src_b = dp
+                .out
+                .addr()
+                .offset((dp.rows_max * SEAM_K * 8) as u64)
+                .context("FN112: the seam B src")?;
+            rk.hip.memcpy_d2h_addr(dst_b, src_b, &rk.dev.stream)?;
+        }
         o.seam_rows += rows as u64;
     }
     if let Some(m) = log_m {
@@ -10292,24 +10392,36 @@ pub fn pick_selftest_row(p: usize, seed: u64, n: usize) -> Vec<u8> {
 /// row for row (ids and value bits). A difference refuses the boot.
 fn pick_selftest(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
     let half = VOCAB as usize / 2;
+    let row_elems = VOCAB as usize / rk.tp as usize;
     let rows = rk.dpick.as_ref().context("the device pick")?.rows_max;
-    let mut host = Vec::with_capacity(rows * half * 2);
+    let mut host = Vec::with_capacity(rows * row_elems * 2);
     for r in 0..rows {
-        host.extend_from_slice(&pick_selftest_row(r, 57 + r as u64, half));
+        host.extend_from_slice(&pick_selftest_row(r, 57 + r as u64, row_elems));
     }
     let buf = rk.hip.malloc(host.len() as u64)?;
     rk.hip.memcpy_h2d_blocking(&buf, &host, &rk.dev.stream)?;
     let d = device_top(rk, buf.addr().as_u64(), rows)?;
-    let base = rk.rank as usize * half;
     let mut bad = Vec::new();
-    for r in 0..rows {
-        let h = seam_top_k(&host[r * half * 2..(r + 1) * half * 2], SEAM_K);
-        let same = (0..SEAM_K).all(|k| {
+    let check_half = |r: usize, row_slice: &[u8], d_slice: &[u8], base: usize| -> bool {
+        let h = seam_top_k(row_slice, SEAM_K);
+        (0..SEAM_K).all(|k| {
             let at = r * SEAM_K * 8 + k * 8;
-            let id = u32::from_le_bytes(d[at..at + 4].try_into().expect("4")) as usize;
-            let v = u32::from_le_bytes(d[at + 4..at + 8].try_into().expect("4"));
+            let id = u32::from_le_bytes(d_slice[at..at + 4].try_into().expect("4")) as usize;
+            let v = u32::from_le_bytes(d_slice[at + 4..at + 8].try_into().expect("4"));
             h[k].0 + base == id && h[k].1.to_bits() == v
-        });
+        })
+    };
+    for r in 0..rows {
+        let same = if rk.tp == 1 {
+            let r0 = &host[r * row_elems * 2..r * row_elems * 2 + half * 2];
+            let r1 = &host[r * row_elems * 2 + half * 2..(r + 1) * row_elems * 2];
+            let d0 = &d[..rows * SEAM_K * 8];
+            let d1 = &d[rows * SEAM_K * 8..];
+            check_half(r, r0, d0, 0) && check_half(r, r1, d1, half)
+        } else {
+            let base = rk.rank as usize * half;
+            check_half(r, &host[r * half * 2..(r + 1) * half * 2], &d, base)
+        };
         if !same {
             bad.push(r);
         }
@@ -10398,7 +10510,7 @@ pub(super) fn pick2(
     reqs: &[RowReq],
 ) -> anyhow::Result<Vec<RowOut>> {
     let half = VOCAB as usize / 2;
-    let base = rk.rank as usize * half;
+    let row_elems = VOCAB as usize / rk.tp as usize;
     let t0 = Instant::now();
     let row_sha = rk.row_sha;
     let needs_row = |r: usize| pick_needs_row(row_sha, reqs, r);
@@ -10415,19 +10527,25 @@ pub(super) fn pick2(
     } else if pre {
         let o = rk.ov112.as_ref().context("FN112: the arm")?;
         let at = o.lay.seam_off;
-        Some(o.stg.as_slice()[at..at + rows * SEAM_K * 8].to_vec())
+        let half_bytes = rows * SEAM_K * 8;
+        let mut v = o.stg.as_slice()[at..at + half_bytes].to_vec();
+        if rk.tp == 1 {
+            let at_b = at + o.lay.rows_max * SEAM_K * 8;
+            v.extend_from_slice(&o.stg.as_slice()[at_b..at_b + half_bytes]);
+        }
+        Some(v)
     } else {
         Some(device_top(rk, lg, rows)?)
     };
     let raw_own = if read && !pre {
-        d2h_in(&rk.dev, &rk.dev.arena, lg, rows * half * 2)?
+        d2h_in(&rk.dev, &rk.dev.arena, lg, rows * row_elems * 2)?
     } else {
         Vec::new()
     };
     let raw: &[u8] = if read && pre {
         let o = rk.ov112.as_ref().context("FN112: the arm")?;
         let at = o.lay.raw_off;
-        &o.stg.as_slice()[at..at + rows * half * 2]
+        &o.stg.as_slice()[at..at + rows * row_elems * 2]
     } else {
         &raw_own
     };
@@ -10435,15 +10553,23 @@ pub(super) fn pick2(
     let memo = dtop.is_some();
     let checked = std::sync::atomic::AtomicU64::new(0);
     let differ = std::sync::atomic::AtomicU64::new(0);
-    // one row's frame: its seam (id, logit) x SEAM_K, lse, lse at t, [sha], probes
-    let frame = |r: usize, out: &mut Vec<u8>| {
+    let tp = rk.tp;
+    // one row's frame for one vocabulary half (`h_idx ∈ {0, 1}`): its seam (id, logit) x SEAM_K,
+    // lse, lse at t, [sha], probes
+    let frame_half = |r: usize, h_idx: usize, dtop_half: Option<&[u8]>, out: &mut Vec<u8>| {
+        let base = h_idx * half;
         let row: &[u8] = if read {
-            &raw[r * half * 2..(r + 1) * half * 2]
+            let row_off = if tp == 1 {
+                r * row_elems * 2 + h_idx * half * 2
+            } else {
+                r * half * 2
+            };
+            &raw[row_off..row_off + half * 2]
         } else {
             &[]
         };
         let rq = reqs.get(r).cloned().unwrap_or_default();
-        let top: Vec<(usize, f32)> = match dtop.as_deref() {
+        let top: Vec<(usize, f32)> = match dtop_half {
             Some(d) => {
                 let o = r * SEAM_K * 8;
                 let t: Vec<(usize, f32)> = (0..SEAM_K)
@@ -10505,46 +10631,52 @@ pub(super) fn pick2(
             out.extend_from_slice(&x.to_le_bytes());
         }
     };
-    let mut mine: Vec<u8> = Vec::with_capacity(rows * (SEAM_K * 8 + 16));
-    let par = if rk.lev.pick { pick_threads(rows) } else { 1 };
-    if par > 1 {
-        // FN56 (`pick`): contiguous row groups on scoped threads, concatenated in row order (each
-        // row's frame is a function of its row only: the same bytes as the serial loop). FN57
-        // (`--fn-pin auto`): each thread pins itself to the rank's pick CPUs first
-        let per = rows.div_ceil(par);
-        let cpus = rk.pick_cpus.clone();
-        let parts: Vec<Vec<u8>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..rows)
-                .step_by(per)
-                .map(|r0| {
-                    let frame = &frame;
-                    let cpus = cpus.as_deref();
-                    sc.spawn(move || {
-                        if let Some(c) = cpus {
-                            // a refusal leaves the thread where the scheduler put it (counted
-                            // nowhere: the boot already proved the law on this box)
-                            let _ = saber_hip::affinity::pin_current_thread(c);
-                        }
-                        let mut v = Vec::with_capacity(per * (SEAM_K * 8 + 16));
-                        for r in r0..(r0 + per).min(rows) {
-                            frame(r, &mut v);
-                        }
-                        v
+    let build_half = |h_idx: usize, dtop_half: Option<&[u8]>| -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * (SEAM_K * 8 + 16));
+        let par = if rk.lev.pick { pick_threads(rows) } else { 1 };
+        if par > 1 {
+            let per = rows.div_ceil(par);
+            let cpus = rk.pick_cpus.clone();
+            let parts: Vec<Vec<u8>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..rows)
+                    .step_by(per)
+                    .map(|r0| {
+                        let frame_half = &frame_half;
+                        let cpus = cpus.as_deref();
+                        sc.spawn(move || {
+                            if let Some(c) = cpus {
+                                let _ = saber_hip::affinity::pin_current_thread(c);
+                            }
+                            let mut v = Vec::with_capacity(per * (SEAM_K * 8 + 16));
+                            for r in r0..(r0 + per).min(rows) {
+                                frame_half(r, h_idx, dtop_half, &mut v);
+                            }
+                            v
+                        })
                     })
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| h.join().expect("a pick thread panicked"))
-                .collect()
-        });
-        for p in parts {
-            mine.extend_from_slice(&p);
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().expect("a pick thread panicked"))
+                    .collect()
+            });
+            for p in parts {
+                out.extend_from_slice(&p);
+            }
+        } else {
+            for r in 0..rows {
+                frame_half(r, h_idx, dtop_half, &mut out);
+            }
         }
+        out
+    };
+    let dtop_a = dtop.as_deref().map(|d| &d[..rows * SEAM_K * 8]);
+    let mine = build_half(if tp == 1 { 0 } else { rk.rank as usize }, dtop_a);
+    let local_b = if tp == 1 {
+        let dtop_b = dtop.as_deref().map(|d| &d[rows * SEAM_K * 8..]);
+        Some(build_half(1, dtop_b))
     } else {
-        for r in 0..rows {
-            frame(r, &mut mine);
-        }
-    }
+        None
+    };
     if let Some(d) = rk.dpick.as_mut() {
         d.checked += checked.into_inner();
         d.differ += differ.into_inner();
@@ -10555,8 +10687,12 @@ pub(super) fn pick2(
         );
     }
     let t2 = Instant::now();
-    // FN117b (S6): the shared pick line under `--fn-hand s6` (the socket = the control)
-    let theirs = hand_xchg(rk, &mine)?;
+    // FN117b (S6): the shared pick line under `--fn-hand s6` (the socket = the control);
+    // at TP=1 both halves were computed locally (zero exchange).
+    let theirs = match local_b {
+        Some(b) => b,
+        None => hand_xchg(rk, &mine)?,
+    };
     ensure!(
         theirs.len() == mine.len(),
         "the peer's pick frame differs in size"
@@ -12386,7 +12522,11 @@ pub(super) fn mtp_pass(
     }
     let x = em.mtp_pre(&w, emb, hid, u64::from(m))?;
     let outs = {
-        let mut ar: Option<&mut dyn Reduce> = Some(&mut rk.pair);
+        let mut ar: Option<&mut dyn Reduce> = if rk.tp == 2 {
+            Some(&mut rk.pair)
+        } else {
+            None
+        };
         let mut hook = Resident(std::slice::from_ref(&w.lw));
         emit_layer(
             std::slice::from_mut(em),
@@ -12414,7 +12554,7 @@ pub(super) fn mtp_pass(
         + plan::declared_form_qsa(
             em.rules,
             3,
-            2,
+            em.dims.tp,
             m,
             form,
             em.qsa_sparse(&cc),
@@ -12487,7 +12627,11 @@ fn mtp_emit(
     let n0 = em.forward_launches();
     let x = em.mtp_pre(&w, emb, hid, u64::from(m))?;
     let outs = {
-        let mut ar: Option<&mut dyn Reduce> = Some(&mut rk.pair);
+        let mut ar: Option<&mut dyn Reduce> = if rk.tp == 2 {
+            Some(&mut rk.pair)
+        } else {
+            None
+        };
         let mut hook = Resident(std::slice::from_ref(&w.lw));
         emit_layer(
             std::slice::from_mut(em),
@@ -12507,7 +12651,7 @@ fn mtp_emit(
         + plan::declared_form_qsa(
             em.rules,
             3,
-            2,
+            em.dims.tp,
             m,
             saber_model::qwen4_exp::layer_graph::Form::Decode {
                 batch: cc.b,
@@ -12627,21 +12771,24 @@ fn mtp_gather(rk: &mut Rank<'_, '_>, strm: u64, gather: &[(u32, u32)]) -> anyhow
 /// value, the lower id on a tie: `pick2(..)[r].top[0].0` exactly (the seam's total order), for 8
 /// bytes a row across the pair.
 pub(super) fn pick_argmax(rk: &mut Rank<'_, '_>, lg: u64, rows: usize) -> anyhow::Result<Vec<u32>> {
-    let half = VOCAB as usize / 2;
-    let base = rk.rank as usize * half;
+    let row_elems = VOCAB as usize / rk.tp as usize;
+    let base = rk.rank as usize * row_elems;
     let t = Instant::now();
-    let raw = d2h_in(&rk.dev, &rk.dev.arena, lg, rows * half * 2)?;
+    let raw = d2h_in(&rk.dev, &rk.dev.arena, lg, rows * row_elems * 2)?;
     seg(rk, "d2h", t);
     let t = Instant::now();
     let mut mine: Vec<u8> = Vec::with_capacity(rows * 8);
     for r in 0..rows {
-        let (i, v) = row_argmax(&raw[r * half * 2..(r + 1) * half * 2]);
+        let (i, v) = row_argmax(&raw[r * row_elems * 2..(r + 1) * row_elems * 2]);
         mine.extend_from_slice(&((i + base) as u32).to_le_bytes());
         mine.extend_from_slice(&v.to_le_bytes());
     }
     seg(rk, "argmax", t);
+    let Some(peer) = rk.peer.as_ref() else {
+        return Ok((0..rows).map(|r| argmax_at(&mine, r).0).collect());
+    };
     let t = Instant::now();
-    let theirs = rk.peer.exchange().xchg_bytes("fn.pickam", &mine)?;
+    let theirs = peer.exchange().xchg_bytes("fn.pickam", &mine)?;
     seg(rk, "xchg", t);
     ensure!(
         theirs.len() == mine.len(),
@@ -17926,7 +18073,11 @@ fn tower_deferred(
             let r = v.encode(rk.hip, &rk.dev.stream, grids, pixels);
             st.i126.note(v.split - s0, v.group_runs - g0);
             let ok = u8::from(r.is_ok());
-            let peer_ok = rk.peer.exchange().xchg_bytes("fn.pix.ok", &[ok])?;
+            let peer_ok = if let Some(peer) = rk.peer.as_ref() {
+                peer.exchange().xchg_bytes("fn.pix.ok", &[ok])?
+            } else {
+                vec![ok]
+            };
             match (r, peer_ok.first().copied()) {
                 (Ok(_), Some(1)) => {}
                 (Err(e), _) => {
@@ -18184,7 +18335,11 @@ fn apply(
             } else {
                 Vec::new()
             };
-            let theirs = rk.peer.exchange().xchg_bytes("fn.pix", &mine)?;
+            let theirs = if let Some(peer) = rk.peer.as_ref() {
+                peer.exchange().xchg_bytes("fn.pix", &mine)?
+            } else {
+                Vec::new()
+            };
             let px = if rk.rank == 0 { mine } else { theirs };
             let pixels: Vec<f32> = px
                 .chunks_exact(4)
@@ -18197,7 +18352,11 @@ fn apply(
                 // never loads for it); the request is refused HERE where the run would refuse
                 let r = super::vision::tower_precheck(grids, pixels.len(), f.vision_patches());
                 let ok = u8::from(r.is_ok());
-                let peer_ok = rk.peer.exchange().xchg_bytes("fn.pix.ok", &[ok])?;
+                let peer_ok = if let Some(peer) = rk.peer.as_ref() {
+                    peer.exchange().xchg_bytes("fn.pix.ok", &[ok])?
+                } else {
+                    vec![ok]
+                };
                 st.enc = match (r, peer_ok.first().copied()) {
                     (Ok(()), Some(1)) => {
                         st.tickets += 1;
@@ -18219,7 +18378,11 @@ fn apply(
             st.i126.note(v.split - s0, v.group_runs - g0);
             // the pair agrees on the answer (one rank's refusal is both ranks')
             let ok = u8::from(r.is_ok());
-            let peer_ok = rk.peer.exchange().xchg_bytes("fn.pix.ok", &[ok])?;
+            let peer_ok = if let Some(peer) = rk.peer.as_ref() {
+                peer.exchange().xchg_bytes("fn.pix.ok", &[ok])?
+            } else {
+                vec![ok]
+            };
             st.enc = match (r, peer_ok.first().copied()) {
                 (Ok(_), Some(1)) => Ok(v.epoch),
                 (Err(e), _) => Err(format!("{e:#}")),
@@ -19543,7 +19706,7 @@ fn apply(
         }
         Cmd::Dense { rows, stage } => {
             st.f75.dense += 1;
-            let half = VOCAB as usize / 2;
+            let row_elems = VOCAB as usize / rk.tp as usize;
             let raw = if *stage {
                 // FN119 (`ahead`): the walk's refused rows the device backed up into FN112's
                 // staging (the round ahead reused the arena): the walk's copy landed first
@@ -19570,26 +19733,38 @@ fn apply(
                 }
                 let o = rk.ov112.as_ref().context("FN112's staging")?;
                 let at = o.lay.raw_off;
-                o.stg.as_slice()[at..at + st.last_rows * half * 2].to_vec()
+                o.stg.as_slice()[at..at + st.last_rows * row_elems * 2].to_vec()
             } else if let Some(ev) = rk.lg_backup.as_ref().filter(|_| st.last_rows == 1) {
                 // FN119e: the front reused the arena after the chunk's pick: its backup
                 rk.hip.sync_event(ev)?;
                 let o = rk.ov112.as_ref().context("FN112's staging")?;
                 let at = o.lay.raw_off;
-                o.stg.as_slice()[at..at + half * 2].to_vec()
+                o.stg.as_slice()[at..at + row_elems * 2].to_vec()
             } else {
-                d2h_in(&rk.dev, &rk.dev.arena, st.last_lg, st.last_rows * half * 2)?
+                d2h_in(&rk.dev, &rk.dev.arena, st.last_lg, st.last_rows * row_elems * 2)?
             };
-            let mut mine = Vec::with_capacity(rows.len() * half * 2);
+            let mut mine = Vec::with_capacity(rows.len() * row_elems * 2);
             for &r in rows {
                 let r = r as usize;
-                mine.extend_from_slice(&raw[r * half * 2..(r + 1) * half * 2]);
+                mine.extend_from_slice(&raw[r * row_elems * 2..(r + 1) * row_elems * 2]);
             }
-            let theirs = rk.peer.exchange().xchg_bytes("fn.dense", &mine)?;
+            if rk.tp == 1 {
+                let mut out = Vec::with_capacity(rows.len());
+                for i in 0..rows.len() {
+                    out.push(bf16_to_f32(&mine[i * row_elems * 2..(i + 1) * row_elems * 2]));
+                }
+                return Ok((Vec::new(), out));
+            }
+            let theirs = rk
+                .peer
+                .as_ref()
+                .context("TP=2 peer")?
+                .exchange()
+                .xchg_bytes("fn.dense", &mine)?;
             let mut out = Vec::new();
             for i in 0..rows.len() {
-                let a = bf16_to_f32(&mine[i * half * 2..(i + 1) * half * 2]);
-                let b = bf16_to_f32(&theirs[i * half * 2..(i + 1) * half * 2]);
+                let a = bf16_to_f32(&mine[i * row_elems * 2..(i + 1) * row_elems * 2]);
+                let b = bf16_to_f32(&theirs[i * row_elems * 2..(i + 1) * row_elems * 2]);
                 out.push(if rk.rank == 0 {
                     a.into_iter().chain(b).collect()
                 } else {
@@ -19702,8 +19877,11 @@ where
         // GPU FineGrained P2P already delivered identical `ptoks` to both ranks (zero socket RTT).
         return Ok((mine.chunks(k).map(<[u32]>::to_vec).collect(), tree_plan));
     }
+    let Some(peer) = rk.peer.as_ref() else {
+        return Ok((mine.chunks(k).map(<[u32]>::to_vec).collect(), tree_plan));
+    };
     let b: Vec<u8> = mine.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let theirs = rk.peer.exchange().xchg_bytes("qw4dfp.b1.drafts", &b)?;
+    let theirs = peer.exchange().xchg_bytes("qw4dfp.b1.drafts", &b)?;
     let ids: Vec<u32> = if rk.rank == 0 {
         mine
     } else {
@@ -20582,21 +20760,28 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, recs: &PackRecs, f: &FnFlags) -> anyhow::R
         );
         return Ok(());
     }
-    let mb = rk.pair.mb;
-    let woff = super::dstep::win_off(mb);
-    ensure!(
-        woff + super::dstep::WIN_BYTES <= mb,
-        "FN119: the window ({woff} + {} B) past the AR mailbox slot ({mb} B)",
-        super::dstep::WIN_BYTES
-    );
+    let woff = if rk.tp == 2 {
+        let mb = rk.pair.mb;
+        let w = super::dstep::win_off(mb);
+        ensure!(
+            w + super::dstep::WIN_BYTES <= mb,
+            "FN119: the window ({w} + {} B) past the AR mailbox slot ({mb} B)",
+            super::dstep::WIN_BYTES
+        );
+        w
+    } else {
+        0
+    };
     if df2_mode {
-        let wk = ahead_walk_kernel(true)?;
+        let wk = ahead_walk_kernel_tp(true, rk.tp)?;
         rk.table
             .get(wk.plugin, wk.symbol)
             .with_context(|| format!("{}::{} not loaded", wk.plugin, wk.symbol))?;
-        rk.table
-            .get(AHEAD_PLUGIN, "fn119a_push")
-            .with_context(|| format!("{AHEAD_PLUGIN}::fn119a_push not loaded"))?;
+        if rk.tp == 2 {
+            rk.table
+                .get(AHEAD_PLUGIN, "fn119a_push")
+                .with_context(|| format!("{AHEAD_PLUGIN}::fn119a_push not loaded"))?;
+        }
         let ctr = rk.hip.malloc(256)?;
         let dev = rk.hip.malloc(AheadRt::END as u64)?;
         rk.hip.memset(&ctr, 0, &rk.dev.stream)?;
@@ -20783,13 +20968,21 @@ fn ahead_launch(
 
 /// QW4-WP6e / Wave 2B: FN119a's walk at `exec::WMAX` (5 for MTP, 8 for pure DFlash2).
 fn ahead_walk_kernel(df2_mode: bool) -> anyhow::Result<super::dstep::WalkKernel> {
+    ahead_walk_kernel_tp(df2_mode, 2)
+}
+
+fn ahead_walk_kernel_tp(df2_mode: bool, tp: u32) -> anyhow::Result<super::dstep::WalkKernel> {
     let w = if df2_mode {
         8
     } else {
         crate::flashnext::exec::WMAX
     };
     let want_sq = if df2_mode { 16 } else { 8 };
-    let wk = super::dstep::walk_kernel(super::dstep::AHEAD_PLUGIN, "fn119a_walk", w)?;
+    let wk = if tp == 1 && df2_mode {
+        super::dstep::walk_kernel(super::dstep::DSTEP_PLUGIN, super::dstep::DRAW_SYMBOL, w)?
+    } else {
+        super::dstep::walk_kernel(super::dstep::AHEAD_PLUGIN, "fn119a_walk", w)?
+    };
     ensure!(
         wk.sq_words == want_sq,
         "FN119a: {}::{} takes {}-word sequence blocks; expected {want_sq}",
@@ -20826,18 +21019,11 @@ fn df2_ahead_issue(
         ah.blocks.len(),
         drafts.len()
     );
-    let seam = rk
-        .dpick
-        .as_ref()
-        .context("the device pick")?
-        .out
-        .addr()
-        .as_u64();
-    let woff = super::dstep::win_off(rk.pair.mb);
-    let r = rk.rank as usize;
-    let win_own = rk.pair.st[r].scratch + woff;
-    let win_peer = rk.pair.st[1 - r].scratch + woff;
-    let wk = ahead_walk_kernel(true)?;
+    let (seam, dp_rows_max) = {
+        let dp = rk.dpick.as_ref().context("the device pick")?;
+        (dp.out.addr().as_u64(), dp.rows_max)
+    };
+    let wk = ahead_walk_kernel_tp(true, rk.tp)?;
     {
         let a = rk.ahead.as_mut().context("FN119: the ahead")?;
         a.c.issued += 1;
@@ -20882,23 +21068,40 @@ fn df2_ahead_issue(
         base + AheadRt::OUT as u64,
         base + AheadRt::ROWOUT as u64,
     );
-    ahead_launch(
-        rk,
-        "fn119a_push",
-        [1, 1, 1],
-        256,
-        &[seam, win_peer, ctr],
-        &[super::dstep::push_rows(n, wu) as i32, AHEAD_ROWS as i32],
-    )?;
-    ahead_launch_in(
-        rk,
-        wk.plugin,
-        wk.symbol,
-        [n as u32, 1, 1],
-        32 * wk.waves,
-        &[seam, win_own, ctr, rp, sq, out, rowout],
-        &[n as i32, AHEAD_ROWS as i32],
-    )?;
+    if rk.tp == 1 {
+        let seam_b = seam + (dp_rows_max * SEAM_K * 8) as u64;
+        ahead_launch_in(
+            rk,
+            wk.plugin,
+            wk.symbol,
+            [n as u32, 1, 1],
+            32 * wk.waves,
+            &[seam, seam_b, rp, sq, out, rowout],
+            &[n as i32],
+        )?;
+    } else {
+        let woff = super::dstep::win_off(rk.pair.mb);
+        let r = rk.rank as usize;
+        let win_own = rk.pair.st[r].scratch + woff;
+        let win_peer = rk.pair.st[1 - r].scratch + woff;
+        ahead_launch(
+            rk,
+            "fn119a_push",
+            [1, 1, 1],
+            256,
+            &[seam, win_peer, ctr],
+            &[super::dstep::push_rows(n, wu) as i32, AHEAD_ROWS as i32],
+        )?;
+        ahead_launch_in(
+            rk,
+            wk.plugin,
+            wk.symbol,
+            [n as u32, 1, 1],
+            32 * wk.waves,
+            &[seam, win_own, ctr, rp, sq, out, rowout],
+            &[n as i32, AHEAD_ROWS as i32],
+        )?;
+    }
     {
         let a = rk.ahead.as_ref().context("FN119: the ahead")?;
         let d = rk.df2.as_ref().context("Wave 2B: no df2")?;
@@ -21770,8 +21973,10 @@ fn cstop_read(rk: &mut Rank<'_, '_>, j: u32, k: u32) -> anyhow::Result<f32> {
     };
     let tw = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    let theirs = rk
-        .peer
+    let Some(peer) = rk.peer.as_ref() else {
+        anyhow::bail!("FN182: cstop requires TP=2");
+    };
+    let theirs = peer
         .exchange()
         .xchg_bytes("fn182.conf", &super::cstop::frame(mine))?;
     let theirs = super::cstop::unframe(&theirs)?;
@@ -23574,11 +23779,11 @@ fn serve_rank(
         // LR-B: decode steps between two prefill chunks (0 = off)
         f.fn_prefill_yield.unwrap_or(0),
         // LR-G: lazy KV growth's headroom (0 = off; only under admission by reservation)
-        f.kv_geom(rk.max_ctx)
+        f.kv_geom_tp(rk.max_ctx, rk.tp)
             .filter(|g| g.admit && g.lazy)
             .map_or(0, |_| f.kv_lazy()),
         // FN51: + admission by reservation (the RAM slab's active tokens)
-        f.kv_geom(rk.max_ctx)
+        f.kv_geom_tp(rk.max_ctx, rk.tp)
             .filter(|g| g.ssd_bytes > 0 || g.admit)
             .map(|g| g.active_tokens()),
         // FN55b: image parts when the tower is resident
@@ -23904,11 +24109,14 @@ fn kv_pages_lines(rk: &Rank<'_, '_>) -> anyhow::Result<()> {
                 continue;
             };
             // FN68d: the MTP layer's pages at its own dtype
-            let bb = super::kvwire::page_bytes(if l == geo_layers() as usize {
-                rk.pools.kv_mtp_dt
-            } else {
-                rk.pools.kv_dt
-            }) as usize;
+            let bb = super::kvwire::page_bytes_nkv(
+                if l == geo_layers() as usize {
+                    rk.pools.kv_mtp_dt
+                } else {
+                    rk.pools.kv_dt
+                },
+                (super::boot_geom().attn_kv_heads / rk.tp).max(1),
+            ) as usize;
             let (fin, bytes) = if let Some(k) = rk.pools.kvt.as_ref() {
                 let k = k.borrow();
                 let f = k.tier.len(slot) / 16;
@@ -24318,8 +24526,16 @@ fn hand_s2_keep(
 /// Send a command frame from rank 0 to rank 1 over the shared `cmd_line` (fallback to TCP if
 /// `cmd_line` is disabled or the payload exceeds its slot capacity).
 fn cmd_send(rk: &mut Rank<'_, '_>, bytes: &[u8]) -> anyhow::Result<()> {
+    if rk.peer.is_none() {
+        return Ok(());
+    }
     let Some(line) = rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()) else {
-        let _ = rk.peer.exchange().xchg_bytes("fn.cmd", bytes)?;
+        let _ = rk
+            .peer
+            .as_ref()
+            .context("TP=2 peer")?
+            .exchange()
+            .xchg_bytes("fn.cmd", bytes)?;
         return Ok(());
     };
     if !bytes.is_empty() && bytes.len() <= line.cap() {
@@ -24331,7 +24547,12 @@ fn cmd_send(rk: &mut Rank<'_, '_>, bytes: &[u8]) -> anyhow::Result<()> {
         let _ = line
             .exchange_var(&[], false)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let _ = rk.peer.exchange().xchg_bytes("fn.cmd", bytes)?;
+        let _ = rk
+            .peer
+            .as_ref()
+            .context("TP=2 peer")?
+            .exchange()
+            .xchg_bytes("fn.cmd", bytes)?;
         Ok(())
     }
 }
@@ -24340,13 +24561,23 @@ fn cmd_send(rk: &mut Rank<'_, '_>, bytes: &[u8]) -> anyhow::Result<()> {
 /// empty sentinel or when `cmd_line` is disabled).
 fn cmd_recv(rk: &mut Rank<'_, '_>) -> anyhow::Result<Vec<u8>> {
     let Some(line) = rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()) else {
-        return Ok(rk.peer.exchange().xchg_bytes("fn.cmd", &[])?);
+        return Ok(rk
+            .peer
+            .as_ref()
+            .context("TP=2 peer")?
+            .exchange()
+            .xchg_bytes("fn.cmd", &[])?);
     };
     let b = line
         .exchange_var(&[], true)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     if b.is_empty() {
-        Ok(rk.peer.exchange().xchg_bytes("fn.cmd", &[])?)
+        Ok(rk
+            .peer
+            .as_ref()
+            .context("TP=2 peer")?
+            .exchange()
+            .xchg_bytes("fn.cmd", &[])?)
     } else {
         Ok(b)
     }
@@ -24358,12 +24589,22 @@ fn cmd_recv(rk: &mut Rank<'_, '_>) -> anyhow::Result<Vec<u8>> {
 fn hand_xchg(rk: &mut Rank<'_, '_>, mine: &[u8]) -> anyhow::Result<Vec<u8>> {
     let rank = rk.rank;
     let Some(h) = rk.hand.as_mut().filter(|h| h.line.is_some()) else {
-        return Ok(rk.peer.exchange().xchg_bytes("fn.pick2", mine)?);
+        return Ok(rk
+            .peer
+            .as_ref()
+            .context("TP=2 peer")?
+            .exchange()
+            .xchg_bytes("fn.pick2", mine)?);
     };
     let line = h.line.as_ref().context("FN117b S6: the line")?;
     if mine.len() > line.cap() {
         h.s6_wide += 1;
-        return Ok(rk.peer.exchange().xchg_bytes("fn.pick2", mine)?);
+        return Ok(rk
+            .peer
+            .as_ref()
+            .context("TP=2 peer")?
+            .exchange()
+            .xchg_bytes("fn.pick2", mine)?);
     }
     let seq = line.seq() + 1;
     let sk = h.skew(rank, seq);
@@ -24380,7 +24621,12 @@ fn hand_xchg(rk: &mut Rank<'_, '_>, mine: &[u8]) -> anyhow::Result<Vec<u8>> {
     h.s6_calls += 1;
     h.s6_ms += t.elapsed().as_secs_f64() * 1e3;
     if h.hand.check {
-        let s = rk.peer.exchange().xchg_bytes("fn.pick2", mine)?;
+        let s = rk
+            .peer
+            .as_ref()
+            .context("TP=2 peer")?
+            .exchange()
+            .xchg_bytes("fn.pick2", mine)?;
         ensure!(
             s == theirs,
             "FN117b S6: call {seq}: the line's pick frame differs from the socket's"
@@ -24507,7 +24753,10 @@ fn mirror_check(rk: &Rank<'_, '_>, at: &str) -> anyhow::Result<()> {
         n[2],
         rk.tier.tier.steps()
     );
-    rk.peer.agree("fn80b2.placement", d).map_err(|e| {
+    let Some(peer) = rk.peer.as_ref() else {
+        return Ok(());
+    };
+    peer.agree("fn80b2.placement", d).map_err(|e| {
         anyhow::anyhow!(
             "FATAL rank {}: the mirrored expert placement DIVERGED between the ranks at {at}              (--fn-experts tp2, FN80b-2): {e}",
             rk.rank

@@ -592,12 +592,25 @@ impl XtierFile {
         hidden: u32,
         inter_full: u32,
     ) -> Result<XtierFile, XtierError> {
+        Self::open_fitq_tp(fitq, rank, 2, layers, experts, hidden, inter_full)
+    }
+
+    /// Open a native FITQ container directly as a `tp ∈ {1, 2}` `TqdMix` (tag-5) expert tier.
+    pub fn open_fitq_tp(
+        fitq: Arc<crate::fitq::FitqFile>,
+        rank: u32,
+        tp: u32,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
         let p = fitq.path().display().to_string();
         let file = File::open(fitq.path()).map_err(|source| XtierError::Io {
             path: p.clone(),
             source,
         })?;
-        let ih = inter_full / 2;
+        let ih = inter_full / tp;
         let (sub, payload, stride) = record_layout_tqdmix(u64::from(hidden), u64::from(ih));
         let records = u64::from(layers) * u64::from(experts);
         let table_bytes = records * 32;
@@ -618,7 +631,7 @@ impl XtierFile {
             file_bytes: data_off + records * stride,
             table_sha256: [0u8; 32],
             plan_sha256: [0u8; 32],
-            split_parts: 2,
+            split_parts: tp,
             split_index: rank,
             format: XtierFormat::TqdMix,
         };
@@ -750,10 +763,11 @@ impl XtierFile {
             let layer = (i / u64::from(h.experts)) as u32;
             let expert = (i % u64::from(h.experts)) as u32;
             return fq
-                .gather_tqdmix_half_into(
+                .gather_tqdmix_shard_into(
                     layer,
                     expert,
                     h.split_index,
+                    h.split_parts.max(1),
                     h.hidden,
                     self.fitq_inter_full,
                     dst,
