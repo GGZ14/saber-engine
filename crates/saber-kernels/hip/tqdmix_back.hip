@@ -807,15 +807,19 @@ __device__ __forceinline__ int q8c(float v, float s) {
 __device__ __forceinline__ void epi_l(const v8i& acc, int nt, int h, int rr, int xrow, const float* __restrict__ sx,
                                     const int* __restrict__ sa, const _Float16* __restrict__ srow, float* __restrict__ L, const float ku_, const long long c256_) {
   const float s = sx[xrow];
-  const long long z = (long long)c256_ * (long long)sa[xrow];
+  const u32 zu = (u32)((int)c256_ * sa[xrow]);
+  const uint4 sr_pk = *reinterpret_cast<const uint4*>(srow + 16 * nt + 8 * h);
+  const u32 sr_w[4] = {sr_pk.x, sr_pk.y, sr_pk.z, sr_pk.w};
 #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    const int n = 16 * nt + 8 * h + i;
-    float v = (float)(256ll * (long long)acc[i] - z);
-    v = v * s;
-    v = v * ku_;
-    v = v * (float)srow[n];
-    L[rr * 128 + (n & 127)] = bf16f(bf16_rne(v));
+  for (int i = 0; i < 4; i++) {
+    union { u32 u; _Float16 h[2]; } sh = {sr_w[i]};
+    const int n0 = 16 * nt + 8 * h + 2 * i;
+    float v0 = (float)(int)(((u32)acc[2 * i] << 8) - zu);
+    v0 = v0 * s; v0 = v0 * ku_; v0 = v0 * (float)sh.h[0];
+    L[rr * 128 + (n0 & 127)] = bf16f(bf16_rne(v0));
+    float v1 = (float)(int)(((u32)acc[2 * i + 1] << 8) - zu);
+    v1 = v1 * s; v1 = v1 * ku_; v1 = v1 * (float)sh.h[1];
+    L[rr * 128 + ((n0 + 1) & 127)] = bf16f(bf16_rne(v1));
   }
 }
 
@@ -1450,16 +1454,19 @@ static __device__ __forceinline__ void t4i_epi_l(const v8i& acc, const int nt, c
                                                  float* __restrict__ L, const float ku_, const long long c256_) {
 #pragma clang fp contract(off)
   const float s = sx[xrow];
-  const long long z = (long long)c256_ * (long long)sa[xrow];
+  const u32 zu = (u32)((int)c256_ * sa[xrow]);
+  const uint4 sr_pk = *reinterpret_cast<const uint4*>(srow + 16 * nt + 8 * h);
+  const u32 sr_w[4] = {sr_pk.x, sr_pk.y, sr_pk.z, sr_pk.w};
   float o[8];
 #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    const int n = 16 * nt + 8 * h + i;
-    float v = (float)(256ll * (long long)acc[i] - z);
-    v = v * s;
-    v = v * ku_;
-    v = v * (float)srow[n];
-    o[i] = bf16f(bf16_rne(v));
+  for (int i = 0; i < 4; i++) {
+    union { u32 u; _Float16 h[2]; } sh = {sr_w[i]};
+    float v0 = (float)(int)(((u32)acc[2 * i] << 8) - zu);
+    v0 = v0 * s; v0 = v0 * ku_; v0 = v0 * (float)sh.h[0];
+    o[2 * i] = bf16f(bf16_rne(v0));
+    float v1 = (float)(int)(((u32)acc[2 * i + 1] << 8) - zu);
+    v1 = v1 * s; v1 = v1 * ku_; v1 = v1 * (float)sh.h[1];
+    o[2 * i + 1] = bf16f(bf16_rne(v1));
   }
   float4* d = reinterpret_cast<float4*>(L + rr * T4I_LS + ((16 * nt + 8 * h) & 127));
   d[0] = make_float4(o[0], o[1], o[2], o[3]);

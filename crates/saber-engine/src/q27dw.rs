@@ -88,7 +88,7 @@ pub struct Q27DwCounters {
 pub struct Q27Dw {
     wire: RefCell<DmaWire>,
     packs: [DevicePtr; 2],
-    _peer: [ImportedPtr; 2],
+    _peer: Option<[ImportedPtr; 2]>,
     forms: RefCell<BTreeMap<(i64, i64), Dw6Form>>,
     /// The counters.
     pub counts: Q27DwCounters,
@@ -154,24 +154,37 @@ impl Q27Dw {
             hip.malloc(pack_bytes).map_err(dev("a pack"))?,
             hip.malloc(pack_bytes).map_err(dev("a pack"))?,
         ];
-        let mut imported = Vec::new();
-        for (name, ptr) in [
-            ("q27dw.send", wire.send_window()),
-            ("q27dw.words", wire.word_block()),
-        ] {
-            let h = hip.ipc_export(ptr).map_err(dev("an IPC export"))?;
-            let theirs = peer
-                .swap_handle(name, h)
-                .map_err(|e| ForwardError::Peer(format!("q27dw: the `{name}` handle: {e}")))?;
-            imported.push(hip.ipc_open(theirs).map_err(dev("an IPC import"))?);
-        }
-        let words = imported.pop().expect("two imports");
-        let send = imported.pop().expect("two imports");
-        wire.connect(send.addr().as_u64(), words.addr().as_u64());
+        let (peer_handles, send_addr, words_addr) = if peer.is_in_process() {
+            let send = peer
+                .swap_addr("q27dw.send.addr", wire.send_window().addr().as_u64())
+                .map_err(|e| ForwardError::Peer(format!("q27dw: the send addr: {e}")))?;
+            let words = peer
+                .swap_addr("q27dw.words.addr", wire.word_block().addr().as_u64())
+                .map_err(|e| ForwardError::Peer(format!("q27dw: the words addr: {e}")))?;
+            (None, send, words)
+        } else {
+            let mut imported = Vec::new();
+            for (name, ptr) in [
+                ("q27dw.send", wire.send_window()),
+                ("q27dw.words", wire.word_block()),
+            ] {
+                let h = hip.ipc_export(ptr).map_err(dev("an IPC export"))?;
+                let theirs = peer
+                    .swap_handle(name, h)
+                    .map_err(|e| ForwardError::Peer(format!("q27dw: the `{name}` handle: {e}")))?;
+                imported.push(hip.ipc_open(theirs).map_err(dev("an IPC import"))?);
+            }
+            let words = imported.pop().expect("two imports");
+            let send = imported.pop().expect("two imports");
+            let sa = send.addr().as_u64();
+            let wa = words.addr().as_u64();
+            (Some([send, words]), sa, wa)
+        };
+        wire.connect(send_addr, words_addr);
         Ok(Self {
             wire: RefCell::new(wire),
             packs,
-            _peer: [send, words],
+            _peer: peer_handles,
             forms: RefCell::new(BTreeMap::new()),
             counts: Q27DwCounters::default(),
             probe,

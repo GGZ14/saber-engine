@@ -4,7 +4,9 @@
 
 use anyhow::Context;
 use saber_exec::loader::FunctionTable;
-use saber_hip::{DeviceAddr, DevicePtr, Event, EventFlags, HipThread, MallocFlags, Stream, StreamFlags};
+use saber_hip::{
+    DeviceAddr, DevicePtr, Event, EventFlags, HipThread, Job, MallocFlags, Stream, StreamFlags,
+};
 use saber_model::qwen4_exp::layer_graph::Group;
 
 use super::exec::{geo_h, geo_w, Emitter, FarChan, H512Chan, HcPre, Reduce, RpChan, SdmaPend, EPS};
@@ -234,9 +236,11 @@ pub fn h512_scratch_off(mb: u64) -> u64 {
 /// ll `[448,480)`, far `[448,468)`/`[480,486)`).
 /// - `ar_flags[352..360]`: per-slice `ready[0..8]` written by peer's `ar_stream` after SDMA push.
 /// - `ar_flags[360..368]`: per-slice `ack[0..8]` written by consumer's last WG after `unpack_add`.
+/// - `ar_flags[368..376]`: local per-slice `pack_done[0..8]` CP words (`StreamWriteValue32`/`WaitValueGte`).
+/// - `ar_flags[376]`: local `push_done` CP word (`ar_stream` -> `stream`, replaces `ev_push_done`).
 /// - `ar_seq[352..360]`: per-slice `arr_cnt[0..8]` local WG arrival counter for `unpack_add`.
 pub const SDMA_FLAG0: u64 = 352;
-/// QW4-W10c: max SDMA pipeline slices per prefill AllReduce (`ev_pack[0..8]`).
+/// QW4-W10c: max SDMA pipeline slices per prefill AllReduce (`pack_done[0..8]`).
 pub const SDMA_MAX_SLICES: u64 = 8;
 /// QW4-W10c: choose SDMA pipeline slice count for `m` rows (default 2: optimal balance of
 /// zero-CU SDMA overlap vs fn179/p4s wave occupancy and wdown/wup reuse; overridable via
@@ -446,24 +450,20 @@ impl Reduce for ArPair {
             for em in ems.iter_mut() {
                 let r = em.dims.rank as usize;
                 let s = self.st[r];
-                em.push_aux(RecAux::WaitEv {
+                em.push_aux(RecAux::WaitValGte {
                     on_ar: false,
-                    idx: 255,
+                    word: s.flags + (SDMA_FLAG0 + 24) * 4,
+                    value: self.sdma_seq,
                 });
                 for &(pseq, pslices) in &self.sdma_slot_active {
                     if pseq > 0 {
-                        em.run_pub(
-                            "qw4_ar_sdma_wait_ack_all",
-                            [1, 1, 1],
-                            64,
-                            vec![
-                                Arg::P(s.flags + (SDMA_FLAG0 + 8) * 4),
-                                Arg::I(pslices as i32),
-                                Arg::I(pseq as i32),
-                            ],
-                            Group::Ar,
-                        )?;
-                        em.sdma_added += 1;
+                        for pk in 0..u64::from(pslices) {
+                            em.push_aux(RecAux::WaitValGte {
+                                on_ar: false,
+                                word: s.flags + (SDMA_FLAG0 + 8 + pk) * 4,
+                                value: pseq,
+                            });
+                        }
                     }
                 }
             }
@@ -891,9 +891,10 @@ impl Reduce for ArPair {
             };
             // Ensure our own ar_stream finished reading s.loc from the previous SDMA AR before pack overwrites it.
             if seq > 1 {
-                em.push_aux(RecAux::WaitEv {
+                em.push_aux(RecAux::WaitValGte {
                     on_ar: false,
-                    idx: 255,
+                    word: s.flags + (SDMA_FLAG0 + 24) * 4,
+                    value: seq - 1,
                 });
             }
             for k in 0..k_slices {
@@ -919,26 +920,25 @@ impl Reduce for ArPair {
                     ],
                     Group::Ar,
                 )?;
-                em.push_aux(RecAux::RecordEv {
+                let pack_word = s.flags + (SDMA_FLAG0 + 16 + k) * 4;
+                em.push_aux(RecAux::WriteVal32 {
                     on_ar: false,
-                    idx: k as u8,
+                    word: pack_word,
+                    value: seq,
                 });
-                em.push_aux(RecAux::WaitEv {
+                em.push_aux(RecAux::WaitValGte {
                     on_ar: true,
-                    idx: k as u8,
+                    word: pack_word,
+                    value: seq,
                 });
                 if k == 0 && prev_seq > 0 {
-                    em.run_pub_ar(
-                        "qw4_ar_sdma_wait_ack_all",
-                        [1, 1, 1],
-                        64,
-                        vec![
-                            Arg::P(s.flags + (SDMA_FLAG0 + 8) * 4),
-                            Arg::I(prev_slices as i32),
-                            Arg::I(prev_seq as i32),
-                        ],
-                        Group::Ar,
-                    )?;
+                    for pk in 0..u64::from(prev_slices) {
+                        em.push_aux(RecAux::WaitValGte {
+                            on_ar: true,
+                            word: s.flags + (SDMA_FLAG0 + 8 + pk) * 4,
+                            value: prev_seq,
+                        });
+                    }
                 }
                 em.push_aux(RecAux::SdmaCopy {
                     dst: dst_k,
@@ -956,11 +956,12 @@ impl Reduce for ArPair {
                     Group::Ar,
                 )?;
             }
-            em.push_aux(RecAux::RecordEv {
+            em.push_aux(RecAux::WriteVal32 {
                 on_ar: true,
-                idx: 255,
+                word: s.flags + (SDMA_FLAG0 + 24) * 4,
+                value: seq,
             });
-            em.sdma_added += 2 * k_slices as i32 + if prev_seq > 0 { 1 } else { 0 } - 1;
+            em.sdma_added += 2 * k_slices as i32 - 1;
             pends.push(SdmaPend {
                 seq,
                 slices: k_slices as u32,
@@ -1009,12 +1010,8 @@ pub struct RankDev<'h> {
     pub hip: &'h HipThread,
     pub rank: u32,
     pub stream: Stream,
-    /// QW4-W10c: dedicated non-blocking stream for zero-CU hardware SDMA P2P copies + signals.
+    /// Dedicated hardware-queue stream for zero-CU hardware SDMA P2P copies + signals (`create_stream_own_queue`).
     pub ar_stream: Stream,
-    /// QW4-W10c: per-slice events (`ev_pack[0..8]`) handing off `pack` on `stream` -> SDMA on `ar_stream`.
-    pub ev_pack: Vec<Event>,
-    /// QW4-W10c: completion event recorded on `ar_stream` after slice `K-1` SDMA copy finishes reading `s.loc`.
-    pub ev_push_done: Event,
     /// The arena (shared: FN42b's borrow lends its wide tail to the expert tier's copy queue).
     pub arena: std::rc::Rc<DevicePtr>,
     /// Pre-allocated per-step timing events (`ev.0`, `ev.1`) so `decode_step_with` avoids
@@ -1073,12 +1070,12 @@ impl<'h> RankDev<'h> {
         cs_bytes: &[u8],
     ) -> anyhow::Result<RankDev<'h>> {
         let stream = hip.create_stream(StreamFlags::NonBlocking)?;
-        let ar_stream = hip.create_stream(StreamFlags::NonBlocking)?;
-        let mut ev_pack = Vec::with_capacity(SDMA_MAX_SLICES as usize);
-        for _ in 0..SDMA_MAX_SLICES {
-            ev_pack.push(hip.create_event(EventFlags::DisableTiming)?);
-        }
-        let ev_push_done = hip.create_event(EventFlags::DisableTiming)?;
+        let dev_id = hip.current_device()?;
+        let cus = hip.device_attribute(
+            dev_id,
+            saber_hip::DeviceAttribute::MultiprocessorCount.id(),
+        )?;
+        let ar_stream = hip.create_stream_own_queue(u32::try_from(cus.max(1)).unwrap_or(1))?;
         let step_ev = (
             hip.create_event(EventFlags::Default)?,
             hip.create_event(EventFlags::Default)?,
@@ -1094,8 +1091,6 @@ impl<'h> RankDev<'h> {
             rank,
             stream,
             ar_stream,
-            ev_pack,
-            ev_push_done,
             step_ev,
             step_pin,
             arena,
@@ -1241,8 +1236,109 @@ impl<'h> RankDev<'h> {
     /// Launch everything emitted since the last flush: the seeds, then the launches, in order.
     pub fn exec(&mut self, table: &FunctionTable<'_>, em: &mut Emitter<'_>) -> anyhow::Result<()> {
         let base = self.base();
+        let recs = std::mem::take(&mut em.recs);
+        let seeds = em.arena.drain_seeds();
+        if !self.dry && !self.op_timing {
+            let mut jobs: Vec<Job<'_>> = Vec::with_capacity(1 + seeds.len() + recs.len());
+            if let Some(p) = self.poison {
+                if recs.iter().any(|r| r.layer >= 0 && !r.capture) {
+                    fnv(&mut self.digest, &[0xA5, p]);
+                    jobs.push(Job::MemsetAt {
+                        dst: &self.arena,
+                        dst_offset: em.arena.scratch.base - base,
+                        value: p,
+                        bytes: em.arena.scratch.cap,
+                        stream: &self.stream,
+                    });
+                    self.memsets += 1;
+                }
+            }
+            for &(a, n, v) in &seeds {
+                fnv(&mut self.digest, &a.to_le_bytes());
+                fnv(&mut self.digest, &n.to_le_bytes());
+                fnv(&mut self.digest, &[v]);
+                jobs.push(Job::MemsetAt {
+                    dst: &self.arena,
+                    dst_offset: a - base,
+                    value: v,
+                    bytes: n,
+                    stream: &self.stream,
+                });
+                self.memsets += 1;
+            }
+            for r in &recs {
+                if let Some(aux) = r.aux {
+                    match aux {
+                        RecAux::WriteVal32 { on_ar, word, value } => {
+                            fnv(&mut self.digest, &[0xE1, u8::from(on_ar)]);
+                            fnv(&mut self.digest, &word.to_le_bytes());
+                            fnv(&mut self.digest, &value.to_le_bytes());
+                            let st = if on_ar { &self.ar_stream } else { &self.stream };
+                            jobs.push(Job::StreamWriteValue32 {
+                                stream: st,
+                                word: DeviceAddr::NULL.offset(word).context("cp write word")?,
+                                value,
+                            });
+                            continue;
+                        }
+                        RecAux::WaitValGte { on_ar, word, value } => {
+                            fnv(&mut self.digest, &[0xE2, u8::from(on_ar)]);
+                            fnv(&mut self.digest, &word.to_le_bytes());
+                            fnv(&mut self.digest, &value.to_le_bytes());
+                            let st = if on_ar { &self.ar_stream } else { &self.stream };
+                            jobs.push(Job::StreamWaitValueGte {
+                                stream: st,
+                                word: DeviceAddr::NULL.offset(word).context("cp wait word")?,
+                                value,
+                                mask: u32::MAX,
+                            });
+                            continue;
+                        }
+                        RecAux::SdmaCopy { dst, src, bytes } => {
+                            fnv(&mut self.digest, &[0xE3]);
+                            fnv(&mut self.digest, &dst.to_le_bytes());
+                            fnv(&mut self.digest, &src.to_le_bytes());
+                            fnv(&mut self.digest, &bytes.to_le_bytes());
+                            jobs.push(Job::MemcpyD2dNoCuAddr {
+                                dst: DeviceAddr::NULL.offset(dst).context("sdma dst addr")?,
+                                src: DeviceAddr::NULL.offset(src).context("sdma src addr")?,
+                                bytes,
+                                stream: &self.ar_stream,
+                            });
+                            continue;
+                        }
+                        RecAux::OnArStream => {
+                            fnv(&mut self.digest, &[0xE4]);
+                        }
+                    }
+                }
+                fnv(&mut self.digest, r.sym.as_bytes());
+                for g in r.grid {
+                    fnv(&mut self.digest, &g.to_le_bytes());
+                }
+                fnv(&mut self.digest, &r.block.to_le_bytes());
+                fnv(&mut self.digest, &r.shared.to_le_bytes());
+                fnv(&mut self.digest, &r.args);
+                let (f, _) = table
+                    .get(r.plugin, &r.sym)
+                    .with_context(|| format!("{}::{} not loaded", r.plugin, r.sym))?;
+                let on_ar = matches!(r.aux, Some(RecAux::OnArStream));
+                let target_stream = if on_ar { &self.ar_stream } else { &self.stream };
+                jobs.push(Job::Launch {
+                    function: f,
+                    grid: r.grid,
+                    block: [r.block, 1, 1],
+                    dynamic_lds: r.shared,
+                    stream: target_stream,
+                    kernargs: &r.args,
+                });
+                self.launches += 1;
+            }
+            self.hip.run_batch(&jobs).context("batched exec")?;
+            return Ok(());
+        }
         if let Some(p) = self.poison {
-            if em.recs.iter().any(|r| r.layer >= 0 && !r.capture) {
+            if recs.iter().any(|r| r.layer >= 0 && !r.capture) {
                 fnv(&mut self.digest, &[0xA5, p]);
                 if !self.dry {
                     self.hip.memset_at(
@@ -1256,7 +1352,7 @@ impl<'h> RankDev<'h> {
                 }
             }
         }
-        for (a, n, v) in em.arena.drain_seeds() {
+        for (a, n, v) in seeds {
             fnv(&mut self.digest, &a.to_le_bytes());
             fnv(&mut self.digest, &n.to_le_bytes());
             fnv(&mut self.digest, &[v]);
@@ -1266,32 +1362,35 @@ impl<'h> RankDev<'h> {
                 self.memsets += 1;
             }
         }
-        for mut r in std::mem::take(&mut em.recs) {
+        for mut r in recs {
             if let Some(aux) = r.aux {
                 match aux {
-                    RecAux::RecordEv { on_ar, idx } => {
-                        fnv(&mut self.digest, &[0xE1, u8::from(on_ar), idx]);
+                    RecAux::WriteVal32 { on_ar, word, value } => {
+                        fnv(&mut self.digest, &[0xE1, u8::from(on_ar)]);
+                        fnv(&mut self.digest, &word.to_le_bytes());
+                        fnv(&mut self.digest, &value.to_le_bytes());
                         if !self.dry {
-                            let ev = if idx == 255 {
-                                &self.ev_push_done
-                            } else {
-                                &self.ev_pack[usize::from(idx)]
-                            };
                             let st = if on_ar { &self.ar_stream } else { &self.stream };
-                            self.hip.record_event(ev, st)?;
+                            self.hip.run_batch(&[Job::StreamWriteValue32 {
+                                stream: st,
+                                word: DeviceAddr::NULL.offset(word).context("cp write word")?,
+                                value,
+                            }])?;
                         }
                         continue;
                     }
-                    RecAux::WaitEv { on_ar, idx } => {
-                        fnv(&mut self.digest, &[0xE2, u8::from(on_ar), idx]);
+                    RecAux::WaitValGte { on_ar, word, value } => {
+                        fnv(&mut self.digest, &[0xE2, u8::from(on_ar)]);
+                        fnv(&mut self.digest, &word.to_le_bytes());
+                        fnv(&mut self.digest, &value.to_le_bytes());
                         if !self.dry {
-                            let ev = if idx == 255 {
-                                &self.ev_push_done
-                            } else {
-                                &self.ev_pack[usize::from(idx)]
-                            };
                             let st = if on_ar { &self.ar_stream } else { &self.stream };
-                            self.hip.stream_wait_event(st, ev)?;
+                            self.hip.run_batch(&[Job::StreamWaitValueGte {
+                                stream: st,
+                                word: DeviceAddr::NULL.offset(word).context("cp wait word")?,
+                                value,
+                                mask: u32::MAX,
+                            }])?;
                         }
                         continue;
                     }

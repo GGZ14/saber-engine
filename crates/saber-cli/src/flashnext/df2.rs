@@ -388,7 +388,7 @@ struct Layer {
 /// QW4-DF2 Phase 2 (WS-3 + WS-4): fine-grained P2P IPC mailbox between rank 0 and rank 1.
 struct Df2Ipc {
     _my: DevicePtr,
-    _peer: ImportedPtr,
+    _peer: Option<ImportedPtr>,
     my_addr: u64,
     peer_addr: u64,
     ctr: u64,
@@ -407,11 +407,17 @@ impl Df2Ipc {
             Err(e) if e.hip_status() == Some(HipError::PeerAccessAlreadyEnabled) => {}
             Err(e) => return Err(e.into()),
         }
-        let handle = c.hip.ipc_export(&my)?;
-        let theirs = peer.swap_handle("qw4df2.ipc", handle)?;
-        let peer_ptr = c.hip.ipc_open(theirs)?;
         let my_addr = my.addr().as_u64();
-        let peer_addr = peer_ptr.addr().as_u64();
+        let (peer_ptr, peer_addr) = if peer.is_in_process() {
+            let addr = peer.swap_addr("qw4df2.ipc.addr", my_addr)?;
+            (None, addr)
+        } else {
+            let handle = c.hip.ipc_export(&my)?;
+            let theirs = peer.swap_handle("qw4df2.ipc", handle)?;
+            let ptr = c.hip.ipc_open(theirs)?;
+            let addr = ptr.addr().as_u64();
+            (Some(ptr), addr)
+        };
         let ctr = c.alloc(512)?;
         c.bytes += my.len();
         Ok(Self {
@@ -455,6 +461,7 @@ struct Tp2Layer {
 
 struct Tp2State {
     tp: u32,
+    body_tp: u32,
     rank: u32,
     hq_loc: u64,
     kvh_loc: u64,
@@ -1031,9 +1038,13 @@ impl Df2 {
         );
         let r = rank as usize;
         let tp_u = tp as usize;
-        let hq_loc = HQ / u64::from(tp);
-        let kvh_loc = KVH / u64::from(tp);
-        let ff_loc = FF / u64::from(tp);
+        let rep_body = tp == 2 && std::env::var("SABER_DF2_REP_BODY").as_deref() == Ok("1");
+        let body_tp = if rep_body { 1u32 } else { tp };
+        let body_tp_u = body_tp as usize;
+        let body_r = if body_tp == 1 { 0usize } else { r };
+        let hq_loc = HQ / u64::from(body_tp);
+        let kvh_loc = KVH / u64::from(body_tp);
+        let ff_loc = FF / u64::from(body_tp);
         let v_loc = VOCAB / u64::from(tp);
         enum Df2Source {
             Pack { pack: PathBuf, man: Value },
@@ -1194,28 +1205,28 @@ impl Df2 {
             }
         };
         let slice_col_w8 = |b: &[u8], bs: &[u8], n: u64, k: u64| -> (Vec<u8>, Vec<u8>) {
-            let hn = (n as usize) / tp_u;
+            let hn = (n as usize) / body_tp_u;
             let ku = k as usize;
             let ks = ku / 32 * 2;
-            let b0 = r * hn * ku;
-            let s0 = r * hn * ks;
+            let b0 = body_r * hn * ku;
+            let s0 = body_r * hn * ks;
             (b[b0..b0 + hn * ku].to_vec(), bs[s0..s0 + hn * ks].to_vec())
         };
         let slice_row_w8 = |b: &[u8], bs: &[u8], n: u64, k: u64| -> (Vec<u8>, Vec<u8>) {
-            if tp == 1 {
+            if body_tp == 1 {
                 return (b.to_vec(), bs.to_vec());
             }
             let nu = n as usize;
             let ku = k as usize;
-            let hk = ku / tp_u;
+            let hk = ku / body_tp_u;
             let ks = ku / 32 * 2;
-            let hks = ks / tp_u;
+            let hks = ks / body_tp_u;
             let mut ob = Vec::with_capacity(nu * hk);
             let mut os = Vec::with_capacity(nu * hks);
             for row in 0..nu {
-                let b0 = row * ku + r * hk;
+                let b0 = row * ku + body_r * hk;
                 ob.extend_from_slice(&b[b0..b0 + hk]);
-                let s0 = row * ks + r * hks;
+                let s0 = row * ks + body_r * hks;
                 os.extend_from_slice(&bs[s0..s0 + hks]);
             }
             (ob, os)
@@ -1274,15 +1285,15 @@ impl Df2 {
         };
         let slice_col_tq =
             |st: &[u8], se: &[f32], is_t6: bool, n: u64, k: u64| -> (Vec<u8>, Vec<f32>) {
-                if tp == 1 {
+                if body_tp == 1 {
                     return (st.to_vec(), se.to_vec());
                 }
                 let tb = if is_t6 { 192usize } else { 128usize };
                 let row_tile_bytes = (k as usize / 16) * tb;
-                let half_nt = (n as usize / 16) / tp_u;
-                let st0 = r * half_nt * row_tile_bytes;
-                let hn = (n as usize) / tp_u;
-                let se0 = r * hn;
+                let half_nt = (n as usize / 16) / body_tp_u;
+                let st0 = body_r * half_nt * row_tile_bytes;
+                let hn = (n as usize) / body_tp_u;
+                let se0 = body_r * hn;
                 (
                     st[st0..st0 + half_nt * row_tile_bytes].to_vec(),
                     se[se0..se0 + hn].to_vec(),
@@ -1294,23 +1305,23 @@ impl Df2 {
                             n: u64,
                             k: u64|
          -> (Vec<u8>, Vec<u8>) {
-            if tp == 1 {
+            if body_tp == 1 {
                 return (st.to_vec(), sig.to_vec());
             }
             let tb = if is_t6 { 192usize } else { 128usize };
             let kt = k as usize / 16;
-            let hkt = kt / tp_u;
+            let hkt = kt / body_tp_u;
             let nt = n as usize / 16;
             let mut out = Vec::with_capacity(nt * hkt * tb);
             for tr in 0..nt {
-                let base = (tr * kt + r * hkt) * tb;
+                let base = (tr * kt + body_r * hkt) * tb;
                 out.extend_from_slice(&st[base..base + hkt * tb]);
             }
             let out_sig = if sig.is_empty() {
                 Vec::new()
             } else {
-                let hsb = (k as usize / 8) / tp_u;
-                sig[r * hsb..(r + 1) * hsb].to_vec()
+                let hsb = (k as usize / 8) / body_tp_u;
+                sig[body_r * hsb..(body_r + 1) * hsb].to_vec()
             };
             (out, out_sig)
         };
@@ -1529,8 +1540,8 @@ impl Df2 {
                 "layer {li} kv bf16 shapes"
             );
             let shard_kv_b = (kvh_loc * HD * D * 2) as usize;
-            kv5_bytes.extend_from_slice(&kbf[r * shard_kv_b..(r + 1) * shard_kv_b]);
-            kv5_bytes.extend_from_slice(&vbf[r * shard_kv_b..(r + 1) * shard_kv_b]);
+            kv5_bytes.extend_from_slice(&kbf[body_r * shard_kv_b..(body_r + 1) * shard_kv_b]);
+            kv5_bytes.extend_from_slice(&vbf[body_r * shard_kv_b..(body_r + 1) * shard_kv_b]);
             let (knb, _) = read_bf16(&g("self_attn.k_norm.weight"))?;
             kn5_bytes.extend_from_slice(&knb);
             let kn_dev = c.upload(&knb)?;
@@ -1719,6 +1730,7 @@ impl Df2 {
         };
         let tp2 = Tp2State {
             tp,
+            body_tp,
             rank,
             hq_loc,
             kvh_loc,
@@ -2192,7 +2204,7 @@ impl Df2 {
         if let Some(tp2) = self.tp2.as_ref() {
             let kv_n = NL as u64 * 2 * tp2.kvh_loc * HD;
             self.mv(c, self.axn, D, m, &tp2.kv5, tp2.kv5_buf, kv_n)?;
-            let (ring5_sym, ring5_z) = if tp2.tp == 1 {
+            let (ring5_sym, ring5_z) = if tp2.body_tp == 1 {
                 ("qw4_df2_hnr_ring5_bf16_kvh2", 2)
             } else {
                 ("qw4_df2_hnr_ring5_bf16", 1)
@@ -2364,7 +2376,7 @@ impl Df2 {
                     tp2.vc_all + self.cur_ctx * self.cstride,
                 )
             };
-            let (ring5_sym, ring5_z) = if tp2.tp == 1 {
+            let (ring5_sym, ring5_z) = if tp2.body_tp == 1 {
                 ("qw4_df2_hnr_ring5_bf16_kvh2", 2)
             } else {
                 ("qw4_df2_hnr_ring5_bf16", 1)
@@ -3122,7 +3134,8 @@ impl Df2 {
                        gain: u64,
                        out: u64|
          -> anyhow::Result<()> {
-            if let Some(ipc) = tp2.ipc.as_ref() {
+            if tp2.body_tp == 2 {
+                let ipc = tp2.ipc.as_ref().context("df2 tp2: missing ipc for body_tp=2")?;
                 c.launch(
                     "qw4_df2_ar_conv_rms",
                     [m, 1, 1],
@@ -3235,7 +3248,7 @@ impl Df2 {
             let bv = bk + kvh_loc * HD * 4;
             // QW4-W8c: WMMA BF16 GQA-8 + 8-row-shared split-S attention (64x KV reuse, up to 10x faster).
             let attn_splits: u64 = if nseq <= 4 { 16 } else { 8 };
-            let (split_sym, split_z, red_rot_sym, red_sym) = if tp2.tp == 1 {
+            let (split_sym, split_z, red_rot_sym, red_sym) = if tp2.body_tp == 1 {
                 (
                     "qw4_df2_attn_wmma_split_kvh2",
                     2,
@@ -3327,7 +3340,7 @@ impl Df2 {
                     ],
                 )?;
                 self.tq_gemm(c, tp2, m, &tq.gu, tp2.gu_buf, 2 * ff_loc)?;
-                let silu_sym = if tp2.tp == 1 {
+                let silu_sym = if tp2.body_tp == 1 {
                     "qw4_df2_silu_rot128_q8_tp1"
                 } else {
                     "qw4_df2_silu_rot128_q8"
@@ -4238,8 +4251,12 @@ impl<'h> Df2Rank<'h> {
             _ if t8_head_sg.is_some() => "shared target plain8 int8 lm_head".to_string(),
             _ => "shared target FP8 lm_head".to_string(),
         };
+        let body_desc = match dr.tp2.as_ref() {
+            Some(t) if t.body_tp != t.tp => format!("TP={tp} rep-body"),
+            _ => format!("TP={tp}"),
+        };
         println!(
-            "fndf2 rank{rank}: TP={tp} drafter resident {:.1} MiB ({layer_kind} + {head_desc} \
+            "fndf2 rank{rank}: {body_desc} drafter resident {:.1} MiB ({layer_kind} + {head_desc} \
              + bf16 kvh={} KV rings + tap buffer {} rows + {} slot contexts \
              {:.1} MiB) in {:.1} s",
             c.bytes as f64 / 1048576.0,

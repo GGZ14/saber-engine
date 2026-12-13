@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "tqd46_back"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/tqd46_back.hip"
-source_sha256 = "c3e3515c09e2098272820995602f84c054de51aeec89d0fcbd8799ab9698234a"
+source_sha256 = "3733b2fe99f125aa69c6e3be5a4913416ecaa45333f0ba144d3e43ce63a530cb"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "ec87a70c9e96317ec03c710d1263f044e89e31eec6b2ebb988a023a556786690"
+build_hash = "974507aab5b3862be9375138a6e4a3b5e6e715a739b0ef71f00527dcc866242e"
 hsaco = "tqd46_back.hsaco"
-hsaco_sha256 = "5f6222fad2128e46d4aa312554b7ff09b2279a450ffcb7834bbf58f87adcad5e"
+hsaco_sha256 = "15e43f0fa6cc0865ee008d85938834d9626332aea9455e4df265db26a88ecd76"
 
 [[kernel]]
 name = "tqd4_back_h2_far_tk"
@@ -1011,7 +1011,7 @@ kernarg_segment_size = 64
 kernarg_segment_align = 8
 group_segment_fixed_size = 8704
 private_segment_fixed_size = 0
-vgpr_count = 187
+vgpr_count = 172
 sgpr_count = 42
 wavefront_size = 32
 max_flat_workgroup_size = 128
@@ -1239,8 +1239,8 @@ kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
-vgpr_count = 117
-sgpr_count = 61
+vgpr_count = 188
+sgpr_count = 63
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -1293,8 +1293,8 @@ kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
-vgpr_count = 117
-sgpr_count = 61
+vgpr_count = 188
+sgpr_count = 63
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

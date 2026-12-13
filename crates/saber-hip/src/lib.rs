@@ -59,6 +59,7 @@ mod ffi;
 mod handles;
 mod lane;
 pub mod pinned;
+pub mod pool;
 pub mod process;
 pub mod shmline;
 mod thread;
@@ -78,6 +79,7 @@ pub use handles::{
 };
 pub use lane::BatchTicket;
 pub use pinned::PinnedPages;
+pub use pool::CpuPool;
 pub use thread::{full_cu_mask, Ctx, HipThread, Job, RuntimeInfo};
 
 #[cfg(test)]

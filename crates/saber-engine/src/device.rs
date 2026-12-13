@@ -2331,7 +2331,7 @@ pub fn run_worker(
     // it, `recv` would fail loudly instead of blocking.
     let (idle_tx, rx) = mpsc::channel::<Req>();
     drop(idle_tx);
-    let hip = HipThread::spawn(&cfg.hip_lib).map_err(|e| {
+    let hip = HipThread::spawn_named(&cfg.hip_lib, &format!("saber-hip-{}", cfg.rank)).map_err(|e| {
         ForwardError::Device(format!("loading the HIP runtime `{}`: {e}", cfg.hip_lib))
     })?;
     let graph = engine_graph(
@@ -3934,7 +3934,7 @@ fn thread_main(
     // that began after them would be measuring the cheap part.
     let mut phases = crate::startup::Phases::new();
     let t = Instant::now();
-    let hip = match HipThread::spawn(&cfg.hip_lib) {
+    let hip = match HipThread::spawn_named(&cfg.hip_lib, &format!("saber-hip-{}", cfg.rank)) {
         Ok(h) => h,
         Err(e) => {
             let _ = ready.send(Err(ForwardError::Device(format!(
@@ -3992,6 +3992,9 @@ fn thread_main(
 /// collective digests and this file's step channel all share it, because two transports between the
 /// same pair of ranks would interleave their messages.
 fn meet_peer(peer: &PeerConfig) -> Result<Arc<RankPeer>, ForwardError> {
+    if let Some(ex) = &peer.in_process {
+        return Ok(Arc::new(RankPeer::new(Arc::clone(&ex.0))));
+    }
     let timeout = Duration::from_secs(peer.deadline_s.max(1));
     let exchange = match peer.role {
         PeerRole::Leader => {
@@ -12906,8 +12909,10 @@ struct CandSeam {
     scratch: DraftBuf,
     /// Rows the window holds a slot: the widest shape's `reqs * selector_positions`.
     rows_max: usize,
-    /// The peer's window, opened from its IPC handle on first use.
+    /// The peer's window, opened from its IPC handle on first use (multi-process TP=2).
     peer: std::cell::RefCell<Option<saber_hip::ImportedPtr>>,
+    /// Direct UVA address of the peer's window in single-process TP=2.
+    peer_direct: std::cell::Cell<Option<DeviceAddr>>,
     /// The proposal's call number (1, 2, ...): the window slot is its parity, the row flag its value.
     call: std::cell::Cell<u32>,
 }
@@ -12953,6 +12958,9 @@ impl CandSeam {
         if let Some(p) = self.peer.borrow().as_ref() {
             return Ok(p.addr());
         }
+        if let Some(a) = self.peer_direct.get() {
+            return Ok(a);
+        }
         let peer_rank = 1 - link.rank() as i32;
         match hip.enable_peer_access(peer_rank) {
             Ok(()) => {}
@@ -12962,6 +12970,17 @@ impl CandSeam {
                     "the candidate seam's peer access to rank {peer_rank}: {e}"
                 )))
             }
+        }
+        if link.peer().is_in_process() {
+            let raw = link
+                .peer()
+                .swap_addr("p27d.candwin.addr", mine.addr().as_u64())
+                .map_err(|e| ForwardError::Peer(format!("the candidate seam's window addr: {e}")))?;
+            let a = DeviceAddr::NULL.offset(raw).ok_or_else(|| {
+                ForwardError::Peer("invalid in-process peer candidate seam addr".to_owned())
+            })?;
+            self.peer_direct.set(Some(a));
+            return Ok(a);
         }
         let h = hip
             .ipc_export(mine)
@@ -14536,6 +14555,7 @@ fn build_drafter(
             scratch,
             rows_max,
             peer: std::cell::RefCell::new(None),
+            peer_direct: std::cell::Cell::new(None),
             call: std::cell::Cell::new(0),
         })
     } else {
@@ -17076,15 +17096,17 @@ fn run_bound(
     stream: &Stream,
     steps: &[BoundStep<'_>],
 ) -> Result<u32, ForwardError> {
-    let mut total = 0u32;
-    for step in steps {
-        let refs: Vec<&LaunchDescriptor> = step.descs.iter().collect();
-        total += launcher
-            .launch_op(ctx, &refs, &step.args, stream)
-            .map_err(device_err("a dispatch"))?
-            .launches;
-    }
-    Ok(total)
+    let ref_vecs: Vec<Vec<&LaunchDescriptor>> =
+        steps.iter().map(|s| s.descs.iter().collect()).collect();
+    let ops: Vec<(&[&LaunchDescriptor], &ArgBindings)> = ref_vecs
+        .iter()
+        .zip(steps.iter())
+        .map(|(r, s)| (r.as_slice(), &s.args))
+        .collect();
+    let rep = launcher
+        .launch_ops_batched(ctx, &ops, stream)
+        .map_err(device_err("a batched dispatch"))?;
+    Ok(rep.launches)
 }
 
 #[allow(clippy::too_many_arguments)]

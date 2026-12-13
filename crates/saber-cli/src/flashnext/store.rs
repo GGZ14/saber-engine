@@ -525,6 +525,16 @@ pub fn embed_rows(p: &PackRecs, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
 
 /// [`embed_rows`] into `out` (`ids.len()` rows of [`embed_row_bytes`]; FN187: a pinned ring slot).
 pub fn embed_rows_into(p: &PackRecs, ids: &[u32], out: &mut [u8]) -> anyhow::Result<()> {
+    embed_rows_into_pool(p, ids, out, None)
+}
+
+/// [`embed_rows_into`] backed by an optional shared persistent [`saber_hip::CpuPool`].
+pub fn embed_rows_into_pool(
+    p: &PackRecs,
+    ids: &[u32],
+    out: &mut [u8],
+    pool: Option<&saber_hip::CpuPool>,
+) -> anyhow::Result<()> {
     const HALF: u32 = EMBED_HALF;
     #[allow(non_snake_case)]
     let RB: u64 = embed_row_bytes();
@@ -543,26 +553,36 @@ pub fn embed_rows_into(p: &PackRecs, ids: &[u32], out: &mut [u8]) -> anyhow::Res
             ensure!(id < limit, "token {id} outside the vocab");
         }
         if ids.len() >= 128 {
-            let nthreads = std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(4);
+            let nthreads = pool.map_or_else(
+                || {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().min(8))
+                        .unwrap_or(4)
+                },
+                saber_hip::CpuPool::threads,
+            );
             let chunk = ids.len().div_ceil(nthreads).max(32);
-            std::thread::scope(|s| {
-                for (ci, out_chunk) in out.chunks_mut(chunk * rb).enumerate() {
-                    let i0 = ci * chunk;
-                    let id_slice = &ids[i0..i0 + out_chunk.len() / rb];
-                    s.spawn(move || {
-                        for (i, &id) in id_slice.iter().enumerate() {
-                            let id = id as usize;
-                            saber_mem::ple_tier::dequant_int8row(
-                                &u[id * d..(id + 1) * d],
-                                sc[id],
-                                &mut out_chunk[i * rb..(i + 1) * rb],
-                            );
-                        }
-                    });
+            let work = |ci: usize, out_chunk: &mut [u8]| {
+                let i0 = ci * chunk;
+                let id_slice = &ids[i0..i0 + out_chunk.len() / rb];
+                for (i, &id) in id_slice.iter().enumerate() {
+                    let id = id as usize;
+                    saber_mem::ple_tier::dequant_int8row(
+                        &u[id * d..(id + 1) * d],
+                        sc[id],
+                        &mut out_chunk[i * rb..(i + 1) * rb],
+                    );
                 }
-            });
+            };
+            if let Some(cp) = pool {
+                cp.parallel_chunks_mut(out, chunk * rb, work);
+            } else {
+                std::thread::scope(|s| {
+                    for (ci, out_chunk) in out.chunks_mut(chunk * rb).enumerate() {
+                        s.spawn(move || work(ci, out_chunk));
+                    }
+                });
+            }
         } else {
             for (i, &id) in ids.iter().enumerate() {
                 let id = id as usize;
@@ -583,23 +603,33 @@ pub fn embed_rows_into(p: &PackRecs, ids: &[u32], out: &mut [u8]) -> anyhow::Res
             ensure!(id < limit, "token {id} outside the vocab");
         }
         if ids.len() >= 256 {
-            let nthreads = std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(4);
+            let nthreads = pool.map_or_else(
+                || {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().min(8))
+                        .unwrap_or(4)
+                },
+                saber_hip::CpuPool::threads,
+            );
             let chunk = ids.len().div_ceil(nthreads).max(64);
-            std::thread::scope(|s| {
-                for (ci, out_chunk) in out.chunks_mut(chunk * rb).enumerate() {
-                    let i0 = ci * chunk;
-                    let id_slice = &ids[i0..i0 + out_chunk.len() / rb];
-                    s.spawn(move || {
-                        for (i, &id) in id_slice.iter().enumerate() {
-                            let id = id as usize;
-                            out_chunk[i * rb..(i + 1) * rb]
-                                .copy_from_slice(&t[id * rb..(id + 1) * rb]);
-                        }
-                    });
+            let work = |ci: usize, out_chunk: &mut [u8]| {
+                let i0 = ci * chunk;
+                let id_slice = &ids[i0..i0 + out_chunk.len() / rb];
+                for (i, &id) in id_slice.iter().enumerate() {
+                    let id = id as usize;
+                    out_chunk[i * rb..(i + 1) * rb]
+                        .copy_from_slice(&t[id * rb..(id + 1) * rb]);
                 }
-            });
+            };
+            if let Some(cp) = pool {
+                cp.parallel_chunks_mut(out, chunk * rb, work);
+            } else {
+                std::thread::scope(|s| {
+                    for (ci, out_chunk) in out.chunks_mut(chunk * rb).enumerate() {
+                        s.spawn(move || work(ci, out_chunk));
+                    }
+                });
+            }
         } else {
             for (i, &id) in ids.iter().enumerate() {
                 out[i * rb..(i + 1) * rb]

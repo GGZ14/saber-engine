@@ -208,6 +208,45 @@ pub enum Job<'a> {
         /// Stream the fill is issued on.
         stream: &'a Stream,
     },
+    /// `hipMemsetAsync` over a byte range `[dst_offset, dst_offset + bytes)` of `dst`.
+    MemsetAt {
+        /// Allocation to fill.
+        dst: &'a DevicePtr,
+        /// Byte offset into `dst`.
+        dst_offset: u64,
+        /// Byte value.
+        value: u8,
+        /// Byte length.
+        bytes: u64,
+        /// Stream the fill is issued on.
+        stream: &'a Stream,
+    },
+    /// `hipMemcpyAsync(DeviceToDeviceNoCU)` between two raw device addresses (SDMA engine, 0 CUs).
+    MemcpyD2dNoCuAddr {
+        /// Destination raw device address.
+        dst: DeviceAddr,
+        /// Source raw device address.
+        src: DeviceAddr,
+        /// Bytes to copy.
+        bytes: u64,
+        /// Stream the copy is issued on.
+        stream: &'a Stream,
+    },
+    /// `hipModuleLaunchKernel` with a pre-packed kernarg image.
+    Launch {
+        /// Loaded kernel function.
+        function: &'a Function<'a>,
+        /// Grid dimensions in blocks.
+        grid: [u32; 3],
+        /// Block dimensions in threads.
+        block: [u32; 3],
+        /// Dynamic shared memory bytes.
+        dynamic_lds: u32,
+        /// Stream to launch on.
+        stream: &'a Stream,
+        /// Pre-packed kernarg buffer (copied when lowered so batches stay self-contained).
+        kernargs: &'a [u8],
+    },
     /// `hipEventRecord`.
     RecordEvent {
         /// Event to record.
@@ -296,7 +335,7 @@ const fn memcpy_args(kind: MemcpyKind, device: usize, host: usize) -> (usize, us
 }
 
 /// A lowered [`Job`]: handles replaced by the `Send` integer tokens, ready to cross the channel.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum RawJob {
     Memcpy {
         /// What `hipMemcpyAsync` takes as its FIRST argument, already resolved by
@@ -327,6 +366,20 @@ pub(crate) enum RawJob {
         value: i32,
         bytes: u64,
         stream: RawStream,
+    },
+    MemcpyD2dNoCu {
+        dst: DeviceAddr,
+        src: DeviceAddr,
+        bytes: u64,
+        stream: RawStream,
+    },
+    Launch {
+        function: RawFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        dynamic_lds: u32,
+        stream: RawStream,
+        kernargs: Vec<u8>,
     },
     RecordEvent {
         event: RawEvent,
@@ -365,19 +418,21 @@ impl RawJob {
     pub(crate) fn names(&self) -> (Option<Name>, Option<Name>) {
         let s = |x: RawStream| Some(Name::Stream(x));
         let e = |x: RawEvent| Some(Name::Event(x));
-        match *self {
+        match self {
             RawJob::Memcpy { stream, .. }
             | RawJob::MemcpyD2d { stream, .. }
+            | RawJob::MemcpyD2dNoCu { stream, .. }
             | RawJob::MemcpyPeer { stream, .. }
             | RawJob::Memset { stream, .. }
+            | RawJob::Launch { stream, .. }
             | RawJob::StreamWaitValueGte { stream, .. }
             | RawJob::StreamWriteValue32 { stream, .. }
             | RawJob::GraphLaunch { stream, .. }
-            | RawJob::SyncStream { stream } => (s(stream), None),
+            | RawJob::SyncStream { stream } => (s(*stream), None),
             RawJob::RecordEvent { event, stream } | RawJob::StreamWaitEvent { stream, event } => {
-                (s(stream), e(event))
+                (s(*stream), e(*event))
             }
-            RawJob::SyncEvent { event } => (e(event), None),
+            RawJob::SyncEvent { event } => (e(*event), None),
             RawJob::DeviceSynchronize => (None, None),
         }
     }
@@ -591,6 +646,68 @@ impl RawJob {
                 bytes: dst.len(),
                 stream: stream.raw,
             },
+            Job::MemsetAt {
+                dst,
+                dst_offset,
+                value,
+                bytes,
+                stream,
+            } => {
+                let end = dst_offset.checked_add(bytes).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "memset at offset {dst_offset} of {bytes} bytes overflows a u64"
+                    ))
+                })?;
+                if end > dst.len() {
+                    return Err(Error::Invalid(format!(
+                        "memset of {bytes} bytes at offset {dst_offset} runs past a {} byte \
+                         allocation",
+                        dst.len()
+                    )));
+                }
+                let addr = dst.sub_addr(dst_offset).ok_or_else(|| {
+                    Error::Invalid(format!("memset destination offset {dst_offset} out of range"))
+                })?;
+                RawJob::Memset {
+                    dst: addr,
+                    value: i32::from(value),
+                    bytes,
+                    stream: stream.raw,
+                }
+            }
+            Job::MemcpyD2dNoCuAddr {
+                dst,
+                src,
+                bytes,
+                stream,
+            } => {
+                if bytes > 0 && (dst == DeviceAddr::NULL || src == DeviceAddr::NULL) {
+                    return Err(Error::Invalid(
+                        "D2D-NoCU copy with a null device address".to_owned(),
+                    ));
+                }
+                RawJob::MemcpyD2dNoCu {
+                    dst,
+                    src,
+                    bytes,
+                    stream: stream.raw,
+                }
+            }
+            Job::Launch {
+                function,
+                grid,
+                block,
+                dynamic_lds,
+                stream,
+                kernargs,
+            } => RawJob::Launch {
+                function: function.raw,
+                grid,
+                block,
+                dynamic_lds,
+                stream: stream.raw,
+                kernargs: kernargs.to_vec(),
+            },
             Job::RecordEvent { event, stream } => RawJob::RecordEvent {
                 event: event.raw,
                 stream: stream.raw,
@@ -693,6 +810,45 @@ impl RawJob {
                 bytes,
                 stream,
             } => unsafe { lib.memset_async(ctx, dst.as_ptr(), value, bytes, stream.as_ptr()) },
+            RawJob::MemcpyD2dNoCu {
+                dst,
+                src,
+                bytes,
+                stream,
+            } => {
+                if bytes == 0 {
+                    Ok(())
+                } else {
+                    unsafe {
+                        lib.memcpy_async(
+                            ctx,
+                            dst.as_ptr(),
+                            src.as_ptr().cast_const(),
+                            bytes,
+                            MemcpyKind::DeviceToDeviceNoCU,
+                            stream.as_ptr(),
+                        )
+                    }
+                }
+            }
+            RawJob::Launch {
+                function,
+                grid,
+                block,
+                dynamic_lds,
+                stream,
+                mut kernargs,
+            } => unsafe {
+                lib.module_launch_kernel(
+                    ctx,
+                    function.as_ptr(),
+                    grid,
+                    block,
+                    dynamic_lds,
+                    stream.as_ptr(),
+                    &mut kernargs,
+                )
+            },
             RawJob::RecordEvent { event, stream } => unsafe {
                 lib.event_record(ctx, event.as_ptr(), stream.as_ptr())
             },
@@ -752,13 +908,19 @@ impl HipThread {
     /// The soname is a parameter, never an environment variable: there is no `getenv` in the
     /// engine, and "swap the ROCm userspace under one binary" is a plan/CLI decision.
     pub fn spawn(soname: &str) -> Result<HipThread> {
+        Self::spawn_named(soname, "saber-hip")
+    }
+
+    /// Spawn a dedicated HIP worker OS thread with an explicit thread name (e.g. `"saber-hip-0"` /
+    /// `"saber-hip-1"` in single-process multi-GPU mode so per-rank CPU pinning never collides).
+    pub fn spawn_named(soname: &str, thread_name: &str) -> Result<HipThread> {
         let soname = soname.to_string();
         let (tx, rx) = mpsc::channel::<Msg>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(RuntimeInfo, i32)>>();
 
         let thread_soname = soname.clone();
         let join = std::thread::Builder::new()
-            .name("saber-hip".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
                 let ctx = Ctx::new();
                 let lib = match Lib::open(&thread_soname) {

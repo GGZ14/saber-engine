@@ -5906,6 +5906,7 @@ struct ReqStat {
 /// What the boot plans on the HOST before a card is touched: the kernel declarations, the arena
 /// (sized by emitting the widest chunk), the per-rank byte ledger (which REFUSES an over-commit
 /// here, before any HIP call), the host budget and the tier laws.
+#[derive(Clone)]
 pub struct Boot {
     pub tp: u32,
     pub decls: Decls,

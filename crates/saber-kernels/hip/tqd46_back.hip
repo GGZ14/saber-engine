@@ -916,13 +916,15 @@ __device__ __forceinline__ void epi_l16(const v8i& acc, int nt, int h, int rr, i
                                         const int* __restrict__ sa, const _Float16* __restrict__ srow,
                                         unsigned short* __restrict__ L16, const float ku_, const long long c256_) {
   const float s = sx[xrow];
-  const long long z = (long long)c256_ * (long long)sa[xrow];
+  const u32 zu = (u32)((int)c256_ * sa[xrow]);
+  const uint4 sr_pk = *reinterpret_cast<const uint4*>(srow + 16 * nt + 8 * h);
+  const u32 sr_w[4] = {sr_pk.x, sr_pk.y, sr_pk.z, sr_pk.w};
   u32 pk[4];
 #pragma unroll
   for (int i = 0; i < 4; i++) {
-    const int n0 = 16 * nt + 8 * h + 2 * i;
-    const float v0 = (float)(256ll * (long long)acc[2 * i] - z) * s * ku_ * (float)srow[n0];
-    const float v1 = (float)(256ll * (long long)acc[2 * i + 1] - z) * s * ku_ * (float)srow[n0 + 1];
+    union { u32 u; _Float16 h[2]; } sh = {sr_w[i]};
+    const float v0 = (float)(int)(((u32)acc[2 * i] << 8) - zu) * s * ku_ * (float)sh.h[0];
+    const float v1 = (float)(int)(((u32)acc[2 * i + 1] << 8) - zu) * s * ku_ * (float)sh.h[1];
     pk[i] = (u32)bf16_rne(v0) | ((u32)bf16_rne(v1) << 16);
   }
   *reinterpret_cast<uint4*>(L16 + rr * 136 + ((16 * nt + 8 * h) & 127)) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
@@ -2040,19 +2042,22 @@ extern "C" __global__ __launch_bounds__(256) void tqd4i_dn_pf_epi(const unsigned
 // to `tqd4i_dn_pf_epi` across both t4 and t6 experts.
 static __device__ __forceinline__ void t4i_epi_l16_srow(
     const v8i& acc, const int nt, const int h, const int rr,
-    const float s, const long long z, const uint4 sr_pk,
+    const float s, const int z32, const uint4 sr_pk,
     unsigned short* __restrict__ L16, const float ku_) {
 #pragma clang fp contract(off)
   const u32 sr_w[4] = {sr_pk.x, sr_pk.y, sr_pk.z, sr_pk.w};
+  const u32 zu = (u32)z32;
   u32 pk[4];
 #pragma unroll
   for (int i = 0; i < 4; i++) {
     union { u32 u; _Float16 h[2]; } sh = {sr_w[i]};
-    float v0 = (float)(256ll * (long long)acc[2 * i] - z);
+    // Exact 32-bit int: for K <= 512, |256*acc - z| <= 512*28800*127 = 1.87e9 < INT32_MAX,
+    // so modular u32 subtraction cast to signed int is bit-identical to int64 without i64->f32 emulation.
+    float v0 = (float)(int)(((u32)acc[2 * i] << 8) - zu);
     v0 = v0 * s;
     v0 = v0 * ku_;
     v0 = v0 * (float)sh.h[0];
-    float v1 = (float)(256ll * (long long)acc[2 * i + 1] - z);
+    float v1 = (float)(int)(((u32)acc[2 * i + 1] << 8) - zu);
     v1 = v1 * s;
     v1 = v1 * ku_;
     v1 = v1 * (float)sh.h[1];
@@ -2234,7 +2239,7 @@ static __device__ __forceinline__ void t4i_dn_pf_epi_w4n2_impl(
     const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y,
     unsigned short (&L16)[32 * T4I_LS], signed char (&sX)[32 * 272]) {
   constexpr int K = 256, KT = 16, SX_STR = K + 16, tb_ = T6 ? 192 : 128;
-  constexpr long long c256_ = T6 ? 28800ll : 7296ll;
+  constexpr int c256_i32 = T6 ? 28800 : 7296;
   const int tid = threadIdx.x, lane = tid & 31, h = lane >> 4;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int ntt = (cnt + 15) >> 4;
@@ -2305,14 +2310,14 @@ static __device__ __forceinline__ void t4i_dn_pf_epi_w4n2_impl(
       if (tok0 < cnt) {
         const int xrow0 = rows[r0 + tok0];
         const float s0 = sx[xrow0];
-        const long long z0 = c256_ * (long long)sa[xrow0];
+        const int z0 = c256_i32 * sa[xrow0];
         t4i_epi_l16_srow(acc00, nt0, h, lrow0, s0, z0, sr0, L16, ku_);
         t4i_epi_l16_srow(acc01, nt1, h, lrow0, s0, z0, sr1, L16, ku_);
       }
       if (tok1 < cnt) {
         const int xrow1 = rows[r0 + tok1];
         const float s1 = sx[xrow1];
-        const long long z1 = c256_ * (long long)sa[xrow1];
+        const int z1 = c256_i32 * sa[xrow1];
         t4i_epi_l16_srow(acc10, nt0, h, lrow1, s1, z1, sr0, L16, ku_);
         t4i_epi_l16_srow(acc11, nt1, h, lrow1, s1, z1, sr1, L16, ku_);
       }
@@ -2328,7 +2333,7 @@ static __device__ __forceinline__ void t4i_dn_pf_epi_w4n2_impl(
       if (tok0 < cnt) {
         const int xrow0 = rows[r0 + tok0];
         const float s0 = sx[xrow0];
-        const long long z0 = c256_ * (long long)sa[xrow0];
+        const int z0 = c256_i32 * sa[xrow0];
         t4i_epi_l16_srow(acc00, nt0, h, lrow0, s0, z0, sr0, L16, ku_);
         t4i_epi_l16_srow(acc01, nt1, h, lrow0, s0, z0, sr1, L16, ku_);
       }
@@ -2450,14 +2455,14 @@ static __device__ __forceinline__ void t4i_dn_pf_epi_w4n2_i512_impl(
     if (tok0 < cnt) {
       const int xrow0 = rows[r0 + tok0];
       const float s0 = sx[xrow0];
-      const long long z0 = c256_ * (long long)sa[xrow0];
+      const int z0 = (int)c256_ * sa[xrow0];
       t4i_epi_l16_srow(acc00, nt0, h, lrow0, s0, z0, sr0, L16, ku_);
       t4i_epi_l16_srow(acc01, nt1, h, lrow0, s0, z0, sr1, L16, ku_);
     }
     if (has1 && tok1 < cnt) {
       const int xrow1 = rows[r0 + tok1];
       const float s1 = sx[xrow1];
-      const long long z1 = c256_ * (long long)sa[xrow1];
+      const int z1 = (int)c256_ * sa[xrow1];
       t4i_epi_l16_srow(acc10, nt0, h, lrow1, s1, z1, sr0, L16, ku_);
       t4i_epi_l16_srow(acc11, nt1, h, lrow1, s1, z1, sr1, L16, ku_);
     }
@@ -2809,11 +2814,30 @@ static __device__ __forceinline__ void t4i_gu_db8_n4_impl(
     return;
   }
 
-  for (int tb0 = 0; tb0 < ntt; tb0 += 8) {
-    const int tt = tb0 + wave;
-    const int tok = 16 * tt + (lane & 15);
-    const bool live = tok < cnt;
-    const int xoff = (live ? rows[r0 + tok] : 0) * K + 8 * h;
+  // Vectorized bit-exact epilogue helper: 1 uint4 srow load + 1 uint4 Y store (8x fewer store txns).
+  auto epi_vec = [&](const v8i& acc, int nt, int rr, float s, long long z) {
+    const uint4 sr_pk = *reinterpret_cast<const uint4*>(srow + 16 * nt + 8 * h);
+    const u32 sr_w[4] = {sr_pk.x, sr_pk.y, sr_pk.z, sr_pk.w};
+    u32 pk[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      union { u32 u; _Float16 h[2]; } sh = {sr_w[i]};
+      float v0 = (float)(256ll * (long long)acc[2 * i] - z);
+      v0 = v0 * s; v0 = v0 * ku_; v0 = v0 * (float)sh.h[0];
+      float v1 = (float)(256ll * (long long)acc[2 * i + 1] - z);
+      v1 = v1 * s; v1 = v1 * ku_; v1 = v1 * (float)sh.h[1];
+      pk[i] = (u32)bf16_rne(v0) | ((u32)bf16_rne(v1) << 16);
+    }
+    *reinterpret_cast<uint4*>(Y + (size_t)rr * N + 16 * nt + 8 * h) =
+        make_uint4(pk[0], pk[1], pk[2], pk[3]);
+  };
+
+  for (int tb0 = 0; tb0 < ntt; tb0 += 16) {
+    const bool has2 = (tb0 + 8) < ntt;
+    const int tt0 = tb0 + wave;
+    const int tok0 = 16 * tt0 + (lane & 15);
+    const bool live0 = tok0 < cnt;
+    const int xoff0 = (live0 ? rows[r0 + tok0] : 0) * K + 8 * h;
     v8i a0 = {}, a1 = {}, a2 = {}, a3 = {};
     u32 cw[4][3], nw[4][3];
     ldw46_w8d<T6>(ws0, wave * tb, P, cw[0]);
@@ -2824,52 +2848,159 @@ static __device__ __forceinline__ void t4i_gu_db8_n4_impl(
     for (int q = 0; q < 4; ++q)
       slab[0][q][wave * 32 + lane] = frag46_w8d<T6>(cw[q], P);
     m3_bar();
-    for (int ch = 0; ch < NCH; ++ch) {
-      const int buf = ch & 1;
-      const int kbase = ch * BK;
-      v2i xv[BK];
-      if (tt < ntt) {
+    if (has2) {
+      const int tt1 = tb0 + 8 + wave;
+      const int tok1 = 16 * tt1 + (lane & 15);
+      const bool live1 = tok1 < cnt;
+      const int xoff1 = (live1 ? rows[r0 + tok1] : 0) * K + 8 * h;
+      v8i b0 = {}, b1 = {}, b2 = {}, b3 = {};
+      for (int ch = 0; ch < NCH; ++ch) {
+        const int buf = ch & 1;
+        const int kbase = ch * BK;
+        v2i xv0[4], xv1[4];
+        // Half 0 (j = 0..3): load 4 X fragments per M-tile and consume shared LDS weights twice!
+        if (tt0 < ntt) {
 #pragma unroll
-        for (int j = 0; j < BK; ++j)
-          xv[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff, 16 * (kbase + j), 0));
-      }
-      // Issue next-chunk weight prefetch AFTER current-chunk X loads so FIFO loadcnt retires X first.
-      if (ch + 1 < NCH) {
-        const int nk = (ch + 1) * BK + wave;
-        ldw46_w8d<T6>(ws0, nk * tb, P, nw[0]);
-        ldw46_w8d<T6>(ws1, nk * tb, P, nw[1]);
-        ldw46_w8d<T6>(ws2, nk * tb, P, nw[2]);
-        ldw46_w8d<T6>(ws3, nk * tb, P, nw[3]);
-      }
-      if (tt < ntt) {
+          for (int j = 0; j < 4; ++j)
+            xv0[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff0, 16 * (kbase + j), 0));
+        }
+        if (tt1 < ntt) {
 #pragma unroll
-        for (int j = 0; j < BK; ++j) {
-          a0 = mmaq(slab[buf][0][j * 32 + lane], xv[j], a0);
-          a1 = mmaq(slab[buf][1][j * 32 + lane], xv[j], a1);
-          a2 = mmaq(slab[buf][2][j * 32 + lane], xv[j], a2);
-          a3 = mmaq(slab[buf][3][j * 32 + lane], xv[j], a3);
+          for (int j = 0; j < 4; ++j)
+            xv1[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff1, 16 * (kbase + j), 0));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const v2i w0 = slab[buf][0][j * 32 + lane];
+          const v2i w1 = slab[buf][1][j * 32 + lane];
+          const v2i w2 = slab[buf][2][j * 32 + lane];
+          const v2i w3 = slab[buf][3][j * 32 + lane];
+          if (tt0 < ntt) {
+            a0 = mmaq(w0, xv0[j], a0);
+            a1 = mmaq(w1, xv0[j], a1);
+            a2 = mmaq(w2, xv0[j], a2);
+            a3 = mmaq(w3, xv0[j], a3);
+          }
+          if (tt1 < ntt) {
+            b0 = mmaq(w0, xv1[j], b0);
+            b1 = mmaq(w1, xv1[j], b1);
+            b2 = mmaq(w2, xv1[j], b2);
+            b3 = mmaq(w3, xv1[j], b3);
+          }
+        }
+        // Half 1 (j = 4..7): load second half X, then prefetch next-chunk weights so FIFO loadcnt retires X first.
+        if (tt0 < ntt) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            xv0[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff0, 16 * (kbase + 4 + j), 0));
+        }
+        if (tt1 < ntt) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j)
+            xv1[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff1, 16 * (kbase + 4 + j), 0));
+        }
+        if (ch + 1 < NCH) {
+          const int nk = (ch + 1) * BK + wave;
+          ldw46_w8d<T6>(ws0, nk * tb, P, nw[0]);
+          ldw46_w8d<T6>(ws1, nk * tb, P, nw[1]);
+          ldw46_w8d<T6>(ws2, nk * tb, P, nw[2]);
+          ldw46_w8d<T6>(ws3, nk * tb, P, nw[3]);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const v2i w0 = slab[buf][0][(4 + j) * 32 + lane];
+          const v2i w1 = slab[buf][1][(4 + j) * 32 + lane];
+          const v2i w2 = slab[buf][2][(4 + j) * 32 + lane];
+          const v2i w3 = slab[buf][3][(4 + j) * 32 + lane];
+          if (tt0 < ntt) {
+            a0 = mmaq(w0, xv0[j], a0);
+            a1 = mmaq(w1, xv0[j], a1);
+            a2 = mmaq(w2, xv0[j], a2);
+            a3 = mmaq(w3, xv0[j], a3);
+          }
+          if (tt1 < ntt) {
+            b0 = mmaq(w0, xv1[j], b0);
+            b1 = mmaq(w1, xv1[j], b1);
+            b2 = mmaq(w2, xv1[j], b2);
+            b3 = mmaq(w3, xv1[j], b3);
+          }
+        }
+        if (ch + 1 < NCH) {
+          const int nbuf = buf ^ 1;
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            slab[nbuf][q][wave * 32 + lane] = frag46_w8d<T6>(nw[q], P);
+          m3_bar();
         }
       }
-      if (ch + 1 < NCH) {
-        const int nbuf = buf ^ 1;
+      if (live0) {
+        const int xr0 = rows[r0 + tok0];
+        const float s0 = sx[xr0];
+        const long long z0 = c256_ * (long long)sa[xr0];
+        epi_vec(a0, 4 * np + 0, r0 + tok0, s0, z0);
+        epi_vec(a1, 4 * np + 1, r0 + tok0, s0, z0);
+        epi_vec(a2, 4 * np + 2, r0 + tok0, s0, z0);
+        epi_vec(a3, 4 * np + 3, r0 + tok0, s0, z0);
+      }
+      if (live1) {
+        const int xr1 = rows[r0 + tok1];
+        const float s1 = sx[xr1];
+        const long long z1 = c256_ * (long long)sa[xr1];
+        epi_vec(b0, 4 * np + 0, r0 + tok1, s1, z1);
+        epi_vec(b1, 4 * np + 1, r0 + tok1, s1, z1);
+        epi_vec(b2, 4 * np + 2, r0 + tok1, s1, z1);
+        epi_vec(b3, 4 * np + 3, r0 + tok1, s1, z1);
+      }
+    } else {
+      for (int ch = 0; ch < NCH; ++ch) {
+        const int buf = ch & 1;
+        const int kbase = ch * BK;
+        v2i xv[BK];
+        if (tt0 < ntt) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q)
-          slab[nbuf][q][wave * 32 + lane] = frag46_w8d<T6>(nw[q], P);
-        m3_bar();
+          for (int j = 0; j < BK; ++j)
+            xv[j] = __builtin_bit_cast(v2i, __builtin_amdgcn_raw_buffer_load_b64(xs, xoff0, 16 * (kbase + j), 0));
+        }
+        // Issue next-chunk weight prefetch AFTER current-chunk X loads so FIFO loadcnt retires X first.
+        if (ch + 1 < NCH) {
+          const int nk = (ch + 1) * BK + wave;
+          ldw46_w8d<T6>(ws0, nk * tb, P, nw[0]);
+          ldw46_w8d<T6>(ws1, nk * tb, P, nw[1]);
+          ldw46_w8d<T6>(ws2, nk * tb, P, nw[2]);
+          ldw46_w8d<T6>(ws3, nk * tb, P, nw[3]);
+        }
+        if (tt0 < ntt) {
+#pragma unroll
+          for (int j = 0; j < BK; ++j) {
+            a0 = mmaq(slab[buf][0][j * 32 + lane], xv[j], a0);
+            a1 = mmaq(slab[buf][1][j * 32 + lane], xv[j], a1);
+            a2 = mmaq(slab[buf][2][j * 32 + lane], xv[j], a2);
+            a3 = mmaq(slab[buf][3][j * 32 + lane], xv[j], a3);
+          }
+        }
+        if (ch + 1 < NCH) {
+          const int nbuf = buf ^ 1;
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            slab[nbuf][q][wave * 32 + lane] = frag46_w8d<T6>(nw[q], P);
+          m3_bar();
+        }
+      }
+      if (live0) {
+        const int xr0 = rows[r0 + tok0];
+        const float s0 = sx[xr0];
+        const long long z0 = c256_ * (long long)sa[xr0];
+        epi_vec(a0, 4 * np + 0, r0 + tok0, s0, z0);
+        epi_vec(a1, 4 * np + 1, r0 + tok0, s0, z0);
+        epi_vec(a2, 4 * np + 2, r0 + tok0, s0, z0);
+        epi_vec(a3, 4 * np + 3, r0 + tok0, s0, z0);
       }
     }
-    if (live) {
-      const int xr = rows[r0 + tok];
-      epi(a0, 4 * np + 0, h, r0 + tok, xr, sx, sa, srow, N, Y, ku_, c256_);
-      epi(a1, 4 * np + 1, h, r0 + tok, xr, sx, sa, srow, N, Y, ku_, c256_);
-      epi(a2, 4 * np + 2, h, r0 + tok, xr, sx, sa, srow, N, Y, ku_, c256_);
-      epi(a3, 4 * np + 3, h, r0 + tok, xr, sx, sa, srow, N, Y, ku_, c256_);
-    }
-    if (tb0 + 8 < ntt) __syncthreads();
+    if (tb0 + 16 < ntt) __syncthreads();
   }
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 12))) void tqd4i_gu_pf_n4_g8(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) void tqd4i_gu_pf_n4_g8(
     const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
     const int* __restrict__ rows, const signed char* __restrict__ X,
     const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
@@ -2884,7 +3015,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
   else t4i_gu_db8_n4_impl<false>(rec, meta_, np, cnt, r0, rows, X, sx, sa, Y, slab);
 }
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 12))) void tqd4i_gu_pf_n4_g8_i512(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) void tqd4i_gu_pf_n4_g8_i512(
     const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
     const int* __restrict__ rows, const signed char* __restrict__ X,
     const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {

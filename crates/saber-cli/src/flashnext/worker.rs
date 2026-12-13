@@ -41,7 +41,7 @@ use super::kern::{Arena, ArenaSizes, Arg, Seed};
 use super::model::{self, Owned, Src, P};
 use super::plan::{self, geo_layers};
 use super::run::{
-    bf16_to_f32, consts, d2h_in, rope_table, warm, Boot, Cap, Demand, FnFlags, Prompt, TierRank,
+    bf16_to_f32, d2h_in, rope_table, warm, Boot, Cap, Demand, FnFlags, Prompt, TierRank,
     MAX_ROWS,
 };
 use super::serve::{self, Cmd, Job as SrvJob};
@@ -735,6 +735,48 @@ impl Drop for Child {
     }
 }
 
+/// Single-process TP=2 shared read-only pack handles + embeddings (avoids opening `.fitq` twice
+/// and duplicating ~509 MiB of host-RAM embeddings across rank 0 and rank 1).
+#[derive(Clone)]
+struct SharedBootRecs {
+    fitq: Option<Arc<saber_mem::fitq::FitqFile>>,
+    exl3: Option<Arc<saber_mem::exl3::Exl3Ckpt>>,
+    recs: Arc<PackRecs>,
+}
+
+/// Single-process TP=2 shared prefill staging rendezvous: rank 0 runs CPU embed + PLE gather once
+/// into its pinned staging buffers, rank 1 parallel-copies from rank 0's pinned buffers while rank
+/// 0's GPU DMA is already in flight (cuts prefill CPU PLE/embed work and DDR5 contention in half).
+struct SharedStage {
+    flags: [std::sync::atomic::AtomicBool; 2],
+    agree_bar: std::sync::Barrier,
+    ready: std::sync::Barrier,
+    done: std::sync::Barrier,
+    meta: std::sync::Mutex<Option<(usize, usize, usize, usize, saber_mem::ple_tier::PleCounts)>>,
+}
+
+impl SharedStage {
+    fn new() -> Self {
+        Self {
+            flags: [
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+            ],
+            agree_bar: std::sync::Barrier::new(2),
+            ready: std::sync::Barrier::new(2),
+            done: std::sync::Barrier::new(2),
+            meta: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn agree(&self, rank: u32, ok: bool) -> bool {
+        self.flags[rank as usize].store(ok, std::sync::atomic::Ordering::Release);
+        self.agree_bar.wait();
+        self.flags[0].load(std::sync::atomic::Ordering::Acquire)
+            && self.flags[1].load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Everything one rank owns (the boot's product).
 pub(super) struct Rank<'h, 'x> {
     tp: u32,
@@ -866,8 +908,10 @@ pub(super) struct Rank<'h, 'x> {
     ahead_gather: Option<(u64, u32, u32)>,
     /// FN119c: commit / decode applies of > 20 ms (`fnslow119`).
     slow119: u64,
-    /// FN57 (`--fn-pin auto`): the CPUs this rank's pick threads run on.
-    pick_cpus: Option<Vec<usize>>,
+    /// Shared persistent CCD-pinned CPU worker pool (PLE gather, embed dequant, `pick2`).
+    cpu_pool: Arc<saber_hip::CpuPool>,
+    /// Single-process TP=2 shared prefill PLE/embed staging rendezvous (`None` in 2-proc / TP=1).
+    shared_stage: Option<Arc<SharedStage>>,
     /// FN57: every pick of the run -- (picks, rows, rows whose logits were read, read ms, seam ms,
     /// exchange ms).
     pick_acc: (u64, u64, u64, f64, f64, f64),
@@ -886,6 +930,12 @@ pub(super) struct Rank<'h, 'x> {
     /// per-chunk 64 MiB zero-fill page faults and pageable H2D bounce copies).
     pf_ple_pin: Option<saber_hip::PinnedBuf>,
     pf_emb_pin: Option<saber_hip::PinnedBuf>,
+    /// Reusable pinned staging for prefill chunk constants + KV append tables (eliminates 3-4
+    /// blocking `hipStreamSynchronize` H2Ds before layer 0).
+    pf_const_pin: Option<saber_hip::PinnedBuf>,
+    /// Pre-allocated prefill timing event pair (avoids per-chunk `create_event`/`Drop` `Deps::All`
+    /// background-lane drains).
+    pf_ev: Option<(saber_hip::Event, saber_hip::Event)>,
     /// FN119e (`--fn-first-step chunk`): the caller asks `prefill` to stage the K-side front under
     /// the last chunk and issue it after the pick (`front_want`); it ran (`front_done`, taken by
     /// `Cmd::First`); the chunk's last logits row's backup read (the dense fallback reads it).
@@ -1537,6 +1587,8 @@ pub(super) struct PleOv {
     ev: (saber_hip::Event, saber_hip::Event, saber_hip::Event),
     /// The pre-gathers since the last decode step: (host ms, rows, cache hits, drive reads).
     pre: (f64, u64, u64, u64),
+    /// Reusable scratch buffer for `ple_late` (avoids per-step heap allocation).
+    late_buf: Vec<u8>,
 }
 
 /// FN58b: the late rows `(row, ids)` gathered in ONE batch into `staged` at their rows; returns
@@ -1544,6 +1596,7 @@ pub(super) struct PleOv {
 fn ple_late(
     ple: &mut PleTier,
     staged: &mut [u8],
+    late_buf: &mut Vec<u8>,
     late: &[(usize, Vec<u64>)],
 ) -> anyhow::Result<(u64, u64)> {
     if late.is_empty() {
@@ -1556,9 +1609,13 @@ fn ple_late(
         "a PLE row of {} ids",
         late[0].1.len()
     );
-    let mut buf = vec![0u8; late.len() * rb];
+    let need = late.len() * rb;
+    if late_buf.len() < need {
+        late_buf.resize(need, 0);
+    }
+    let buf = &mut late_buf[..need];
     let g = ple
-        .gather(&ids, &mut buf)
+        .gather(&ids, buf)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     for (k, (r, _)) in late.iter().enumerate() {
         staged[r * rb..(r + 1) * rb].copy_from_slice(&buf[k * rb..(k + 1) * rb]);
@@ -2397,6 +2454,151 @@ pub fn engine_worker(
         println!("fnmalloc rank{rank}: dynamic (glibc's adaptive thresholds; the control)");
     }
     let t_boot = Instant::now();
+    // Single-process dual-GPU TP=2 (`SABER_ONE_PROC=1`): runs both ranks as dedicated threads
+    // inside one process over `ThreadPairExchange::pair_unbounded` + direct UVA P2P pointers
+    // (no child process, no `/dev/shm` ShmLine, no `hipIpcOpenMemHandle`).
+    let one_proc =
+        tp_size == 2 && rank == 0 && std::env::var("SABER_ONE_PROC").as_deref() == Ok("1");
+    if one_proc {
+        println!(
+            "fnworker: single-process dual-GPU TP=2 enabled (SABER_ONE_PROC=1; ThreadPairExchange + direct UVA P2P + shared PackRecs/PLE stage)"
+        );
+        // Open FITQ/EXL3 + host embeddings ONCE and share via Arc across both ranks.
+        let shared_fitq = if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+            let t_fq = Instant::now();
+            let fq = Arc::new(saber_mem::fitq::FitqFile::open(&fp)?);
+            println!(
+                "fitq shared: native FITQ container {} ({} tensors, signature verified once) opened in {:.0} ms (FITQ by Morrowmake, Apache-2.0)",
+                fp.display(),
+                fq.tensors.len(),
+                t_fq.elapsed().as_secs_f64() * 1e3
+            );
+            Some(fq)
+        } else {
+            None
+        };
+        let shared_exl3 = if shared_fitq.is_none() {
+            if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+                let t_e3 = Instant::now();
+                let ck = Arc::new(saber_mem::exl3::Exl3Ckpt::open(&mdir)?);
+                println!(
+                    "exl3 shared: native EXL3 v2 checkpoint {} opened once in {:.0} ms",
+                    mdir.display(),
+                    t_e3.elapsed().as_secs_f64() * 1e3
+                );
+                Some(ck)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let shared_recs = Arc::new(match (&shared_fitq, &shared_exl3) {
+            (Some(fq), _) => PackRecs::open_fitq_tp(Arc::clone(fq), ckpt, tp_size),
+            (_, Some(ck)) => PackRecs::open_exl3(Arc::clone(ck), ckpt),
+            (None, None) => PackRecs::open(pack, ckpt)?,
+        });
+        if super::run::ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
+            let t = Instant::now();
+            let n = if shared_recs.fitq().is_some() {
+                shared_recs.embed_int8row_from_fitq()?
+            } else {
+                shared_recs.embed_int8row_to_ram(&pack.join("ple/ple_index.json"))?
+            };
+            println!(
+                "fitqi4 shared: int8row embedding in host RAM once -- {n} B (shared across both ranks) in {:.0} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if (f.ple_form()?.embed || super::df2spec::drafter(f) || shared_recs.exl3().is_some())
+            && super::run::ple_source_kind(f)? != PleSourceKind::FitqInt8Row
+        {
+            let t = Instant::now();
+            let n = shared_recs.embed_to_ram(64)?;
+            println!(
+                "fnple121 shared: embedding table in host RAM once -- {n} B (shared across both ranks) in {:.0} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let shared_boot = SharedBootRecs {
+            fitq: shared_fitq,
+            exl3: shared_exl3,
+            recs: shared_recs,
+        };
+        let shared_stage = Arc::new(SharedStage::new());
+        let (ex0, ex1) = saber_exec::peer::ThreadPairExchange::pair_unbounded();
+        let peer0 = RankPeer::new(Arc::new(ex0));
+        let peer1 = RankPeer::new(Arc::new(ex1));
+        let boot1 = boot.clone();
+        let shared_boot1 = shared_boot.clone();
+        let shared_stage1 = Arc::clone(&shared_stage);
+        let (r0, r1) = std::thread::scope(|sc| {
+            let h1 = std::thread::Builder::new()
+                .name("fn-rank1".to_string())
+                .spawn_scoped(sc, || -> anyhow::Result<()> {
+                    let hip1 = crate::open_hip_named(hip_lib, "saber-hip-1")?;
+                    let res = run_rank(
+                        &hip1,
+                        1,
+                        Some(peer1),
+                        Some(shared_boot1),
+                        Some(shared_stage1),
+                        boot1,
+                        pack,
+                        ckpt,
+                        cfg,
+                        prebuilt,
+                        prompts,
+                        out,
+                        f,
+                        t_boot,
+                    );
+                    drop(hip1);
+                    if let Err(e) = &res {
+                        println!("fnworker rank1: FAILED: {e:#}");
+                        saber_serve::fatal::set(1, format!("{e:#}"));
+                    }
+                    res
+                });
+            let r0 = (|| -> anyhow::Result<()> {
+                let hip0 = crate::open_hip_named(hip_lib, "saber-hip-0")?;
+                let res = run_rank(
+                    &hip0,
+                    0,
+                    Some(peer0),
+                    Some(shared_boot),
+                    Some(shared_stage),
+                    boot,
+                    pack,
+                    ckpt,
+                    cfg,
+                    prebuilt,
+                    prompts,
+                    out,
+                    f,
+                    t_boot,
+                );
+                drop(hip0);
+                if let Err(e) = &res {
+                    println!("fnworker rank0: FAILED: {e:#}");
+                    saber_serve::fatal::set(0, format!("{e:#}"));
+                }
+                res
+            })();
+            let r1 = match h1 {
+                Ok(h) => match h.join() {
+                    Ok(res) => res,
+                    Err(_) => {
+                        saber_serve::fatal::set(1, "rank 1 thread panicked".to_string());
+                        Err(anyhow::anyhow!("rank 1 thread panicked"))
+                    }
+                },
+                Err(e) => Err(anyhow::anyhow!("spawning rank 1 thread: {e}")),
+            };
+            (r0, r1)
+        });
+        return r0.and(r1);
+    }
     // ---- the pair: rank 0 spawns rank 1 (same argv + the rank and the port) and accepts it
     let mut child = Child(None);
     // FN73: rank 0 watches rank 1 (an unasked exit = the process's fatal; rank 1's stderr is
@@ -2434,7 +2636,7 @@ pub fn engine_worker(
     };
     let hip = crate::open_hip(hip_lib)?;
     let r = run_rank(
-        &hip, rank, peer, boot, pack, ckpt, cfg, prebuilt, prompts, out, f, t_boot,
+        &hip, rank, peer, None, None, boot, pack, ckpt, cfg, prebuilt, prompts, out, f, t_boot,
     );
     drop(hip);
     if let Err(e) = &r {
@@ -2468,6 +2670,8 @@ fn run_rank(
     hip: &HipThread,
     rank: u32,
     peer: Option<RankPeer>,
+    shared_boot: Option<SharedBootRecs>,
+    shared_stage: Option<Arc<SharedStage>>,
     boot: Boot,
     pack: &Path,
     ckpt: &Path,
@@ -2563,65 +2767,70 @@ fn run_rank(
             p.source
         );
     }
-    let fitq_file = if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
-        let t_fq = Instant::now();
-        let fq = Arc::new(saber_mem::fitq::FitqFile::open(&fp)?);
-        println!(
-            "fitq rank{rank}: native FITQ container {} ({} tensors, signature verified) opened in {:.0} ms (FITQ by Morrowmake, Apache-2.0)",
-            fp.display(),
-            fq.tensors.len(),
-            t_fq.elapsed().as_secs_f64() * 1e3
-        );
-        Some(fq)
+    let (fitq_file, exl3_ckpt, recs) = if let Some(sb) = shared_boot {
+        (sb.fitq, sb.exl3, sb.recs)
     } else {
-        None
-    };
-    let exl3_ckpt = if fitq_file.is_none() {
-        if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
-            let t_e3 = Instant::now();
-            let ck = Arc::new(saber_mem::exl3::Exl3Ckpt::open(&mdir)?);
+        let fitq_file = if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+            let t_fq = Instant::now();
+            let fq = Arc::new(saber_mem::fitq::FitqFile::open(&fp)?);
             println!(
-                "exl3 rank{rank}: native EXL3 v2 checkpoint {} opened in {:.0} ms",
-                mdir.display(),
-                t_e3.elapsed().as_secs_f64() * 1e3
+                "fitq rank{rank}: native FITQ container {} ({} tensors, signature verified) opened in {:.0} ms (FITQ by Morrowmake, Apache-2.0)",
+                fp.display(),
+                fq.tensors.len(),
+                t_fq.elapsed().as_secs_f64() * 1e3
             );
-            Some(ck)
+            Some(fq)
         } else {
             None
-        }
-    } else {
-        None
-    };
-    let recs = match (&fitq_file, &exl3_ckpt) {
-        (Some(fq), _) => PackRecs::open_fitq_tp(Arc::clone(fq), ckpt, tp_size),
-        (_, Some(ck)) => PackRecs::open_exl3(Arc::clone(ck), ckpt),
-        (None, None) => PackRecs::open(pack, ckpt)?,
-    };
-    // FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ int8row embedding in host RAM
-    if super::run::ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
-        let t = Instant::now();
-        let n = if recs.fitq().is_some() {
-            recs.embed_int8row_from_fitq()?
-        } else {
-            recs.embed_int8row_to_ram(&pack.join("ple/ple_index.json"))?
         };
-        println!(
-            "fitqi4 rank{rank}: int8row embedding in host RAM -- {n} B (FITQ by Morrowmake, Apache-2.0) in {:.0} ms; every host embedding gather dequantizes from it",
-            t.elapsed().as_secs_f64() * 1e3
-        );
-    }
-    // FN121 (`--fn-ple-prefetch embed`) / QW4-DF2 Phase 2b / native EXL3: keep the token-embedding
-    // table in host RAM so every DFlash2 `draft_b` and decode step gathers embeddings from RAM.
-    if (f.ple_form()?.embed || super::df2spec::drafter(f) || recs.exl3().is_some())
-        && super::run::ple_source_kind(f)? != PleSourceKind::FitqInt8Row
-    {
-        let t = Instant::now();
-        let n = recs.embed_to_ram(64)?;
-        println!(
-            "fnple121 rank{rank}: embedding table in host RAM -- {n} B (both halves, unpinned; 68 rows checked == the file's) in {:.0} ms; every host embedding gather reads it",
-            t.elapsed().as_secs_f64() * 1e3
-        );
-    }
+        let exl3_ckpt = if fitq_file.is_none() {
+            if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+                let t_e3 = Instant::now();
+                let ck = Arc::new(saber_mem::exl3::Exl3Ckpt::open(&mdir)?);
+                println!(
+                    "exl3 rank{rank}: native EXL3 v2 checkpoint {} opened in {:.0} ms",
+                    mdir.display(),
+                    t_e3.elapsed().as_secs_f64() * 1e3
+                );
+                Some(ck)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let recs = Arc::new(match (&fitq_file, &exl3_ckpt) {
+            (Some(fq), _) => PackRecs::open_fitq_tp(Arc::clone(fq), ckpt, tp_size),
+            (_, Some(ck)) => PackRecs::open_exl3(Arc::clone(ck), ckpt),
+            (None, None) => PackRecs::open(pack, ckpt)?,
+        });
+        // FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ int8row embedding in host RAM
+        if super::run::ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
+            let t = Instant::now();
+            let n = if recs.fitq().is_some() {
+                recs.embed_int8row_from_fitq()?
+            } else {
+                recs.embed_int8row_to_ram(&pack.join("ple/ple_index.json"))?
+            };
+            println!(
+                "fitqi4 rank{rank}: int8row embedding in host RAM -- {n} B (FITQ by Morrowmake, Apache-2.0) in {:.0} ms; every host embedding gather dequantizes from it",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        // FN121 (`--fn-ple-prefetch embed`) / QW4-DF2 Phase 2b / native EXL3: keep the token-embedding
+        // table in host RAM so every DFlash2 `draft_b` and decode step gathers embeddings from RAM.
+        if (f.ple_form()?.embed || super::df2spec::drafter(f) || recs.exl3().is_some())
+            && super::run::ple_source_kind(f)? != PleSourceKind::FitqInt8Row
+        {
+            let t = Instant::now();
+            let n = recs.embed_to_ram(64)?;
+            println!(
+                "fnple121 rank{rank}: embedding table in host RAM -- {n} B (both halves, unpinned; 68 rows checked == the file's) in {:.0} ms; every host embedding gather reads it",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        (fitq_file, exl3_ckpt, recs)
+    };
     let mut decls = decls;
     let t46 = f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
         && fitq_file
@@ -2727,7 +2936,16 @@ fn run_rank(
     };
     let pick_cpus = if f.pin_threads() {
         let (hc, pc) = pin_law(rank)?;
-        let tids = saber_hip::affinity::threads_named("saber-hip");
+        let tids = if peer.as_ref().is_some_and(RankPeer::is_in_process) {
+            let name = format!("saber-hip-{rank}");
+            let mut found = saber_hip::affinity::threads_named(&name);
+            if !found.contains(&hip.tid()) {
+                found.push(hip.tid());
+            }
+            found
+        } else {
+            saber_hip::affinity::threads_named("saber-hip")
+        };
         for &t in &tids {
             saber_hip::affinity::pin_thread(t, &hc)?;
         }
@@ -2762,13 +2980,36 @@ fn run_rank(
     let mut st = [ArState::default(); 2];
     let _ar_ipc = if let Some(peer) = peer.as_ref() {
         let mine = dev.ar_alloc(&arules, ar_mb)?;
-        // the reduce's peer-visible regions cross as IPC handles (the 27B's form)
-        let (hs, hf) = {
-            let a = dev.ar.as_ref().context("ar")?;
-            (hip.ipc_export(&a.0)?, hip.ipc_export(&a.1)?)
+        let (ps_, pf_) = if peer.is_in_process() {
+            // Single-process TP=2: enable peer access and exchange raw UVA addresses directly
+            // (`hipIpcOpenMemHandle` returns `hipErrorInvalidContext` within the same process).
+            match hip.enable_peer_access(peer.peer_rank() as i32) {
+                Ok(()) => {}
+                Err(e) if e.hip_status() == Some(saber_hip::HipError::PeerAccessAlreadyEnabled) => {
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let ps_u64 = peer.swap_addr("fn.ar.scratch.addr", mine.scratch)?;
+            let pf_u64 = peer.swap_addr("fn.ar.flags.addr", mine.flags)?;
+            (
+                saber_hip::DeviceAddr::NULL
+                    .offset(ps_u64)
+                    .context("peer ar scratch addr")?,
+                saber_hip::DeviceAddr::NULL
+                    .offset(pf_u64)
+                    .context("peer ar flags addr")?,
+            )
+        } else {
+            // Multi-process TP=2: export/import peer-visible regions via IPC handles.
+            let (hs, hf) = {
+                let a = dev.ar.as_ref().context("ar")?;
+                (hip.ipc_export(&a.0)?, hip.ipc_export(&a.1)?)
+            };
+            (
+                hip.ipc_import(peer.swap_handle("fn.ar.scratch", hs)?)?,
+                hip.ipc_import(peer.swap_handle("fn.ar.flags", hf)?)?,
+            )
         };
-        let ps_ = hip.ipc_import(peer.swap_handle("fn.ar.scratch", hs)?)?;
-        let pf_ = hip.ipc_import(peer.swap_handle("fn.ar.flags", hf)?)?;
         let theirs = ArState {
             scratch: ps_.as_u64(),
             flags: pf_.as_u64(),
@@ -3970,8 +4211,22 @@ fn run_rank(
     } else {
         super::run::ple_cache_rows(f, &idx)
     };
+    let pool_threads = pick_cpus.as_ref().map_or_else(
+        || {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 6))
+                .unwrap_or(4)
+        },
+        |c| c.len().clamp(1, 6),
+    );
+    let cpu_pool = Arc::new(saber_hip::CpuPool::new(
+        pool_threads,
+        pick_cpus.as_deref(),
+        &format!("saber-cpu-r{rank}"),
+    ));
     let mut ple = PleTier::new(idx, OpenMode::Direct, f.xtier.ple_qd_prefill, cache_rows)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    ple.set_cpu_pool(Arc::clone(&cpu_pool));
     // FN121: the per-batch read log under `--fn-ple-trace`
     ple.set_read_log(f.fn_ple_trace.is_some());
     if f.fn_ple_resident {
@@ -4803,6 +5058,7 @@ fn run_rank(
                     hip.create_event(EventFlags::Default)?,
                 ),
                 pre: (0.0, 0, 0, 0),
+                late_buf: Vec::new(),
             })
         } else {
             None
@@ -4870,7 +5126,8 @@ fn run_rank(
         cstop: None,
         ahead_gather: None,
         slow119: 0,
-        pick_cpus,
+        cpu_pool,
+        shared_stage,
         pick_acc: (0, 0, 0, 0.0, 0.0, 0.0),
         f116: Vec::new(),
         f116_chunk_end: None,
@@ -4879,6 +5136,8 @@ fn run_rank(
         pf178: Pf178::default(),
         pf_ple_pin: None,
         pf_emb_pin: None,
+        pf_const_pin: None,
+        pf_ev: None,
         front_want: false,
         front_done: false,
         lg_backup: None,
@@ -5034,6 +5293,13 @@ fn run_rank(
         }
         if let Some(tw) = rk.trace.as_mut() {
             println!("{}", tw.finish()?);
+        }
+        if let Some(peer) = rk.peer.as_ref() {
+            if peer.is_in_process() && r.is_ok() {
+                let _ = rk.hip.sync_stream(&rk.dev.stream);
+                let _ = rk.hip.sync_stream(&rk.dev.ar_stream);
+                let _ = peer.rendezvous("fn13.drop");
+            }
         }
         return r;
     }
@@ -5425,6 +5691,13 @@ fn run_rank(
     }
     if let Some(tw) = rk.trace.as_mut() {
         println!("{}", tw.finish()?);
+    }
+    if let Some(peer) = rk.peer.as_ref() {
+        if peer.is_in_process() {
+            let _ = rk.hip.sync_stream(&rk.dev.stream);
+            let _ = rk.hip.sync_stream(&rk.dev.ar_stream);
+            let _ = peer.rendezvous("fn13.drop");
+        }
     }
     Ok(())
 }
@@ -9139,6 +9412,10 @@ fn prefill_with(
         let ple_rb = super::run::geo_ple_token_bytes() as usize;
         let emb_rb = super::store::embed_row_bytes() as usize;
         let use_pin = pre.is_none() && n_rows >= 256;
+        let use_shared = match rk.shared_stage.as_ref() {
+            Some(sh) if n_rows >= 256 => sh.agree(rk.rank, use_pin),
+            _ => false,
+        };
         let (mut ple_pin, mut emb_pin) = if use_pin {
             let need_ple = n_rows * ple_rb;
             let need_emb = n_rows * emb_rb;
@@ -9162,20 +9439,75 @@ fn prefill_with(
         };
         l[0] = ms(t0);
         let g0 = Instant::now();
+        let mut shared_r0_hold = false;
         let (c, e) = if let (Some(pp), Some(ep)) = (ple_pin.as_mut(), emb_pin.as_mut()) {
-            // QW4-W6c: overlap PLE gather + embedding dequant directly into reusable pinned buffers.
-            let pid_slice = &pids[a * npid..b * npid];
-            let id_slice = &ids[a..b];
-            let ple_dst = &mut pp.as_mut_slice()[..n_rows * ple_rb];
-            let emb_dst = &mut ep.as_mut_slice()[..n_rows * emb_rb];
-            let (ple_res, emb_res) = std::thread::scope(|s| {
-                let h = s.spawn(|| super::store::embed_rows_into(recs, id_slice, emb_dst));
-                let pr = ple.gather(pid_slice, ple_dst);
-                let er = h.join().expect("embed_rows_into thread panicked");
-                (pr, er)
-            });
-            emb_res?;
-            (ple_res.map_err(|e| anyhow::anyhow!("{e}"))?, Vec::new())
+            let ple_len = n_rows * ple_rb;
+            let emb_len = n_rows * emb_rb;
+            if use_shared {
+                let sh = rk.shared_stage.as_ref().expect("shared_stage");
+                if rk.rank == 0 {
+                    let pid_slice = &pids[a * npid..b * npid];
+                    let id_slice = &ids[a..b];
+                    let ple_dst = &mut pp.as_mut_slice()[..ple_len];
+                    let emb_dst = &mut ep.as_mut_slice()[..emb_len];
+                    super::store::embed_rows_into_pool(recs, id_slice, emb_dst, Some(&rk.cpu_pool))?;
+                    let counts = ple
+                        .gather(pid_slice, ple_dst)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    *sh.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                        ep.as_slice().as_ptr() as usize,
+                        emb_len,
+                        pp.as_slice().as_ptr() as usize,
+                        ple_len,
+                        counts,
+                    ));
+                    sh.ready.wait();
+                    shared_r0_hold = true;
+                    (counts, Vec::new())
+                } else {
+                    sh.ready.wait();
+                    let (src_emb, elen, src_ple, plen, counts) = sh
+                        .meta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .expect("rank0 shared_stage meta");
+                    debug_assert_eq!(elen, emb_len);
+                    debug_assert_eq!(plen, ple_len);
+                    // SAFETY: rank 0 keeps `ep` and `pp` alive and immutable until `sh.done.wait()`.
+                    let emb_src = unsafe { std::slice::from_raw_parts(src_emb as *const u8, elen) };
+                    let ple_src = unsafe { std::slice::from_raw_parts(src_ple as *const u8, plen) };
+                    let chunk_e = elen.div_ceil(rk.cpu_pool.threads()).max(65536);
+                    rk.cpu_pool.parallel_chunks_mut(
+                        &mut ep.as_mut_slice()[..elen],
+                        chunk_e,
+                        |ci, dst| {
+                            let off = ci * chunk_e;
+                            dst.copy_from_slice(&emb_src[off..off + dst.len()]);
+                        },
+                    );
+                    let chunk_p = plen.div_ceil(rk.cpu_pool.threads()).max(65536);
+                    rk.cpu_pool.parallel_chunks_mut(
+                        &mut pp.as_mut_slice()[..plen],
+                        chunk_p,
+                        |ci, dst| {
+                            let off = ci * chunk_p;
+                            dst.copy_from_slice(&ple_src[off..off + dst.len()]);
+                        },
+                    );
+                    sh.done.wait();
+                    (counts, Vec::new())
+                }
+            } else {
+                // QW4-W6c + bottom-runtime consolidation: run embed dequant + PLE gather on the rank's
+                // single CCD-pinned persistent CpuPool (zero thread spawns, zero nested oversubscription).
+                let pid_slice = &pids[a * npid..b * npid];
+                let id_slice = &ids[a..b];
+                let ple_dst = &mut pp.as_mut_slice()[..ple_len];
+                let emb_dst = &mut ep.as_mut_slice()[..emb_len];
+                super::store::embed_rows_into_pool(recs, id_slice, emb_dst, Some(&rk.cpu_pool))?;
+                let ple_res = ple.gather(pid_slice, ple_dst);
+                (ple_res.map_err(|e| anyhow::anyhow!("{e}"))?, Vec::new())
+            }
         } else {
             match pre.as_ref() {
                 Some((p, _)) if p.used => (saber_mem::ple_tier::PleCounts::default(), Vec::new()),
@@ -9196,45 +9528,117 @@ fn prefill_with(
         l[1] = ms(g0);
         l[2] = 0.0;
         let t0 = Instant::now();
-        let (e_slice, staged_slice): (&[u8], &[u8]) =
-            if let (Some(pp), Some(ep)) = (ple_pin.as_ref(), emb_pin.as_ref()) {
-                (
-                    &ep.as_slice()[..n_rows * emb_rb],
-                    &pp.as_slice()[..n_rows * ple_rb],
-                )
-            } else {
-                match pre.as_ref() {
-                    Some((p, o)) => {
-                        let eb = p.emb.len() / p.ids.len();
-                        (
-                            &p.emb[o * eb..(o + n_rows) * eb],
-                            &p.staged[o * ple_rb..(o + n_rows) * ple_rb],
-                        )
-                    }
-                    None => (&e[..], &staged[..]),
+        if let (Some(pp), Some(ep)) = (ple_pin.as_ref(), emb_pin.as_ref()) {
+            let emb_bytes = (n_rows * emb_rb) as u64;
+            let ple_bytes = (n_rows * ple_rb) as u64;
+            buf_need(rk, u32::try_from(n_rows)?, "the token embeddings")?;
+            buf_need(rk, u32::try_from(n_rows)?, "the PLE rows")?;
+            ensure!(
+                emb_bytes <= rk.emb.len,
+                "FN100: the token embeddings: {emb_bytes} B into a {} B buffer",
+                rk.emb.len
+            );
+            ensure!(
+                ple_bytes <= rk.rows.len,
+                "FN100: the PLE rows: {ple_bytes} B into a {} B buffer",
+                rk.rows.len
+            );
+            if let Some(im) = img.as_ref() {
+                rk.hip.run_batch(&[saber_hip::Job::MemcpyPinned {
+                    dev: &rk.emb.own,
+                    dev_offset: rk.emb.off,
+                    host: ep,
+                    host_offset: 0,
+                    bytes: emb_bytes,
+                    kind: saber_hip::MemcpyKind::HostToDevice,
+                    stream: &rk.dev.stream,
+                }])?;
+                l[3] = ms(t0);
+                let runs = im.rope.scatter_runs(base + a as u32, (b - a) as u32);
+                if !runs.is_empty() {
+                    let v = rk.vis.as_mut().context("image rows on a text-only boot")?;
+                    v.scatter(
+                        rk.hip,
+                        &rk.dev.stream,
+                        im.epoch,
+                        &runs,
+                        &rk.emb.own,
+                        rk.emb.off,
+                    )?;
                 }
+                let t0 = Instant::now();
+                rk.hip.run_batch(&[saber_hip::Job::MemcpyPinned {
+                    dev: &rk.rows.own,
+                    dev_offset: rk.rows.off,
+                    host: pp,
+                    host_offset: 0,
+                    bytes: ple_bytes,
+                    kind: saber_hip::MemcpyKind::HostToDevice,
+                    stream: &rk.dev.stream,
+                }])?;
+                l[4] = ms(t0);
+            } else {
+                rk.hip.run_batch(&[
+                    saber_hip::Job::MemcpyPinned {
+                        dev: &rk.emb.own,
+                        dev_offset: rk.emb.off,
+                        host: ep,
+                        host_offset: 0,
+                        bytes: emb_bytes,
+                        kind: saber_hip::MemcpyKind::HostToDevice,
+                        stream: &rk.dev.stream,
+                    },
+                    saber_hip::Job::MemcpyPinned {
+                        dev: &rk.rows.own,
+                        dev_offset: rk.rows.off,
+                        host: pp,
+                        host_offset: 0,
+                        bytes: ple_bytes,
+                        kind: saber_hip::MemcpyKind::HostToDevice,
+                        stream: &rk.dev.stream,
+                    },
+                ])?;
+                l[3] = ms(t0);
+                l[4] = 0.0;
+            }
+        } else {
+            let (e_slice, staged_slice): (&[u8], &[u8]) = match pre.as_ref() {
+                Some((p, o)) => {
+                    let eb = p.emb.len() / p.ids.len();
+                    (
+                        &p.emb[o * eb..(o + n_rows) * eb],
+                        &p.staged[o * ple_rb..(o + n_rows) * ple_rb],
+                    )
+                }
+                None => (&e[..], &staged[..]),
             };
-        buf_h2d(rk, BufK::Emb, e_slice)?;
-        l[3] = ms(t0);
-        if let Some(im) = img.as_ref() {
-            // FN55b: the tower's rows over the image tokens' embedding rows, BEFORE layer 0's
-            // hyper-connection expansion (upstream merges into `embed_tokens`' output)
-            let runs = im.rope.scatter_runs(base + a as u32, (b - a) as u32);
-            if !runs.is_empty() {
-                let v = rk.vis.as_mut().context("image rows on a text-only boot")?;
-                v.scatter(
-                    rk.hip,
-                    &rk.dev.stream,
-                    im.epoch,
-                    &runs,
-                    &rk.emb.own,
-                    rk.emb.off,
-                )?;
+            buf_h2d(rk, BufK::Emb, e_slice)?;
+            l[3] = ms(t0);
+            if let Some(im) = img.as_ref() {
+                // FN55b: the tower's rows over the image tokens' embedding rows, BEFORE layer 0's
+                // hyper-connection expansion (upstream merges into `embed_tokens`' output)
+                let runs = im.rope.scatter_runs(base + a as u32, (b - a) as u32);
+                if !runs.is_empty() {
+                    let v = rk.vis.as_mut().context("image rows on a text-only boot")?;
+                    v.scatter(
+                        rk.hip,
+                        &rk.dev.stream,
+                        im.epoch,
+                        &runs,
+                        &rk.emb.own,
+                        rk.emb.off,
+                    )?;
+                }
+            }
+            let t0 = Instant::now();
+            buf_h2d(rk, BufK::Rows, staged_slice)?;
+            l[4] = ms(t0);
+        }
+        if shared_r0_hold {
+            if let Some(sh) = rk.shared_stage.as_ref() {
+                sh.done.wait();
             }
         }
-        let t0 = Instant::now();
-        buf_h2d(rk, BufK::Rows, staged_slice)?;
-        l[4] = ms(t0);
         if let Some(pp) = ple_pin {
             rk.pf_ple_pin = Some(pp);
         }
@@ -9268,10 +9672,13 @@ fn prefill_with(
     } else {
         vec![(0, m_all)]
     };
-    let ev = (
-        rk.hip.create_event(EventFlags::Default)?,
-        rk.hip.create_event(EventFlags::Default)?,
-    );
+    let ev = match rk.pf_ev.take() {
+        Some(pair) => pair,
+        None => (
+            rk.hip.create_event(EventFlags::Default)?,
+            rk.hip.create_event(EventFlags::Default)?,
+        ),
+    };
     let launches0 = rk.dev.launches;
     let mut out = None;
     for (ci, &(a, b)) in cuts.iter().enumerate() {
@@ -9676,6 +10083,7 @@ fn prefill_with(
         }
     }
     let lg = out.context("no last chunk")?;
+    rk.pf_ev = Some(ev);
     rk.last_lg = lg;
     if cap.is_some() {
         let pk = pick(rk, lg, 1, true)?;
@@ -10636,28 +11044,16 @@ pub(super) fn pick2(
         let par = if rk.lev.pick { pick_threads(rows) } else { 1 };
         if par > 1 {
             let per = rows.div_ceil(par);
-            let cpus = rk.pick_cpus.clone();
-            let parts: Vec<Vec<u8>> = std::thread::scope(|sc| {
-                let hs: Vec<_> = (0..rows)
-                    .step_by(per)
-                    .map(|r0| {
-                        let frame_half = &frame_half;
-                        let cpus = cpus.as_deref();
-                        sc.spawn(move || {
-                            if let Some(c) = cpus {
-                                let _ = saber_hip::affinity::pin_current_thread(c);
-                            }
-                            let mut v = Vec::with_capacity(per * (SEAM_K * 8 + 16));
-                            for r in r0..(r0 + per).min(rows) {
-                                frame_half(r, h_idx, dtop_half, &mut v);
-                            }
-                            v
-                        })
-                    })
-                    .collect();
-                hs.into_iter()
-                    .map(|h| h.join().expect("a pick thread panicked"))
-                    .collect()
+            let n_parts = rows.div_ceil(per);
+            let mut parts: Vec<Vec<u8>> = (0..n_parts)
+                .map(|_| Vec::with_capacity(per * (SEAM_K * 8 + 16)))
+                .collect();
+            rk.cpu_pool.parallel_chunks_mut(&mut parts, 1, |ci, slot| {
+                let r0 = ci * per;
+                let v = &mut slot[0];
+                for r in r0..(r0 + per).min(rows) {
+                    frame_half(r, h_idx, dtop_half, v);
+                }
             });
             for p in parts {
                 out.extend_from_slice(&p);
@@ -12322,51 +12718,108 @@ fn kv_extend_at(
 
 /// FN45b2: [`consts`] for a prefill chunk / drafter piece of the sequence at pool slot `slot`
 /// under the tiered KV: the step law, the chunk's per-layer append slots at the constants'
-/// [`KV_PREFILL_OFF`], the chunk's row of each layer's page table. The flat pools: `consts`.
+/// [`KV_PREFILL_OFF`], the chunk's row of each layer's page table. Staged into a reusable pinned
+/// buffer and submitted in one async `run_batch` (zero blocking `hipStreamSynchronize` stalls).
 fn kv_consts(
-    rk: &Rank<'_, '_>,
+    rk: &mut Rank<'_, '_>,
     m: u32,
     p0: u32,
     chunk: u32,
     slot: u32,
 ) -> anyhow::Result<ChunkConsts> {
-    let mut cc = consts(&rk.dev, 0, m, p0, chunk)?;
-    if let Some(im) = rk.ropes.get(slot as usize).cloned().flatten() {
-        // FN55b: an image sequence's rows at its M-RoPE positions (the QSA attention's rope, the
-        // indexer's queries, and -- through the ring's 3-D positions -- its compressed keys at
-        // each group's first token); `pos` (the KV slot, the causal mask) stays the index
-        let rows: Vec<_> = (0..m).map(|r| (Some(&im.rope), p0 + r)).collect();
-        let p3 = super::vision::pos3_of(&rows);
-        let b: Vec<u8> = p3.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let off = cc.pos3 - rk.dev.consts.addr().as_u64();
-        rk.hip
-            .memcpy_h2d_at_blocking(&rk.dev.consts, off, &b, &rk.dev.stream)?;
-    }
-    let Some(k) = rk.pools.kvt.as_ref() else {
-        return Ok(cc);
-    };
-    let mut k = k.borrow_mut();
-    k.begin(rk.hip, &rk.dev.stream, &[(slot, p0, p0 + m)], true)?;
-    let rows: Vec<(u32, u32)> = (0..m).map(|r| (slot, p0 + r)).collect();
-    let (ks, _) = super::kvwire::step_tables_of(&k.tables(), &rows, false);
-    ensure!(
-        KV_PREFILL_OFF + ks.len() as u64 <= rk.dev.consts.len(),
-        "a chunk's per-layer slots past the constants"
+    let nb = (p0 + m).div_ceil(16) + 1;
+    let (base_b, offs) = super::exec::ChunkConsts::host(m, p0, chunk, nb);
+    let mut cc = super::exec::ChunkConsts::at(
+        rk.dev.consts.addr().as_u64(),
+        &offs,
+        m,
+        p0,
+        chunk,
+        nb,
+        rk.dev.cs.addr().as_u64(),
     );
-    rk.hip
-        .memcpy_h2d_at_blocking(&rk.dev.consts, KV_PREFILL_OFF, &ks, &rk.dev.stream)?;
-    if let Some(ix) = k.ix.as_ref() {
-        // FN51: the chunk's `bt` (identity 0..nb over the slot's own store) = the slot's pages
-        let row: Vec<u8> = ix.row(slot)[..cc.nb as usize]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let off = cc.bt - rk.dev.consts.addr().as_u64();
-        rk.hip
-            .memcpy_h2d_at_blocking(&rk.dev.consts, off, &row, &rk.dev.stream)?;
+    let pos3_b: Option<(u64, Vec<u8>)> =
+        if let Some(im) = rk.ropes.get(slot as usize).cloned().flatten() {
+            // FN55b: an image sequence's rows at its M-RoPE positions (the QSA attention's rope, the
+            // indexer's queries, and -- through the ring's 3-D positions -- its compressed keys at
+            // each group's first token); `pos` (the KV slot, the causal mask) stays the index
+            let rows: Vec<_> = (0..m).map(|r| (Some(&im.rope), p0 + r)).collect();
+            let p3 = super::vision::pos3_of(&rows);
+            let b: Vec<u8> = p3.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let off = cc.pos3 - rk.dev.consts.addr().as_u64();
+            Some((off, b))
+        } else {
+            None
+        };
+    let (ks_b, ix_b): (Option<Vec<u8>>, Option<(u64, Vec<u8>)>) =
+        if let Some(k) = rk.pools.kvt.as_ref() {
+            let mut k = k.borrow_mut();
+            k.begin(rk.hip, &rk.dev.stream, &[(slot, p0, p0 + m)], true)?;
+            let rows: Vec<(u32, u32)> = (0..m).map(|r| (slot, p0 + r)).collect();
+            let (ks, _) = super::kvwire::step_tables_of(&k.tables(), &rows, false);
+            ensure!(
+                KV_PREFILL_OFF + ks.len() as u64 <= rk.dev.consts.len(),
+                "a chunk's per-layer slots past the constants"
+            );
+            let ix_row = k.ix.as_ref().map(|ix| {
+                // FN51: the chunk's `bt` (identity 0..nb over the slot's own store) = the slot's pages
+                let row: Vec<u8> = ix.row(slot)[..cc.nb as usize]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let off = cc.bt - rk.dev.consts.addr().as_u64();
+                (off, row)
+            });
+            cc.kslot = rk.dev.consts.addr().as_u64() + KV_PREFILL_OFF;
+            cc.kv_row0 = u64::from(slot) * k.row_bytes();
+            (Some(ks), ix_row)
+        } else {
+            (None, None)
+        };
+    let align8 = |n: usize| (n + 7) & !7;
+    let total = align8(base_b.len())
+        + pos3_b.as_ref().map_or(0, |(_, b)| align8(b.len()))
+        + ks_b.as_ref().map_or(0, |b| align8(b.len()))
+        + ix_b.as_ref().map_or(0, |(_, b)| align8(b.len()));
+    let mut pin = match rk.pf_const_pin.take() {
+        Some(buf) if buf.len() >= total => buf,
+        _ => rk.hip.host_malloc(total.max(4 << 20) as u64)?,
+    };
+    let dst_s = pin.as_mut_slice();
+    let mut cur = 0usize;
+    let mut segs: Vec<(u64, u64, u64)> = Vec::with_capacity(4);
+    dst_s[cur..cur + base_b.len()].copy_from_slice(&base_b);
+    segs.push((0, cur as u64, base_b.len() as u64));
+    cur += align8(base_b.len());
+    if let Some((off, ref b)) = pos3_b {
+        dst_s[cur..cur + b.len()].copy_from_slice(b);
+        segs.push((off, cur as u64, b.len() as u64));
+        cur += align8(b.len());
     }
-    cc.kslot = rk.dev.consts.addr().as_u64() + KV_PREFILL_OFF;
-    cc.kv_row0 = u64::from(slot) * k.row_bytes();
+    if let Some(ref b) = ks_b {
+        dst_s[cur..cur + b.len()].copy_from_slice(b);
+        segs.push((KV_PREFILL_OFF, cur as u64, b.len() as u64));
+        cur += align8(b.len());
+    }
+    if let Some((off, ref b)) = ix_b {
+        dst_s[cur..cur + b.len()].copy_from_slice(b);
+        segs.push((off, cur as u64, b.len() as u64));
+    }
+    let jobs: Vec<saber_hip::Job<'_>> = segs
+        .iter()
+        .map(|&(dev_offset, host_offset, bytes)| saber_hip::Job::MemcpyPinned {
+            dev: &rk.dev.consts,
+            dev_offset,
+            host: &pin,
+            host_offset,
+            bytes,
+            kind: saber_hip::MemcpyKind::HostToDevice,
+            stream: &rk.dev.stream,
+        })
+        .collect();
+    let res = rk.hip.run_batch(&jobs);
+    rk.pf_const_pin = Some(pin);
+    res?;
     Ok(cc)
 }
 
@@ -16083,7 +16536,7 @@ pub(super) fn decode_step_with(
         let g1 = Instant::now();
         gate121(rk, ple, &late, &mut stat)?;
         let ov = rk.ple_ov.as_mut().context("ple_ov")?;
-        let c = ple_late(ple, ov.staged.as_mut_slice(), &late)?;
+        let c = ple_late(ple, ov.staged.as_mut_slice(), &mut ov.late_buf, &late)?;
         miss121(&mut rk.f121, &stat, g1);
         stat.ple_hits += c.0;
         stat.ple_nvme += c.1;
@@ -16363,7 +16816,7 @@ pub(super) fn decode_step_with(
                 }
                 gate121(rk, ple, &late, &mut stat)?;
                 let ov = rk.ple_ov.as_mut().context("ple_ov")?;
-                let c = ple_late(ple, ov.staged.as_mut_slice(), &late)?;
+                let c = ple_late(ple, ov.staged.as_mut_slice(), &mut ov.late_buf, &late)?;
                 miss121(&mut rk.f121, &stat, g1);
                 stat.ple_hits += c.0;
                 stat.ple_nvme += c.1;
@@ -24229,7 +24682,7 @@ fn hand_boot(
         return Ok(None);
     }
     let mut rt = super::hand::HandRt::new(hand, f.fn_hand_skew_us);
-    if hand.s6 {
+    if hand.s6 && !peer.is_in_process() {
         use saber_hip::shmline::ShmLine;
         let cap = super::hand::PICK_LINE_CAP;
         let to = Duration::from_secs(300);

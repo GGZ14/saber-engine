@@ -502,11 +502,12 @@ impl Decls {
 pub enum RecAux {
     /// Launch this `Rec`'s kernel on `RankDev::ar_stream` instead of `RankDev::stream`.
     OnArStream,
-    /// Record an event (`idx < 8` = `ev_pack[idx]`, `idx == 255` = `ev_push_done`) on
-    /// `ar_stream` (`on_ar = true`) or `stream` (`on_ar = false`).
-    RecordEv { on_ar: bool, idx: u8 },
-    /// Make `ar_stream` (`on_ar = true`) or `stream` (`on_ar = false`) wait on event `idx`.
-    WaitEv { on_ar: bool, idx: u8 },
+    /// CP `hipStreamWriteValue32` on `ar_stream` (`on_ar = true`) or `stream` (`on_ar = false`)
+    /// (zero-event DMA-WIRE CP sync).
+    WriteVal32 { on_ar: bool, word: u64, value: u32 },
+    /// CP `hipStreamWaitValue32(GEQ)` on `ar_stream` (`on_ar = true`) or `stream` (`on_ar = false`)
+    /// (zero-CU, zero-event CP sync).
+    WaitValGte { on_ar: bool, word: u64, value: u32 },
     /// Zero-CU hardware SDMA copy (`hipMemcpyDeviceToDeviceNoCU`) on `ar_stream`.
     SdmaCopy { dst: u64, src: u64, bytes: u64 },
 }

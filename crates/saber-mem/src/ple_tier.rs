@@ -1212,6 +1212,29 @@ pub struct PleTier {
     /// QW4-W5b: reusable decode scratch buffer for wide resident gathers (avoids repeated 32 MiB
     /// page-fault / zero-init overhead per prefill chunk).
     dec_buf: Vec<u8>,
+    /// Shared persistent CCD-pinned CPU worker pool (replaces per-step `std::thread::scope` spawns).
+    cpu_pool: Option<std::sync::Arc<saber_hip::CpuPool>>,
+}
+
+fn par_chunks_mut<T, F>(
+    pool: Option<&saber_hip::CpuPool>,
+    slice: &mut [T],
+    chunk_len: usize,
+    f: F,
+) where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    if let Some(p) = pool {
+        p.parallel_chunks_mut(slice, chunk_len, f);
+    } else {
+        std::thread::scope(|s| {
+            for (ci, ch) in slice.chunks_mut(chunk_len).enumerate() {
+                let f = &f;
+                s.spawn(move || f(ci, ch));
+            }
+        });
+    }
 }
 
 impl PleTier {
@@ -1236,7 +1259,14 @@ impl PleTier {
             log: None,
             res: None,
             dec_buf: Vec::new(),
+            cpu_pool: None,
         })
+    }
+
+    /// Attach a persistent CCD-pinned CPU worker pool so `gather` reuses persistent threads
+    /// instead of spawning fresh OS threads on every step.
+    pub fn set_cpu_pool(&mut self, pool: std::sync::Arc<saber_hip::CpuPool>) {
+        self.cpu_pool = Some(pool);
     }
 
     /// FITQ-I4b (`--fn-ple-resident`, opt-in): map every table file read-only and fault every
@@ -1493,9 +1523,15 @@ impl PleTier {
             let index = &self.index;
             let scales = &self.scales;
             let majflt = std::sync::atomic::AtomicU64::new(0);
-            let nthreads = std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(4);
+            let cpu_pool = self.cpu_pool.as_deref();
+            let nthreads = cpu_pool.map_or_else(
+                || {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().min(8))
+                        .unwrap_or(4)
+                },
+                saber_hip::CpuPool::threads,
+            );
             if index.kind == PleSourceKind::FitqPackedRow
                 || index.kind == PleSourceKind::FitqInt8Row
                 || index.kind == PleSourceKind::Exl3NgramTrellis
@@ -1526,50 +1562,45 @@ impl PleTier {
                 let row_dim_u = index.row_dim as usize;
                 if nd >= 16 {
                     let chunk_rows = nd.div_ceil(nthreads).max(4);
-                    std::thread::scope(|s| {
-                        for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
-                            let r0 = ci * chunk_rows;
-                            let r1 = (r0 + dec_chunk.len() / ob).min(nd);
-                            let dist_slice = &distinct[r0..r1];
-                            let majflt = &majflt;
-                            s.spawn(move || {
-                                let f0 = dio::thread_majflt();
-                                for (i, &r) in dist_slice.iter().enumerate() {
-                                    let sh = &index.shards[(r / index.rows_per_shard) as usize];
-                                    let b = (sh.offset
-                                        + (r % index.rows_per_shard) * index.row_bytes)
-                                        as usize;
-                                    let src = &maps[sh.file as usize].bytes()[b..b + rb];
-                                    if let Some(ng) = exl3_ng {
-                                        crate::exl3::decode_exl3_ngram_row_bf16(
-                                            src,
-                                            ng.k_bits,
-                                            ng.codebook,
-                                            ng.bias_for_row(r, row_dim_u),
-                                            &mut dec_chunk[i * ob..(i + 1) * ob],
-                                        );
-                                    } else if let Some((code, unit)) = packed {
-                                        crate::fitq::decode_packedrow_bf16(
-                                            code,
-                                            unit,
-                                            src,
-                                            scales[r as usize],
-                                            &mut dec_chunk[i * ob..(i + 1) * ob],
-                                        );
-                                    } else {
-                                        dequant_int8row(
-                                            src,
-                                            scales[r as usize],
-                                            &mut dec_chunk[i * ob..(i + 1) * ob],
-                                        );
-                                    }
-                                }
-                                majflt.fetch_add(
-                                    dio::thread_majflt().saturating_sub(f0),
-                                    std::sync::atomic::Ordering::Relaxed,
+                    par_chunks_mut(cpu_pool, dec, chunk_rows * ob, |ci, dec_chunk| {
+                        let r0 = ci * chunk_rows;
+                        let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                        let dist_slice = &distinct[r0..r1];
+                        let f0 = dio::thread_majflt();
+                        for (i, &r) in dist_slice.iter().enumerate() {
+                            let sh = &index.shards[(r / index.rows_per_shard) as usize];
+                            let b = (sh.offset
+                                + (r % index.rows_per_shard) * index.row_bytes)
+                                as usize;
+                            let src = &maps[sh.file as usize].bytes()[b..b + rb];
+                            if let Some(ng) = exl3_ng {
+                                crate::exl3::decode_exl3_ngram_row_bf16(
+                                    src,
+                                    ng.k_bits,
+                                    ng.codebook,
+                                    ng.bias_for_row(r, row_dim_u),
+                                    &mut dec_chunk[i * ob..(i + 1) * ob],
                                 );
-                            });
+                            } else if let Some((code, unit)) = packed {
+                                crate::fitq::decode_packedrow_bf16(
+                                    code,
+                                    unit,
+                                    src,
+                                    scales[r as usize],
+                                    &mut dec_chunk[i * ob..(i + 1) * ob],
+                                );
+                            } else {
+                                dequant_int8row(
+                                    src,
+                                    scales[r as usize],
+                                    &mut dec_chunk[i * ob..(i + 1) * ob],
+                                );
+                            }
                         }
+                        majflt.fetch_add(
+                            dio::thread_majflt().saturating_sub(f0),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                     });
                 } else {
                     let f0 = dio::thread_majflt();
@@ -1611,18 +1642,14 @@ impl PleTier {
                     let chunk = ids.len().div_ceil(nthreads).max(128);
                     let dec_ref: &[u8] = dec;
                     let p2d = &pos_to_dist;
-                    std::thread::scope(|s| {
-                        for (ci, st_chunk) in staged.chunks_mut(chunk * ob).enumerate() {
-                            let p0 = ci * chunk;
-                            let n = st_chunk.len() / ob;
-                            let idx_slice = &p2d[p0..p0 + n];
-                            s.spawn(move || {
-                                for (i, &k) in idx_slice.iter().enumerate() {
-                                    let k = k as usize;
-                                    st_chunk[i * ob..(i + 1) * ob]
-                                        .copy_from_slice(&dec_ref[k * ob..(k + 1) * ob]);
-                                }
-                            });
+                    par_chunks_mut(cpu_pool, staged, chunk * ob, |ci, st_chunk| {
+                        let p0 = ci * chunk;
+                        let n = st_chunk.len() / ob;
+                        let idx_slice = &p2d[p0..p0 + n];
+                        for (i, &k) in idx_slice.iter().enumerate() {
+                            let k = k as usize;
+                            st_chunk[i * ob..(i + 1) * ob]
+                                .copy_from_slice(&dec_ref[k * ob..(k + 1) * ob]);
                         }
                     });
                 } else {
@@ -1633,27 +1660,22 @@ impl PleTier {
                 }
             } else if ids.len() >= 1024 {
                 let chunk = ids.len().div_ceil(nthreads).max(128);
-                std::thread::scope(|s| {
-                    for (ci, st_chunk) in staged.chunks_mut(chunk * rb).enumerate() {
-                        let p0 = ci * chunk;
-                        let n = st_chunk.len() / rb;
-                        let id_slice = &ids[p0..p0 + n];
-                        let majflt = &majflt;
-                        s.spawn(move || {
-                            let f0 = dio::thread_majflt();
-                            for (i, &r) in id_slice.iter().enumerate() {
-                                let sh = &index.shards[(r / index.rows_per_shard) as usize];
-                                let b = (sh.offset + (r % index.rows_per_shard) * index.row_bytes)
-                                    as usize;
-                                st_chunk[i * rb..(i + 1) * rb]
-                                    .copy_from_slice(&maps[sh.file as usize].bytes()[b..b + rb]);
-                            }
-                            majflt.fetch_add(
-                                dio::thread_majflt().saturating_sub(f0),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                        });
+                par_chunks_mut(cpu_pool, staged, chunk * rb, |ci, st_chunk| {
+                    let p0 = ci * chunk;
+                    let n = st_chunk.len() / rb;
+                    let id_slice = &ids[p0..p0 + n];
+                    let f0 = dio::thread_majflt();
+                    for (i, &r) in id_slice.iter().enumerate() {
+                        let sh = &index.shards[(r / index.rows_per_shard) as usize];
+                        let b =
+                            (sh.offset + (r % index.rows_per_shard) * index.row_bytes) as usize;
+                        st_chunk[i * rb..(i + 1) * rb]
+                            .copy_from_slice(&maps[sh.file as usize].bytes()[b..b + rb]);
                     }
+                    majflt.fetch_add(
+                        dio::thread_majflt().saturating_sub(f0),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 });
             } else {
                 let f0 = dio::thread_majflt();
@@ -1715,31 +1737,33 @@ impl PleTier {
                 self.cache.insert(r, b);
             }
         }
+        let cpu_pool = self.cpu_pool.as_deref();
         if self.index.kind == PleSourceKind::FitqInt8Row {
             // FITQ-I4: decode each DISTINCT row once (parallelized for wide prefills) then scatter.
             let nd = distinct.len();
             let mut dec = vec![0u8; nd * ob];
             let scales = &self.scales;
             if nd >= 512 {
-                let nthreads = std::thread::available_parallelism()
-                    .map(|n| n.get().min(8))
-                    .unwrap_or(4);
+                let nthreads = cpu_pool.map_or_else(
+                    || {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get().min(8))
+                            .unwrap_or(4)
+                    },
+                    saber_hip::CpuPool::threads,
+                );
                 let chunk_rows = nd.div_ceil(nthreads).max(64);
-                std::thread::scope(|s| {
-                    for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
-                        let r0 = ci * chunk_rows;
-                        let r1 = (r0 + dec_chunk.len() / ob).min(nd);
-                        let dist_slice = &distinct[r0..r1];
-                        let raw_slice = &rows[r0 * rb..r1 * rb];
-                        s.spawn(move || {
-                            for (i, &r) in dist_slice.iter().enumerate() {
-                                dequant_int8row(
-                                    &raw_slice[i * rb..(i + 1) * rb],
-                                    scales[r as usize],
-                                    &mut dec_chunk[i * ob..(i + 1) * ob],
-                                );
-                            }
-                        });
+                par_chunks_mut(cpu_pool, &mut dec, chunk_rows * ob, |ci, dec_chunk| {
+                    let r0 = ci * chunk_rows;
+                    let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                    let dist_slice = &distinct[r0..r1];
+                    let raw_slice = &rows[r0 * rb..r1 * rb];
+                    for (i, &r) in dist_slice.iter().enumerate() {
+                        dequant_int8row(
+                            &raw_slice[i * rb..(i + 1) * rb],
+                            scales[r as usize],
+                            &mut dec_chunk[i * ob..(i + 1) * ob],
+                        );
                     }
                 });
             } else {
@@ -1767,27 +1791,28 @@ impl PleTier {
             let mut dec = vec![0u8; nd * ob];
             let scales = &self.scales;
             if nd >= 16 {
-                let nthreads = std::thread::available_parallelism()
-                    .map(|n| n.get().min(8))
-                    .unwrap_or(4);
+                let nthreads = cpu_pool.map_or_else(
+                    || {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get().min(8))
+                            .unwrap_or(4)
+                    },
+                    saber_hip::CpuPool::threads,
+                );
                 let chunk_rows = nd.div_ceil(nthreads).max(4);
-                std::thread::scope(|s| {
-                    for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
-                        let r0 = ci * chunk_rows;
-                        let r1 = (r0 + dec_chunk.len() / ob).min(nd);
-                        let dist_slice = &distinct[r0..r1];
-                        let raw_slice = &rows[r0 * rb..r1 * rb];
-                        s.spawn(move || {
-                            for (i, &r) in dist_slice.iter().enumerate() {
-                                crate::fitq::decode_packedrow_bf16(
-                                    code,
-                                    unit,
-                                    &raw_slice[i * rb..(i + 1) * rb],
-                                    scales[r as usize],
-                                    &mut dec_chunk[i * ob..(i + 1) * ob],
-                                );
-                            }
-                        });
+                par_chunks_mut(cpu_pool, &mut dec, chunk_rows * ob, |ci, dec_chunk| {
+                    let r0 = ci * chunk_rows;
+                    let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                    let dist_slice = &distinct[r0..r1];
+                    let raw_slice = &rows[r0 * rb..r1 * rb];
+                    for (i, &r) in dist_slice.iter().enumerate() {
+                        crate::fitq::decode_packedrow_bf16(
+                            code,
+                            unit,
+                            &raw_slice[i * rb..(i + 1) * rb],
+                            scales[r as usize],
+                            &mut dec_chunk[i * ob..(i + 1) * ob],
+                        );
                     }
                 });
             } else {
@@ -1815,27 +1840,28 @@ impl PleTier {
             let nd = distinct.len();
             let mut dec = vec![0u8; nd * ob];
             if nd >= 16 {
-                let nthreads = std::thread::available_parallelism()
-                    .map(|n| n.get().min(8))
-                    .unwrap_or(4);
+                let nthreads = cpu_pool.map_or_else(
+                    || {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get().min(8))
+                            .unwrap_or(4)
+                    },
+                    saber_hip::CpuPool::threads,
+                );
                 let chunk_rows = nd.div_ceil(nthreads).max(4);
-                std::thread::scope(|s| {
-                    for (ci, dec_chunk) in dec.chunks_mut(chunk_rows * ob).enumerate() {
-                        let r0 = ci * chunk_rows;
-                        let r1 = (r0 + dec_chunk.len() / ob).min(nd);
-                        let dist_slice = &distinct[r0..r1];
-                        let raw_slice = &rows[r0 * rb..r1 * rb];
-                        s.spawn(move || {
-                            for (i, &r) in dist_slice.iter().enumerate() {
-                                crate::exl3::decode_exl3_ngram_row_bf16(
-                                    &raw_slice[i * rb..(i + 1) * rb],
-                                    ng.k_bits,
-                                    ng.codebook,
-                                    ng.bias_for_row(r, row_dim_u),
-                                    &mut dec_chunk[i * ob..(i + 1) * ob],
-                                );
-                            }
-                        });
+                par_chunks_mut(cpu_pool, &mut dec, chunk_rows * ob, |ci, dec_chunk| {
+                    let r0 = ci * chunk_rows;
+                    let r1 = (r0 + dec_chunk.len() / ob).min(nd);
+                    let dist_slice = &distinct[r0..r1];
+                    let raw_slice = &rows[r0 * rb..r1 * rb];
+                    for (i, &r) in dist_slice.iter().enumerate() {
+                        crate::exl3::decode_exl3_ngram_row_bf16(
+                            &raw_slice[i * rb..(i + 1) * rb],
+                            ng.k_bits,
+                            ng.codebook,
+                            ng.bias_for_row(r, row_dim_u),
+                            &mut dec_chunk[i * ob..(i + 1) * ob],
+                        );
                     }
                 });
             } else {

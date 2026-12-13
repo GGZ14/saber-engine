@@ -6273,7 +6273,11 @@ fn parse_target_head(s: &str) -> Result<saber_engine::head_share::TargetHead, St
 }
 
 fn open_hip(soname: &str) -> anyhow::Result<HipThread> {
-    match HipThread::spawn(soname) {
+    open_hip_named(soname, "saber-hip")
+}
+
+fn open_hip_named(soname: &str, thread_name: &str) -> anyhow::Result<HipThread> {
+    match HipThread::spawn_named(soname, thread_name) {
         Ok(hip) => Ok(hip),
         Err(e) if e.is_not_available() => anyhow::bail!(
             "{e}\n\

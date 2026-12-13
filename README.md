@@ -16,22 +16,22 @@ Measured on **2× Radeon AI PRO R9700** (`TP=2`, 210 W/card cap, cold prefix cac
 
 | Model & Format | Single-Stream Decode (`b=1`) | Concurrency (`c=8`) | Prefill (`8k` / `32k` / `64k`) | Context |
 |---|---:|---:|---:|---:|
-| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(TP=2, preferred)* | **427.5 med / up to 611 tok/s** *(9.8–10.0 ms update)* | **940.0 agg tok/s** *(145.0/req)* | **15,050 / 14,760 / 14,112 tok/s** | 1,048,576 |
-| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(1 GPU · TP=1)* | **300.6 med / up to 421 tok/s** *(13.4–13.8 ms update)* | **636.7 agg tok/s** *(99.9/req)* | **10,509 / 10,148 / 9,595 tok/s** | 1,048,576 |
+| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(TP=2, preferred)* | **412.9 med / up to 599 tok/s** *(9.6–9.8 ms update)* | **935.4 agg tok/s** *(144.6/req)* | **15,512 / 15,061 / 14,417 tok/s** | 1,048,576 |
+| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(1 GPU · TP=1)* | **294.4 med / up to 423 tok/s** *(13.3–13.7 ms update)* | **636.3 agg tok/s** *(99.2/req)* | **10,825 / 10,412 / 9,851 tok/s** | 1,048,576 |
 | **Qwen4-35B-A3B · EXL3 v2** *(native, zero repack)* | **376–412 tok/s** *(10.6 ms update)* | **833.1 agg tok/s** | **13,465 / 13,424 / 12,826 tok/s** | 1,048,576 |
 | **Qwen3.8-27B · MACaQ W4A8-NARI3 + D-Flash 2** *(TP=2 / TP=1)* | **229–237 tok/s** *(TTFT 38 ms)* | **644 agg tok/s** | **~5,200 tok/s** | 262,144 |
 | **Inkling 2 Mini · NVFP4 + D-Flash 2** *(TP=2 / TP=1)* | Fast MoE *(22 GB self-contained)* | Multi-stream | High-throughput MXFP8/NVFP4 | Full |
 | **Qwen3.8 Flash-Next · MACaQ** *(TP=2)* | MoE *(8-bit trunk + FP8 KV)* | Multi-stream | High-throughput | 262,144 |
 
-**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` highlights (`26.12.2.2`, 39 s boot):**
-- **Single-stream (`b=1`):** `427.5 tok/s` weighted median (`json 610.6`, `math 606.4`, `code 467.8`, `file_edit 424.9`, `summarization 398.1`, `reasoning 360.9` tok/s), `9.8–10.0 ms` update p50 (`10.8 ms` p99), `41 ms` TTFT p50.
-- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`358.1 / 508.8 / 700.0 / 940.0 agg tok/s`** (`422.8 / 314.3 / 210.5 / 145.0` per-request median tok/s).
-- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`12,282 / 15,050 / 14,853 / 14,760 / 14,112 tok/s`**.
+**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` — `TP=2` highlights (`SABER_ONE_PROC=1`, 33–34 s boot):**
+- **Single-stream (`b=1`):** `412.9 tok/s` weighted median (`math 598.9`, `json 490.7`, `code 470.2`, `file_edit 442.0`, `summarization 407.4`, `reasoning 363.5` tok/s), **`9.6–9.8 ms` update p50 (`10.6 ms` p99)**, `42 ms` TTFT p50 *(greedy `b=1`: `code 325.5`, `json 629.1`, `math 650.1 tok/s` at `9.59 ms`/step)*.
+- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`368.0 / 515.1 / 721.1 / 935.4 agg tok/s`** (`433.7 / 320.4 / 216.8 / 144.6` per-request median tok/s).
+- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`12,330 / 15,512 / 15,227 / 15,061 / 14,417 tok/s`** *(up to `16,227 tok/s` at 14k cold prefill)*.
 
-**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` — 1-GPU `TP=1` highlights (`26.12.3.1`, single R9700 32 GB):**
-- **Single-stream (`b=1`):** `300.6 tok/s` weighted median (`math 420.8`, `json 405.7`, `code 334.9` tok/s), `13.4–13.8 ms` update p50 (`17.3 ms` p99), `53 ms` TTFT p50.
-- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`253.5 / 349.6 / 479.8 / 636.7 agg tok/s`** (`99.9` per-request median at `c=8`).
-- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`8,868 / 10,509 / 10,330 / 10,148 / 9,595 tok/s`**.
+**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` — 1-GPU `TP=1` highlights (single R9700 32 GB, 29 s boot):**
+- **Single-stream (`b=1`):** `294.4 tok/s` weighted median (`json 422.8`, `math 415.9`, `code 322.8`, `file_edit 303.2` tok/s), **`13.3–13.7 ms` update p50 (`14.8 ms` p99)**, `54 ms` TTFT p50.
+- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`264.4 / 347.0 / 485.4 / 636.3 agg tok/s`** (`308.7 / 208.4 / 145.0 / 99.2` per-request median tok/s).
+- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`9,017 / 10,825 / 10,567 / 10,412 / 9,851 tok/s`**.
 
 ---
 
@@ -211,6 +211,7 @@ Every script in `tools/` uses **Podman** when installed and falls back to **Dock
 | `PACK` | auto-detected | Path to a `.fitq` file/dir, EXL3 dir, or Saber pack (`serve_qwen4.sh`) |
 | `FN_DRAFT_PACK` | auto-detected | Path to a `.fitq` or packed D-Flash 2 drafter (`FN_SPEC=off` disables speculation) |
 | `MAX_CTX` | `1048576` *(Qwen4)* / `262144` *(27B)* | Max context length |
+| `SABER_ONE_PROC` | unset (`0`) | Set to `1` for single-process dual-GPU `TP=2` (direct UVA P2P, shared FITQ/EXL3 container & embeddings, faster boot & lower `b=1` / `c=4` step latency; supported on Qwen4 & 27B) |
 | `--no-build` | off | Reuse the existing release binary instead of rebuilding |
 | `--fn-thinking off` | `on` | Disable default thinking mode on Qwen4 / Flash-Next |
 | `--fn-vision lazy\|on\|off` | `lazy` | Enable/disable image input (`--vision lazy\|on\|off` for 27B) |
