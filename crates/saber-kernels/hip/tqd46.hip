@@ -379,7 +379,16 @@ __device__ __forceinline__ int q8c(float v, float s) {
 // 100% bit-exact): in-register H_256 per wave + 1 bank-free LDS transpose + in-register H_8 across
 // waves + coalesced direct stores.
 static __device__ __forceinline__ float t4_bfly(float x, int lane, int m) {
-  const float p = __shfl_xor(x, m, 32);
+  const int xi = __builtin_bit_cast(int, x);
+  int y;
+  switch (m) {
+    case 16: y = __builtin_amdgcn_permlanex16(xi, xi, 0x76543210u, 0xfedcba98u, false, false); break;
+    case 8:  y = __builtin_amdgcn_update_dpp(xi, xi, 0x168, 0xf, 0xf, false); break;
+    case 4:  y = __builtin_amdgcn_update_dpp(xi, xi, 0x164, 0xf, 0xf, false); break;
+    case 2:  y = __builtin_amdgcn_update_dpp(xi, xi, 0x162, 0xf, 0xf, false); break;
+    default: y = __builtin_amdgcn_update_dpp(xi, xi, 0x161, 0xf, 0xf, false); break;
+  }
+  const float p = __builtin_bit_cast(float, y);
   return (lane & m) ? (p - x) : (x + p);
 }
 static __device__ __forceinline__ void t4_bfly8(float (&v)[8]) {

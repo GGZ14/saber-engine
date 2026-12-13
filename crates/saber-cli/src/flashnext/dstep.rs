@@ -123,12 +123,13 @@ impl DeviceStep {
 }
 
 /// `lazy`: what a decode row's request asks of the pick. `rq` is `serve::row_req`'s; `params` its
-/// resolved knobs; `pen` its penalty ids. The T = 1 log-sum-exp only for logprobs; `lse_t` deferred
-/// (`rq.tk` = the row's `top_k`) when only a tie at the cut can keep the tail alive.
-pub fn shape(rq: &mut RowReq, params: &RowParams, pen: &[u32]) {
+/// resolved knobs; `_pen` its penalty ids. The T = 1 log-sum-exp only for logprobs; `lse_t`
+/// deferred (`rq.tk` = the row's `top_k`) whenever `top_k < SEAM_K` and `min_p <= 0`. Even when
+/// penalties are active, every penalized id is gathered in `rq.probes` and every tail id is
+/// unpenalized (<= floor), so [`late_rows`] can prove tail death exactly without `lse_t`.
+pub fn shape(rq: &mut RowReq, params: &RowParams, _pen: &[u32]) {
     rq.lse = params.logprobs.is_some();
     if rq.temp > 0.0
-        && pen.is_empty()
         && params.min_p <= 0.0
         && params.top_k >= 1
         && params.top_k < SEAM_K
@@ -146,9 +147,11 @@ pub fn wants(rq: &RowReq) -> (bool, bool) {
 }
 
 /// `lazy`: the deferred rows whose tail can live after `top_k` (their `lse_t` must be filled
-/// before the walk): the sampler's own test `threshold > ceiling` with `threshold = v[k-1] / T`,
-/// `ceiling = v[63] / T` on the merged seam (no penalties, no `min_p`: the candidates are the
-/// seam, non-increasing). Any NaN in the seam is late. `force` = every deferred row (the control).
+/// before the walk): the sampler's own test `threshold > ceiling` with `ceiling = v[63] / T` on
+/// the merged seam. When penalties (`q.probes`) are active, every penalized id is a candidate and
+/// every tail id is unpenalized (<= floor), so if at least `k` unpenalized seam entries lie
+/// strictly above `ceiling`, `kth_largest(post_penalty / T, k) > ceiling` and the tail is
+/// guaranteed dead regardless of penalty magnitude. Any NaN in the seam is late.
 #[must_use]
 pub fn late_rows(outs: &[RowOut], reqs: &[RowReq], force: bool) -> Vec<usize> {
     let mut v = Vec::new();
@@ -157,10 +160,31 @@ pub fn late_rows(outs: &[RowOut], reqs: &[RowReq], force: bool) -> Vec<usize> {
             continue;
         }
         let k = q.tk as usize;
-        let dead = !force
+        let seam_ok = !force
             && o.top.len() == SEAM_K
-            && o.top.iter().all(|x| !x.1.is_nan())
-            && o.top[k - 1].1 / q.temp > o.top[SEAM_K - 1].1 / q.temp;
+            && o.top.iter().all(|x| !x.1.is_nan());
+        let dead = if !seam_ok {
+            false
+        } else if q.probes.is_empty() {
+            o.top[k - 1].1 / q.temp > o.top[SEAM_K - 1].1 / q.temp
+        } else {
+            let ceiling = o.top[SEAM_K - 1].1 / q.temp;
+            // Count unpenalized top-64 entries strictly above ceiling: since penalties never touch
+            // them and every tail id is <= floor, >= k such entries guarantees TailLife::Dead.
+            let mut unpen_above = 0usize;
+            for &(id, val) in &o.top {
+                if val / q.temp <= ceiling {
+                    break;
+                }
+                if !q.probes.contains(&id) {
+                    unpen_above += 1;
+                    if unpen_above >= k {
+                        break;
+                    }
+                }
+            }
+            unpen_above >= k
+        };
         if !dead {
             v.push(r);
         }
@@ -645,8 +669,8 @@ pub const AHEAD2_PLUGIN: &str = "flashnext_ahead2";
 pub const AHEAD3_PLUGIN: &str = "flashnext_ahead3";
 /// FN119c: the runs region (u32 triples) after the variants.
 pub const RUNS_BYTES: usize = 1 << 20;
-/// The window's rows a slot (`MAX_SEQS x WMAX`): every pick row of a step.
-pub const AHEAD_ROWS: usize = 40;
+/// The window's rows a slot (`MAX_SEQS x 8`): every pick row of a step (up to w=8 for DFlash2).
+pub const AHEAD_ROWS: usize = 64;
 /// The flags word's TIMEOUT bit (`F119A_TIMEOUT`): the peer's seam never landed.
 pub const AHEAD_TIMEOUT: u32 = 256;
 
@@ -696,6 +720,12 @@ pub struct AheadRt {
     /// FN119d (`next`): the chain's ids read back behind the round (pinned) + its event, and the
     /// next step's tables staged for an async upload (pinned, the consts region's size).
     pub early: Option<Early>,
+    /// Wave 2B: true when issue-ahead drives pure DFlash2 (`fn119a_walk_w8` + `Df2Rank::issue_ahead`)
+    /// instead of the MTP `DevChain`.
+    pub df2_mode: bool,
+    /// Wave 2B: pinned UVA copy of `PackRecs::emb_i8` (`(buf, q_dev_ptr, sc_dev_ptr)`) so DF2
+    /// anchor and next-verify embeddings run directly on GPU with 0 VRAM and 0 TP=2 AllReduce.
+    pub emb_pin: Option<(saber_hip::PinnedBuf, u64, u64)>,
     pub c: AheadCounts,
 }
 
@@ -732,6 +762,10 @@ pub struct RoundPend {
     pub rd0: std::collections::BTreeMap<&'static str, f64>,
     /// FN119e: a prompt's first round (`Cmd::First`, `--fn-first-step kvnext`), not a commit's.
     pub first: bool,
+    /// Wave 2B Phase 3: true when the pending round is a deferred DFlash2 GPU round (`done_ev`).
+    pub df2_mode: bool,
+    /// Wave 2B Phase 3: kept verify rows to account on `Df2Rank::appended` at resolve time.
+    pub df2_kept_rows: u64,
 }
 
 /// An issued step.
@@ -741,6 +775,8 @@ pub struct Issued {
     /// The drafter round was issued behind the walk (false: the variants' bands / flags differed
     /// -- the commit runs today's round).
     pub round: bool,
+    /// Wave 2B (DF2): `tree_rows` requested when `b1` lattice D2H was queued behind `bgraphs`.
+    pub tree_rows: u32,
 }
 
 /// FN119c: the seam rows a step pushes to the peer's window = the rows the peer's walk reads and
@@ -1172,7 +1208,7 @@ impl std::fmt::Display for MsStat {
 impl AheadRt {
     pub const RP: usize = 0;
     pub const SQ: usize = AHEAD_ROWS * 32;
-    pub const OUT: usize = Self::SQ + 8 * 32;
+    pub const OUT: usize = Self::SQ + 8 * 64;
     pub const ROWOUT: usize = Self::OUT + 8 * 64;
     pub const END: usize = Self::ROWOUT + AHEAD_ROWS * 16;
 
@@ -1186,7 +1222,7 @@ impl AheadRt {
         (
             rd(o),
             rd(o + 4),
-            (0..n.min(5)).map(|q| rd(o + 12 + 4 * q)).collect(),
+            (0..n.min(8)).map(|q| rd(o + 12 + 4 * q)).collect(),
         )
     }
 }
@@ -1788,6 +1824,28 @@ mod tests {
         );
         v[5] = f32::NAN;
         assert_eq!(late_rows(&[ro(&v)], &[rq], false), vec![0]);
+    }
+
+    #[test]
+    fn penalized_rows_defer_lse_when_k_unpenalized_entries_clear_floor() {
+        let v: Vec<f32> = (0..64).map(|i| 20.0 - i as f32 * 0.25).collect();
+        // `ro` assigns ids 7..71. 10 penalized ids inside top-64 still leave 53 > 20 unpenalized
+        // entries strictly above floor.
+        let rq_ok = RowReq {
+            probes: (7..17u32).collect(),
+            temp: 0.7,
+            tk: 20,
+            ..Default::default()
+        };
+        assert!(late_rows(&[ro(&v)], &[rq_ok], false).is_empty());
+        // 50 penalized ids inside top-64 leave only 13 < 20 unpenalized entries above floor -> late.
+        let rq_late = RowReq {
+            probes: (7..57u32).collect(),
+            temp: 0.7,
+            tk: 20,
+            ..Default::default()
+        };
+        assert_eq!(late_rows(&[ro(&v)], &[rq_late], false), vec![0]);
     }
 
     #[test]

@@ -243,30 +243,42 @@ __device__ __forceinline__ void t8ip_n2_impl(
   for (int kt = 0; kt < kb; ++kt) {
     const int buf = kt & 1;
     const bool more = kt + 1 < kb;
-    if (more) fetch_a(kt + 1);
-    uint2_t b0[KSTEP], b1[KSTEP];
+    uint2_t b0[4], b1[4];
+    intx8 t0[MF], t1[MF];
 #pragma unroll
-    for (int ks = 0; ks < KSTEP; ++ks) {
-      const long boff = ((long)kt * KSTEP + ks) * 256;
-      b0[ks] = *(const uint2_t *)(bbase0 + boff);
-      b1[ks] = *(const uint2_t *)(bbase1 + boff);
+    for (int i = 0; i < MF; ++i) {
+      t0[i] = (intx8){0, 0, 0, 0, 0, 0, 0, 0};
+      t1[i] = (intx8){0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    // Split KSTEP=8 into 2 halves of 4 so b0/b1 hold 8 uint2 instead of 16 -> drops VGPR 246 -> <=192 (2x occ!).
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const long boff = ((long)kt * KSTEP + kh * 4 + ks) * 256;
+        b0[ks] = *(const uint2_t *)(bbase0 + boff);
+        b1[ks] = *(const uint2_t *)(bbase1 + boff);
+      }
+      // Issue next-tile A prefetch AFTER 2nd half B loads so FIFO loadcnt retires B first.
+      if (kh == 1 && more) fetch_a(kt + 1);
+#pragma unroll
+      for (int i = 0; i < MF; ++i) {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          const uint2_t av = *(const uint2_t *)(
+              &sA[buf][(i * 16 + (lane & 15)) * I8P_LDA + (kh * 4 + ks) * 16 + (lane >> 4) * 8]);
+          t0[i] = i8p_wmma(av, b0[ks], t0[i]);
+          t1[i] = i8p_wmma(av, b1[ks], t1[i]);
+        }
+      }
     }
 #pragma unroll
     for (int i = 0; i < MF; ++i) {
-      intx8 t0 = {0, 0, 0, 0, 0, 0, 0, 0};
-      intx8 t1 = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-      for (int ks = 0; ks < KSTEP; ++ks) {
-        const uint2_t av = *(const uint2_t *)(
-            &sA[buf][(i * 16 + (lane & 15)) * I8P_LDA + ks * 16 + (lane >> 4) * 8]);
-        t0 = i8p_wmma(av, b0[ks], t0);
-        t1 = i8p_wmma(av, b1[ks], t1);
-      }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const float as = sS[buf][i * 16 + (lane >> 4) * 8 + e];
-        acc0[i][e] = __builtin_fmaf((float)t0[e], as, acc0[i][e]);
-        acc1[i][e] = __builtin_fmaf((float)t1[e], as, acc1[i][e]);
+        acc0[i][e] = __builtin_fmaf((float)t0[i][e], as, acc0[i][e]);
+        acc1[i][e] = __builtin_fmaf((float)t1[i][e], as, acc1[i][e]);
       }
     }
     if (more) put_a(buf ^ 1);
@@ -289,7 +301,7 @@ __device__ __forceinline__ void t8ip_n2_impl(
     }
 }
 
-extern "C" __global__ __launch_bounds__(8 * 32) void fn_t8ip_a8w8_p4w8n2_ldc T8IP_SIG {
+extern "C" __global__ __launch_bounds__(8 * 32) __attribute__((amdgpu_waves_per_eu(8, 12))) void fn_t8ip_a8w8_p4w8n2_ldc T8IP_SIG {
   t8ip_n2_impl<4, 8>(a, w, as, ws, c, m, n, k, (long)ldc);
 }
 
@@ -333,24 +345,31 @@ __device__ __forceinline__ void t8ip_bgemm_lds_impl(
     wp[nf] = W + (long)min(nc + row, N - 1) * K + kh * 8;
   }
 
-  uint4 abuf[ACH];
+  uint4 ab0, ab1, ab2, ab3;
+  static_assert(ACH == 4, "t8ip_bgemm_lds_impl expects ACH == 4");
+  auto load_one_a = [&](int i, int kt) -> uint4 {
+    const int idx = tid + i * NTH;
+    const int r = idx >> 3, g = idx & 7;
+    const int rc = min(m0 + r, M - 1);
+    return *(const uint4 *)(A + (long)rc * K + kt * BK + g * 8);
+  };
+  auto store_one_a = [&](int buf, int i, uint4 v) {
+    const int idx = tid + i * NTH;
+    const int r = idx >> 3, g = idx & 7;
+    const int gs = g ^ (r & 7);
+    *(uint4 *)(sA[buf] + r * BK + gs * 8) = v;
+  };
   auto fetch_a = [&](int kt) {
-#pragma unroll
-    for (int i = 0; i < ACH; ++i) {
-      const int idx = tid + i * NTH;
-      const int r = idx >> 3, g = idx & 7;
-      const int rc = min(m0 + r, M - 1);
-      abuf[i] = *(const uint4 *)(A + (long)rc * K + kt * BK + g * 8);
-    }
+    ab0 = load_one_a(0, kt);
+    ab1 = load_one_a(1, kt);
+    ab2 = load_one_a(2, kt);
+    ab3 = load_one_a(3, kt);
   };
   auto put_a = [&](int buf) {
-#pragma unroll
-    for (int i = 0; i < ACH; ++i) {
-      const int idx = tid + i * NTH;
-      const int r = idx >> 3, g = idx & 7;
-      const int gs = g ^ (r & 7);
-      *(uint4 *)(sA[buf] + r * BK + gs * 8) = abuf[i];
-    }
+    store_one_a(buf, 0, ab0);
+    store_one_a(buf, 1, ab1);
+    store_one_a(buf, 2, ab2);
+    store_one_a(buf, 3, ab3);
   };
 
   fetch_a(0);
@@ -361,11 +380,12 @@ __device__ __forceinline__ void t8ip_bgemm_lds_impl(
   for (int kt = 0; kt < kb; ++kt) {
     const int buf = kt & 1;
     const bool more = kt + 1 < kb;
-    if (more) fetch_a(kt + 1);
 
     bf16x8 wf0[NF], wf1[NF];
 #pragma unroll
     for (int nf = 0; nf < NF; ++nf) wf0[nf] = *(const bf16x8 *)(wp[nf] + (kt * KSTEP) * 16);
+    // Issue next-tile A prefetch AFTER ks=0 weight loads so FIFO loadcnt retires wf0 first.
+    if (more) fetch_a(kt + 1);
 #pragma unroll
     for (int ks = 0; ks < KSTEP; ++ks) {
       if (ks + 1 < KSTEP) {
@@ -386,8 +406,8 @@ __device__ __forceinline__ void t8ip_bgemm_lds_impl(
               av, ((ks & 1) == 0) ? wf0[nf] : wf1[nf], acc[mf][nf]);
         }
       }
+      if (ks == 1 && more) put_a(buf ^ 1);
     }
-    if (more) put_a(buf ^ 1);
     i8p_lds_barrier();
   }
 
@@ -405,7 +425,7 @@ __device__ __forceinline__ void t8ip_bgemm_lds_impl(
   }
 }
 
-extern "C" __global__ __launch_bounds__(128) void fn_t8ip_bgemm_p4w4n2_ldc(
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(6, 6))) void fn_t8ip_bgemm_p4w4n2_ldc(
     const __bf16 *__restrict__ a, const __bf16 *__restrict__ w, __bf16 *__restrict__ c,
     int m, int n, int k, int ldc) {
   t8ip_bgemm_lds_impl<4, 4, 2, true>(a, w, c, m, n, k, ldc);

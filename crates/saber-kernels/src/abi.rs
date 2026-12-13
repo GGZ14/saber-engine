@@ -2469,6 +2469,44 @@ pub const SIG_FN86_GDN_REC_NQ8: &[SigArg] = &[
     a("neps8", F32),
 ];
 
+/// I8-TRUNK-B6 recurrent F5 twin `fn86i_gdn_recurrent_nr8b_fc_f16s_k128_v128_ab1_vs1`:
+/// [`SIG_FN86_GDN_REC_NQ8`] + the rotation signs and unused counter (matching `SIG_FN86I_GDN_FUSED_NR8`).
+pub const SIG_FN86I_GDN_REC_NR8: &[SigArg] = &[
+    a("q", Buffer),
+    a("k", Buffer),
+    a("v", Buffer),
+    a("av", Buffer),
+    a("bv", Buffer),
+    a("ab_stride", I64),
+    a("a_log", Buffer),
+    a("dt_bias", Buffer),
+    a("state", Buffer),
+    a("st_slot", I64),
+    a("st_head", I64),
+    a("o", Buffer),
+    a("cu", Buffer),
+    a("sidx", Buffer),
+    a("sidx_stride", I64),
+    a("naccept", Buffer),
+    a("zg", Buffer),
+    a("nw", Buffer),
+    a("neps", F32),
+    a("nact", I32),
+    a("h", I32),
+    a("hg", I32),
+    a("scale", F32),
+    a("sp_thr", F32),
+    p("nz", 2),
+    a("nzs", I64),
+    p("nw8", 2),
+    p("nout", 2),
+    p("nq", 1),
+    p("nsc", 4),
+    a("neps8", F32),
+    p("i8sg", 4),
+    p("i8ctr", 4),
+];
+
 /// FN86c family 2 `fn86_t8_q8w8_sfx_ldc[_rc](a, w8, ws8, c, m, n8, k, ldc, nbx8, w16, cs, ns)`:
 /// the W8 GEMM with the act quant in its A staging (bf16 `a`) at grid x < `nbx8`, family 4's bf16
 /// suffix GEMM (`w16`, `ns` rows, into `cs`) at x >= `nbx8`, both at row stride `ldc`.
@@ -5816,6 +5854,29 @@ pub const SIG_QW4_DF2_ROWS_RMS_ROT128_Q8: &[SigArg] = &[
     a("q", Buffer),
     a("qs", Buffer),
 ];
+pub const SIG_QW4_DF2_PREP_AHEAD: &[SigArg] = &[
+    a("walk_out", Buffer),
+    a("meta", Buffer),
+    a("btab", Buffer),
+    a("n", I32),
+    a("w", I32),
+];
+pub const SIG_QW4_DF2_ANCH_EMB_I8: &[SigArg] = &[
+    a("anch_toks", Buffer),
+    a("emb_q", Buffer),
+    a("emb_sc", Buffer),
+    a("out_bf16", Buffer),
+    a("n", I32),
+];
+pub const SIG_QW4_DF2_VEMB_I8: &[SigArg] = &[
+    a("ptoks", Buffer),
+    a("emb_q", Buffer),
+    a("emb_sc", Buffer),
+    a("out_bf16", Buffer),
+    a("n", I32),
+    a("bucket", I32),
+    a("w", I32),
+];
 /// QW4-DF2 Phase 2b (WS-4c): `qw4_df2_conv_rms` (`hip/qw4_df2_tp2.hip`).
 pub const SIG_QW4_DF2_CONV_RMS: &[SigArg] = &[
     a("x", Buffer),
@@ -6377,6 +6438,9 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "qw4_df2_attn_wmma_reduce" => SIG_QW4_DF2_ATTN_WMMA_REDUCE,
         "qw4_df2_attn_wmma_reduce_rot128_q8" => SIG_QW4_DF2_ATTN_WMMA_REDUCE_ROT128_Q8,
         "qw4_df2_rows_rms_rot128_q8" => SIG_QW4_DF2_ROWS_RMS_ROT128_Q8,
+        "qw4_df2_prep_ahead" => SIG_QW4_DF2_PREP_AHEAD,
+        "qw4_df2_anch_emb_i8" => SIG_QW4_DF2_ANCH_EMB_I8,
+        "qw4_df2_vemb_i8" => SIG_QW4_DF2_VEMB_I8,
         "ink_dr6_argmax_map_p" => SIG_INK_DR6_ARGMAX_MAP_P,
         "ink_dr3_hnr" => SIG_INK_DR3_HNR,
         "ink_dr3_attn" => SIG_INK_DR3_ATTN,
@@ -6602,6 +6666,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1"
     {
         SIG_FN86I_GDN_FUSED_NR8
+    } else if kernel == "fn86i_gdn_recurrent_nr8b_fc_f16s_k128_v128_ab1_vs1" {
+        SIG_FN86I_GDN_REC_NR8
     } else if kernel == "fn_attnfuse_combine_gate_r8_h256"
         || kernel == "fn_attnfuse_combine_gate_r8b_h256"
     {

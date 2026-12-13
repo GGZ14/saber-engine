@@ -9480,8 +9480,11 @@ mod tests {
         println!("fn120e {}", c.line());
         let (max_ctx, pool_w) = super::super::worker::pools_geometry(&f, &[]).unwrap();
         assert_eq!(max_ctx, 262_144, "the served context");
-        // b 1/2/4/8 x w 1..=pool_w x (short at the first band + sparse at the 5 bands)
-        assert_eq!(c.forms.len(), 4 * pool_w as usize * 6);
+        // BUCKETS x w 1..=pool_w x (short at the first band + sparse at the 5 bands)
+        assert_eq!(
+            c.forms.len(),
+            super::super::worker::BUCKETS.len() * pool_w as usize * 6
+        );
         for x in &c.forms {
             assert!(
                 x.zero <= c.region.zero && x.ones <= c.region.ones,
@@ -9556,7 +9559,7 @@ mod tests {
         ])
         .resolved();
         let cs = glue_census(&decls, &boot_rules(&s).unwrap(), &s, &[], false).unwrap();
-        assert_eq!(cs.forms.len(), 4 * 2);
+        assert_eq!(cs.forms.len(), super::super::worker::BUCKETS.len() * 2);
         assert!(cs.region.zero < c.region.zero);
     }
 

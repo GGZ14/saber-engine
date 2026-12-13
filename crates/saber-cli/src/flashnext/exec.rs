@@ -507,6 +507,8 @@ pub const I8R_F1_R8: &str = "fn_gdn_norm_r8_sig_t256";
 /// `rot8_b128`). The rq8 cells are `*_rq8bw8_*` ([`Emitter::i8r_rq`]).
 pub const I8R_ROT_Q8_B128: &str = "fn_i8r_rot_q8_b128";
 pub const I8R_F5_NR8_B128: &str = "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1";
+/// Recurrent-update had_128 F5 twin for items > FUSED_MAX_ITEMS (b=4..8).
+pub const I8R_F5_REC_B128: &str = "fn86i_gdn_recurrent_nr8b_fc_f16s_k128_v128_ab1_vs1";
 pub const I8R_F7_R8_B128: &str = "fn_attnfuse_combine_gate_r8b_h256";
 pub const I8R_F1_R8_B128: &str = "fn_gdn_norm_r8b_sig_t256";
 pub const I8R_F1_QSA_B128: &str = "fn_attn_gate_r8b_t256";
@@ -3536,11 +3538,11 @@ impl<'d> Emitter<'d> {
             // family 4's bf16 suffix on the UNROTATED row (2 launches under the declared 3)
             let mi = |x: u64| Arg::I(x as i32);
             self.i8r_saved += 2;
-            // I8-TRUNK-B7 + QW4-W8c: under had128, use 4.5 KiB-LDS BN=64 NT ring for MR=16 (4x
-            // occupancy & 64 blocks on N8=4096, bit-exact), else BN=128 in-staging cell.
+            // I8-TRUNK-B7 + QW4-W8c: under had128, use 4.5 KiB-LDS BN=64 NT ring for MR=8/16
+            // (full 64-CU utilization & 4x occupancy, bit-exact), else BN=128 in-staging cell.
             let mr = i8r_mr(m);
-            let (sym, bn) = if self.rules.hc.i8r_s128 && mr == 16 && n8 % 64 == 0 {
-                ("fn86i_t8_rq8gw8_sfx_n64_m16_ldc".to_string(), 64)
+            let (sym, bn) = if self.rules.hc.i8r_s128 && (mr == 8 || mr == 16) && n8 % 64 == 0 {
+                (format!("fn86i_t8_rq8gw8_sfx_n64_m{mr}_ldc"), 64)
             } else if self.rules.hc.i8r_s128 && n8 % 128 == 0 {
                 (format!("fn86i_t8_rq8gw8_sfx_n128_m{mr}_ldc"), 128)
             } else {
@@ -4375,9 +4377,10 @@ impl<'d> Emitter<'d> {
             && self.fuse86 & saber_kernels::flashnext::fuse86::F1 != 0
             && self.i8r_f1_ok(m)
             && self.gdn_decode_fc(m, cc)
-            // I8-TRUNK-B4: only the FUSED update has the rotated-int8 twin; past FUSED_MAX_ITEMS
-            // (the recurrent body) the arm leaves the row to family 1's twin
+            // I8-TRUNK-B4: had2048 only has the fused update twin (cross-head arrival counter);
+            // had128 (`i8r_b128`) now also has the recurrent twin `I8R_F5_REC_B128` for b=4..8.
             && !(self.rules.hc.i8r
+                && !self.rules.hc.i8r_b128
                 && Self::i8r_p_fuses(m, geo_h, dm.zn)
                 && self.rm(m) * hv > FUSED_MAX_ITEMS)
             && self.fuse86_site(saber_kernels::flashnext::fuse86::F5);
@@ -4405,11 +4408,20 @@ impl<'d> Emitter<'d> {
         } else {
             None
         };
-        // I8-TRUNK-B4: family 5's twin writes the out_proj's rotated int8 row
+        let f1_r8 = self.rules.hc.i8r
+            && (Self::i8r_p_fuses(m, geo_h, dm.zn)
+                || (self.rules.hc.i8r_b128 && dm.zn == 2048));
+        // I8-TRUNK-B4/B6: family 5's twin writes the out_proj's rotated int8 row. Under had128
+        // (`i8r_b128`) both the fused twin (b <= 2) and the recurrent twin `I8R_F5_REC_B128`
+        // (b = 3..8, m > 16) emit rotated int8 into (q8, s8) whenever `f1_r8` will consume it.
         let i8r_f5 = self
             .t8_cur
-            .filter(|_| self.rules.hc.i8r && Self::i8r_fuses(m, geo_h, dm.zn))
+            .filter(|_| f1_r8 && (self.rules.hc.i8r_b128 || Self::i8r_fuses(m, geo_h, dm.zn)))
             .map(|t| (t.sgo, cc.bar + I8R_F5_CTR));
+        ensure!(
+            f5bufs.is_none() || !f1_r8 || i8r_f5.is_some(),
+            "family 5 / tree_nr8b under f1_r8 (m={m}) must emit rotated int8"
+        );
         if cc.decode {
             let nq = f5bufs.map(|(nrm, _, q8, s8)| F5Tail {
                 z: o + 2 * dm.conv,
@@ -4558,9 +4570,6 @@ impl<'d> Emitter<'d> {
                     "family 1: the norm's N {} in 128 groups of <= 5 x 256 lanes",
                     dm.zn
                 );
-                let f1_r8 = self.rules.hc.i8r
-                    && (Self::i8r_p_fuses(m, geo_h, dm.zn)
-                        || (self.rules.hc.i8r_b128 && dm.zn == 2048));
                 let (out, q8, s8) = match f5bufs {
                     // FN86c family 5: the update's tail wrote nrm, q8, s8
                     Some((_, out, q8, s8)) => (out, q8, s8),
@@ -4971,8 +4980,16 @@ impl<'d> Emitter<'d> {
                 Arg::F(20.0),
             ];
             tail(&mut args);
+            if nq.is_some_and(|t| t.i8.is_some()) {
+                ensure!(
+                    self.rules.hc.i8r_b128,
+                    "I8R_F5_REC_B128 requires had128 (`i8r_b128`)"
+                );
+            }
             self.run(
-                if nq.is_some() {
+                if nq.is_some_and(|t| t.i8.is_some()) {
+                    I8R_F5_REC_B128
+                } else if nq.is_some() {
                     saber_kernels::flashnext::fuse86::F5_RECUR
                 } else if fc {
                     GDN_RECURRENT_FC

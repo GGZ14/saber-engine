@@ -6,6 +6,7 @@
 // heads; a TP=2 rank = 8 q / 1 kv). Prefill BLOCK_Q = 384 / 8 = 48 rows a workgroup; decode
 // q_len <= 16 * NW / 8 (8 at NW 4). Symbols = the parents' with gqa12 -> gqa8. Built with
 // -ffp-contract=off (saber-kbuild's flashnext_attn row, the parents' flag).
+#define SATTN_OPT_QV_LDS 1
 #include "sattn_combine.h"
 #include "sattn_decode.h"
 #include "sattn_prefill.h"

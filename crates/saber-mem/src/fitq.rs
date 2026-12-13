@@ -986,20 +986,31 @@ impl FitqFile {
         }
 
         // 3: down.streams — tile columns [ih_tiles*r .. +ih_tiles] of every tile row 0..h_tiles
-        // Read whole down.streams in ONE pread (only ~196..393 KB) then slice in RAM instead of
-        // issuing 128 small pread syscalls!
+        // Read whole down.streams in ONE pread into a thread-local scratch buffer (avoids 10,240
+        // ~393 KB heap alloc/zero/free cycles per rank) then slice rank r's columns.
         let (d_st_off, d_st_len) = self.part_extent(&nd, "streams")?;
-        let mut dn_all = vec![0u8; d_st_len as usize];
-        self.read_exact_at(&mut dn_all, d_st_off)?;
+        thread_local! {
+            static DN_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let dn_full_row = i_tiles * sd.w * 4;
         let dn_half_row = ih_tiles * sd.w * 4;
         let dn_col_off = ih_tiles * r * sd.w * 4;
         let s3 = sub[3].0 as usize;
-        for tr in 0..h_tiles {
-            let src_a = tr * dn_full_row + dn_col_off;
-            let dst_a = s3 + tr * dn_half_row;
-            dst[dst_a..dst_a + dn_half_row].copy_from_slice(&dn_all[src_a..src_a + dn_half_row]);
-        }
+        DN_SCRATCH.with(|cell| -> Result<(), FitqError> {
+            let mut dn_all = cell.borrow_mut();
+            let need = d_st_len as usize;
+            if dn_all.len() < need {
+                dn_all.resize(need, 0);
+            }
+            self.read_exact_at(&mut dn_all[..need], d_st_off)?;
+            for tr in 0..h_tiles {
+                let src_a = tr * dn_full_row + dn_col_off;
+                let dst_a = s3 + tr * dn_half_row;
+                dst[dst_a..dst_a + dn_half_row]
+                    .copy_from_slice(&dn_all[src_a..src_a + dn_half_row]);
+            }
+            Ok(())
+        })?;
 
         // 4: down.s_row — whole [hidden] fp16
         let (d_sr_off, d_sr_len) = self.part_extent(&nd, "s_row")?;

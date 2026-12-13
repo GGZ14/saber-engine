@@ -5535,4 +5535,95 @@ mod tests {
             println!("fn164 fused at {sfx}: {fused_seen:?}");
         }
     }
+
+    #[test]
+    fn gdn_f5_i8r_b128_dispatches_recurrent_nr8b_for_b3_to_b8() {
+        use saber_kernels::flashnext::{k141, tiles111};
+        let d = decls();
+        let mut r = FlashNextRules::for_geom(4, 2048, 256).unwrap();
+        r.hc.i8r = true;
+        r.hc.i8r_b128 = true;
+        r.hc.tiles111 = tiles111::ALL;
+        r.hc.k141 = k141::ALL;
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let geom = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        let dm = Dims::of(&geom, 2, 0).unwrap();
+        for (b, w, expect_rec) in [
+            (1u32, 8u32, false),
+            (2, 8, false),
+            (3, 5, true),
+            (4, 5, true),
+            (6, 5, true),
+            (8, 4, true),
+        ] {
+            let m = b * w;
+            let cc = ChunkConsts {
+                m,
+                b,
+                w,
+                decode: true,
+                nb: 8192u32.div_ceil(16) + 1,
+                max_ctx: 8192,
+                ..ChunkConsts::default()
+            };
+            let mut ems: Vec<Emitter<'_>> = (0..2)
+                .map(|rk| {
+                    let mut e =
+                        Emitter::new(&d, &r, Dims::of(&geom, 2, rk).unwrap(), unbounded());
+                    e.moe_sync = DRY_MOE_SYNC;
+                    e.fuse86 = saber_kernels::flashnext::fuse86::ALL;
+                    e.conv_l = u64::from(3 + w - 1);
+                    e.conv_slot = e.conv_l;
+                    e.route_m = Some((u64::from(m), u64::from(b)));
+                    e
+                })
+                .collect();
+            let mut lws = vec![fake_layer(0); 2];
+            for lw in &mut lws {
+                lw.t8 = Some(super::super::exec::T8W {
+                    w: 1 << 30,
+                    s: 1 << 30,
+                    n: dm.conv + dm.zn,
+                    wo: 1 << 30,
+                    so: 1 << 30,
+                    sfx: 0,
+                    sg: 1 << 30,
+                    sgo: 1 << 30,
+                });
+            }
+            let mut pair = fake_pair().unwrap();
+            let mut ar: Option<&mut dyn Reduce> = Some(&mut pair);
+            let mut hook = Resident(&lws);
+            emit_layer(
+                &mut ems,
+                &lws,
+                &[LayerState::default(); 2],
+                &[LayerIn::Embed(1 << 31), LayerIn::Embed(1 << 31)],
+                &[1 << 31, 1 << 31],
+                &[cc; 2],
+                &mut ar,
+                &mut hook,
+            )
+            .unwrap();
+            let syms: Vec<&str> = ems[0].recs.iter().map(|x| x.sym.as_str()).collect();
+            let want = if expect_rec {
+                super::super::exec::I8R_F5_REC_B128
+            } else {
+                super::super::exec::I8R_F5_NR8_B128
+            };
+            assert!(
+                syms.contains(&want),
+                "b={b} w={w} m={m}: expected {want}, got {syms:?}"
+            );
+            assert!(
+                !syms.contains(&saber_kernels::flashnext::fuse86::F5_RECUR)
+                    && !syms.contains(&saber_kernels::flashnext::fuse86::F5_FUSED)
+                    && !syms.contains(&super::super::exec::I8R_F1_R8_B128),
+                "b={b} w={w} m={m}: must not emit FP8 F5 or unfused F1 under had128, got {syms:?}"
+            );
+        }
+    }
 }

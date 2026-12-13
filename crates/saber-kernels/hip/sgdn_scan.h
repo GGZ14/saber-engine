@@ -113,7 +113,9 @@ __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16*
       *(u32x2*)dst = u32x2{pv[i].x, pv[i].y};
       *(u32x2*)(dst + 4) = u32x2{pv[i].z, pv[i].w};
     }
+#ifndef SGDN_SCAN_OPT_FIFO
     if (c0 + kChunk < te) stage_load(c0 + kChunk);
+#endif
     if (tid < kChunk) {
       const bool ok = gok;
       L.bt[tid] = btr;
@@ -156,6 +158,10 @@ __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16*
         __builtin_amdgcn_sched_group_barrier(0x008, 12, 0);   // WMMA
       }
     }
+#ifdef SGDN_SCAN_OPT_FIFO
+    // Issue next-chunk stage_load AFTER step 2's qrow loads so FIFO loadcnt retires qrow first.
+    if (c0 + kChunk < te) stage_load(c0 + kChunk);
+#endif
 
     // the V' chain's A fragments (global), issued before the VALU work of steps 3-5 so it covers their latency
     bf16x8 fa6[4];

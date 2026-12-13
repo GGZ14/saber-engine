@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(m.max_spec_width(), 4);
         let c = scheduler_config(4096, 1, false, MAX_ROWS, 0, None).unwrap();
         let b: Vec<u32> = c.buckets.iter().map(|b| b.batch).collect();
-        assert_eq!(b, vec![1, 2, 4, 8]);
+        assert_eq!(b, vec![1, 2, 3, 4, 6, 8]);
         assert!(c.buckets.iter().all(|b| b.spec_width == 1));
         assert_eq!(c.prefill.sizes, vec![MAX_ROWS]);
         assert_eq!(c.max_batch(), 8);

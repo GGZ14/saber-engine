@@ -2,11 +2,53 @@ schema_version = 1
 plugin = "qw4_df2_tp2"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/qw4_df2_tp2.hip"
-source_sha256 = "a711d332147a033b7bab2163c7fa1c65e02a699e2dbdb329890ad943c36611af"
+source_sha256 = "9f1f80a79286efcaf4466b14a4f2efefe900370aec92126a2a4be0f3d6abd8ce"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "7eea4e3edfe193a8b2aa2182740700f584a33f1841c6744f9579d8b32bc6a319"
+build_hash = "4c20574f95bb40197ae1424c5fbad06c51654be50833cb5ece9e01ffa6739b8d"
 hsaco = "qw4_df2_tp2.hsaco"
-hsaco_sha256 = "84a5308781d980f934c2081a43edbdaebbff4a1fc98342d09fb6457ea88ce97d"
+hsaco_sha256 = "f7a1764408c0651d57bd1d8a8bae9dbbde4ec400701abf4d681422220f89fe09"
+
+[[kernel]]
+name = "qw4_df2_anch_emb_i8"
+symbol = "qw4_df2_anch_emb_i8.kd"
+kernarg_segment_size = 36
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 17
+sgpr_count = 14
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "anch_toks"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "emb_q"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "emb_sc"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "out_bf16"
+
+[[kernel.arg]]
+offset = 32
+size = 4
+value_kind = "by_value"
+name = "n"
 
 [[kernel]]
 name = "qw4_df2_ar_bf16"
@@ -14,8 +56,8 @@ symbol = "qw4_df2_ar_bf16.kd"
 kernarg_segment_size = 72
 kernarg_segment_align = 8
 group_segment_fixed_size = 4
-private_segment_fixed_size = 80
-vgpr_count = 24
+private_segment_fixed_size = 0
+vgpr_count = 40
 sgpr_count = 26
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -439,10 +481,10 @@ name = "qw4_df2_attn_wmma_split"
 symbol = "qw4_df2_attn_wmma_split.kd"
 kernarg_segment_size = 104
 kernarg_segment_align = 8
-group_segment_fixed_size = 10496
+group_segment_fixed_size = 20992
 private_segment_fixed_size = 0
 vgpr_count = 179
-sgpr_count = 33
+sgpr_count = 41
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -537,8 +579,8 @@ kernarg_segment_size = 64
 kernarg_segment_align = 8
 group_segment_fixed_size = 64
 private_segment_fixed_size = 0
-vgpr_count = 22
-sgpr_count = 32
+vgpr_count = 91
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -1269,6 +1311,48 @@ value_kind = "by_value"
 name = "N"
 
 [[kernel]]
+name = "qw4_df2_prep_ahead"
+symbol = "qw4_df2_prep_ahead.kd"
+kernarg_segment_size = 32
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 6
+sgpr_count = 30
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "walk_out"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "meta"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "btab"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 28
+size = 4
+value_kind = "by_value"
+name = "w"
+
+[[kernel]]
 name = "qw4_df2_ptoks_p2p_recv"
 symbol = "qw4_df2_ptoks_p2p_recv.kd"
 kernarg_segment_size = 40
@@ -1585,9 +1669,9 @@ name = "qw4_df2_top16_bf16"
 symbol = "qw4_df2_top16_bf16.kd"
 kernarg_segment_size = 40
 kernarg_segment_align = 8
-group_segment_fixed_size = 32832
+group_segment_fixed_size = 24640
 private_segment_fixed_size = 0
-vgpr_count = 69
+vgpr_count = 54
 sgpr_count = 16
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -1633,9 +1717,9 @@ name = "qw4_df2_top16_bf16_s1"
 symbol = "qw4_df2_top16_bf16_s1.kd"
 kernarg_segment_size = 40
 kernarg_segment_align = 8
-group_segment_fixed_size = 32832
+group_segment_fixed_size = 24640
 private_segment_fixed_size = 0
-vgpr_count = 70
+vgpr_count = 54
 sgpr_count = 20
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -1897,7 +1981,7 @@ name = "qw4_df2_tq_mt1"
 symbol = "qw4_df2_tq_mt1.kd"
 kernarg_segment_size = 96
 kernarg_segment_align = 8
-group_segment_fixed_size = 14336
+group_segment_fixed_size = 7168
 private_segment_fixed_size = 0
 vgpr_count = 80
 sgpr_count = 42
@@ -1999,10 +2083,10 @@ name = "qw4_df2_tq_mt2"
 symbol = "qw4_df2_tq_mt2.kd"
 kernarg_segment_size = 96
 kernarg_segment_align = 8
-group_segment_fixed_size = 28672
+group_segment_fixed_size = 7168
 private_segment_fixed_size = 0
-vgpr_count = 107
-sgpr_count = 42
+vgpr_count = 76
+sgpr_count = 41
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2101,10 +2185,10 @@ name = "qw4_df2_tq_mt4"
 symbol = "qw4_df2_tq_mt4.kd"
 kernarg_segment_size = 96
 kernarg_segment_align = 8
-group_segment_fixed_size = 57344
+group_segment_fixed_size = 7168
 private_segment_fixed_size = 0
-vgpr_count = 148
-sgpr_count = 44
+vgpr_count = 87
+sgpr_count = 43
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2197,6 +2281,60 @@ offset = 92
 size = 4
 value_kind = "by_value"
 name = "K"
+
+[[kernel]]
+name = "qw4_df2_vemb_i8"
+symbol = "qw4_df2_vemb_i8.kd"
+kernarg_segment_size = 44
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 17
+sgpr_count = 16
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "ptoks"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "emb_q"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "emb_sc"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "out_bf16"
+
+[[kernel.arg]]
+offset = 32
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 36
+size = 4
+value_kind = "by_value"
+name = "bucket"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "w"
 
 [[kernel]]
 name = "qw4_df2_walk_couple"

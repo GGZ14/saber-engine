@@ -843,6 +843,10 @@ pub(super) struct Rank<'h, 'x> {
     /// FN56 (`begin`): the expert pointer tables of the placements the last deferred tier end
     /// left are built and uploaded (the next decode step's begin skips them); (built, used).
     tier_pre: bool,
+    /// Static all-VRAM `xptr` tables already uploaded once (skip per-step rebuild + H2D).
+    tier_static_uploaded: bool,
+    /// True when `--fn-ple-resident` is active (enables single-graph `[0,41)` collapse).
+    ple_resident: bool,
     tier_pre_n: (u64, u64),
     /// FN56: the last pick's host ms -- (the logits' read, the local seam, the exchange + merge).
     pick_t: [f64; 3],
@@ -4724,6 +4728,8 @@ fn run_rank(
         tier_def_ms: 0.0,
         fn59: BTreeMap::new(),
         tier_pre: false,
+        tier_static_uploaded: false,
+        ple_resident: f.fn_ple_resident,
         tier_pre_n: (0, 0),
         pick_t: [0.0; 3],
         gsplit: f.graph_split()?,
@@ -4902,8 +4908,8 @@ fn run_rank(
     // FN117b (S1): the round's staging, sized by the boot's buffers (the embedding head rows, the
     // constant region, the device chain's input buffer)
     hand_s1_alloc(&mut rk)?;
-    // FN119 (`--fn-device-step ahead`): the issue-ahead's buffers (the serve plane's MTP steps)
-    ahead_alloc(&mut rk, f)?;
+    // FN119 (`--fn-device-step ahead`): the issue-ahead's buffers (the serve plane's MTP/DF2 steps)
+    ahead_alloc(&mut rk, &recs, f)?;
     // FN182 (`--fn-conf-stop on`): the confidence stop's read-back slots (needs the issue-ahead)
     cstop_alloc(&mut rk, f)?;
     // every pool slot starts zeroed, the spare included (FN17: a padded decode row reads and
@@ -7997,6 +8003,8 @@ fn tier_begin_up(
             rk.tier_pre_n.1 += 1;
         } else if kept {
             // FN117b (S2): built and queued under the drafter round, the key unchanged
+        } else if tier_static_vram(rk) && plan.is_none() && rk.tier_static_uploaded {
+            // 100%-resident VRAM tier with no ring/trace/pregate/xmiss: xptr never changes.
         } else {
             for l in 0..geo_layers() {
                 let (mut gu, mut dn, fetch) = rk.tier.tables(l, rk.rank);
@@ -8011,6 +8019,9 @@ fn tier_begin_up(
                     .upload_async(rk.hip, &rk.dev.stream, 0, geo_layers())?;
             } else {
                 rk.tier.upload(rk.hip, &rk.dev.stream, 0, geo_layers())?;
+            }
+            if tier_static_vram(rk) && plan.is_none() {
+                rk.tier_static_uploaded = true;
             }
         }
         if let Some(p) = plan {
@@ -8213,7 +8224,7 @@ fn layer(
     // the run's end, `glue_end`); under `seeds` they sit in the glue region, not the arena
     let glue_run = em.glue.as_ref().filter(|g| g.on);
     let fold_ids = glue_run.is_some_and(|g| g.ids_stride > 0);
-    if complete && !rk.dev.dry && !fold_ids {
+    if complete && !rk.dev.dry && !fold_ids && !tier_static_vram(rk) {
         rk.copies += 1;
         // FN100: a lent tail is never written (the route log of more rows than the heads refuses)
         buf_check(rk, m, "the route-id log")?;
@@ -8406,12 +8417,12 @@ fn xmiss_serve(rk: &mut Rank<'_, '_>) -> anyhow::Result<bool> {
 
 /// FN53c: the step's wait under the miss flag -- answer requests until the step's end event
 /// completed (the device is parked in `fn_xmiss` until its request is answered).
-fn xmiss_wait(rk: &mut Rank<'_, '_>, end: &saber_hip::Event) -> anyhow::Result<()> {
+fn xmiss_wait(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
     loop {
         if xmiss_serve(rk)? {
             continue;
         }
-        if rk.hip.query_event(end)? {
+        if rk.hip.query_event(&rk.dev.step_ev.1)? {
             // a request raised after the last poll cannot exist: the step has ended
             return Ok(());
         }
@@ -8450,10 +8461,12 @@ fn tier_end(
         .collect();
     let t0 = Instant::now();
     let t = Instant::now();
-    rk.tier
-        .mover
-        .after(&rk.dev.stream)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !(rk.tier.tier.all_vram() && rk.ring.is_none()) {
+        rk.tier
+            .mover
+            .after(&rk.dev.stream)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     host_lap(stat, "te_fence", t);
     tier_finish(rk, complete, m, stat)?;
     let a = rk.fn59.entry(bucket).or_default();
@@ -8806,6 +8819,18 @@ fn tier_flush(rk: &mut Rank<'_, '_>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// True when every routed expert is permanently resident in VRAM with zero dynamic tier, ring,
+/// route-trace, pregate, valve-miss, or plane-dump observers: `xptr` never mutates, `idlog` is
+/// never read, and zero expert mover copies can ever be in flight.
+fn tier_static_vram(rk: &Rank<'_, '_>) -> bool {
+    rk.tier.tier.all_vram()
+        && rk.ring.is_none()
+        && rk.trace.is_none()
+        && rk.pg.is_none()
+        && rk.xmiss.is_none()
+        && rk.plane_dump.is_none()
+}
+
 /// The tier end past its fence: the route log, the resolve, the LRU's inserts (the copy issue).
 fn tier_finish(
     rk: &mut Rank<'_, '_>,
@@ -8817,12 +8842,7 @@ fn tier_finish(
         // QW4-W5b: when every expert record is permanently in VRAM (zero RAM/Fetch, no ring, no
         // trace, no pregate, no xmiss, no plane_dump), downloading the 13 MiB prefill route log
         // and resolving 2.6M already-resident ids has zero effect on tier state or GPU outputs.
-        let skip_log = rk.tier.tier.all_vram()
-            && rk.ring.is_none()
-            && rk.trace.is_none()
-            && rk.pg.is_none()
-            && rk.xmiss.is_none()
-            && rk.plane_dump.is_none();
+        let skip_log = tier_static_vram(rk);
         if skip_log {
             if let Some(e) = rk
                 .ahead
@@ -9677,7 +9697,7 @@ fn front_under_issue(
         }
         let (cc, _) = front_stage_at(rk, recs, slot, &ids[1..], p0, chunk, base)?;
         front_issue_at(rk, em, slot, m - 1, cc, hid)?;
-        let ev = rk.hip.create_event(EventFlags::Default)?;
+        let ev = rk.hip.create_event(EventFlags::DisableTiming)?;
         rk.hip.record_event(&ev, &rk.dev.stream)?;
         Ok(ev)
     })();
@@ -9948,9 +9968,9 @@ pub(super) struct Decoded {
     steps: Vec<StepStat>,
 }
 
-/// The decode buckets a step replays (the 27B's B1 law: the smallest captured batch >= the live
-/// count, the rest padding).
-pub const BUCKETS: [u32; 4] = [1, 2, 4, 8];
+/// The decode buckets a step replays (the smallest captured batch >= the live count, the rest
+/// padding). Intermediate rungs 3 and 6 eliminate 25% padding waste at 3 and 5-6 live streams.
+pub const BUCKETS: [u32; 6] = [1, 2, 3, 4, 6, 8];
 
 /// The smallest bucket holding `n` live sequences.
 #[must_use]
@@ -11068,7 +11088,7 @@ fn glue_end(
         );
     }
     let l1 = e.min(geo_layers());
-    let copy = stride > 0 && complete && a < l1;
+    let copy = stride > 0 && complete && a < l1 && !tier_static_vram(rk);
     for v in [zb, ob, stride, u64::from(a), u64::from(e), u64::from(copy)] {
         super::dev::fnv(&mut rk.dev.digest, &v.to_le_bytes());
     }
@@ -11241,8 +11261,14 @@ fn lazy_capture(
         let (l0, m0, c0) = (rk.dev.launches, rk.dev.memsets, rk.copies);
         let mut lg = 0u64;
         // FN98: the run's gate blocks (`one`): a `fn_gate98` launch before each block's first
-        // layer (emitted dry too: the digest covers it)
-        let blocks = one.map_or_else(Vec::new, |q| one_blocks(a, e, q));
+        // layer (emitted dry too: the digest covers it). Skip completely when all experts are
+        // permanently VRAM-resident and no staging ring is active (zero mover copies possible).
+        let static_no_gate = rk.tier.tier.all_vram() && rk.ring.is_none();
+        let blocks = if static_no_gate {
+            Vec::new()
+        } else {
+            one.map_or_else(Vec::new, |q| one_blocks(a, e, q))
+        };
         let tab = gr.gate_tab.as_ref().map(|t| t.0.addr().as_u64());
         let mut nw = 0u64;
         let mut body = |rk: &mut Rank<'_, '_>| -> anyhow::Result<()> {
@@ -11474,7 +11500,8 @@ fn lazy_precapture(
     let (free0, _) = rk.hip.mem_info()?;
     let rss0 = rss_mib();
     let law = f.mtp_law()?;
-    let ple = rk.ple_ov.is_some().then_some(super::plan::PLE_LAYER);
+    let ple = (rk.ple_ov.is_some() && !(rk.ple_resident && rk.mtp.is_none()))
+        .then_some(super::plan::PLE_LAYER);
     let plans: Vec<Vec<(u32, u32)>> = if gr.one.is_some() {
         vec![one_segs(ple)]
     } else {
@@ -11646,7 +11673,8 @@ fn lazy_precapture_recorded(
     let t0 = Instant::now();
     let (free0, _) = rk.hip.mem_info()?;
     let rss0 = rss_mib();
-    let ple = rk.ple_ov.is_some().then_some(super::plan::PLE_LAYER);
+    let ple = (rk.ple_ov.is_some() && !(rk.ple_resident && rk.mtp.is_none()))
+        .then_some(super::plan::PLE_LAYER);
     let path = super::run::lazy_set_file(set_dir, rk.rank);
     if !path.exists() {
         // the default's one fallback, said by name (which path: `absent`)
@@ -15399,6 +15427,7 @@ pub(super) fn decode_step(
         None,
         None,
         None,
+        &[],
     )
 }
 
@@ -15466,6 +15495,7 @@ pub(super) fn decode_step_with(
     ah: Option<&super::dstep::AheadCmd>,
     early: Option<EarlyIds<'_>>,
     tree: Option<&saber_engine::spec_tree::TreePlan>,
+    df2_cp: &[super::couple::CoupleRow],
 ) -> anyhow::Result<(Vec<RowOut>, StepStat)> {
     let t0 = Instant::now();
     // FN119d (`next`): the drafts this step feeds (read back under it when `early` holds the
@@ -15562,14 +15592,14 @@ pub(super) fn decode_step_with(
         *stat.host.entry(name).or_insert(0.0) += (now - tp).as_secs_f64() * 1e3;
         tp = now;
     };
-    if is_early {
+    let emb_bytes = if is_early {
         // FN119d: the rows from the walk's result block + the chain's ids, on the card behind
         // the round (the host has not read the drafts)
         early_emb(rk, em, n, bucket, w)?;
+        None
     } else {
-        let e = embed_rows(recs, &toks)?;
-        buf_h2d(rk, BufK::Emb, &e)?;
-    }
+        Some(embed_rows(recs, &toks)?)
+    };
     lap(&mut stat, "embed");
     // FN51f-b: the elastic law before the step's KV step law
     elastic_tick(rk, None)?;
@@ -15621,6 +15651,51 @@ pub(super) fn decode_step_with(
                 .context("FN119d: the tables staging")?,
             &rk.dev.stream,
         )?;
+    } else if let Some(e) = emb_bytes {
+        // Stage Emb + consts into the pre-allocated pinned buffer and submit both as one async
+        // HipThread batch (zero blocking pageable H2Ds; FN100 tail-reclaim law preserved).
+        let rows_emb = (e.len() as u64).div_ceil(geo_h() * 2);
+        buf_need(rk, u32::try_from(rows_emb)?, "the embedding rows")?;
+        ensure!(
+            e.len() as u64 <= rk.emb.len,
+            "FN100: the embedding rows: {} B into a {} B buffer",
+            e.len(),
+            rk.emb.len
+        );
+        let tb_off = e.len().div_ceil(64) * 64;
+        if tb_off + tb.len() <= rk.dev.step_pin.len() {
+            let dst = rk.dev.step_pin.as_mut_slice();
+            dst[..e.len()].copy_from_slice(&e);
+            dst[tb_off..tb_off + tb.len()].copy_from_slice(&tb);
+            let emb_s = rk
+                .dev
+                .step_pin
+                .slice(0, e.len())
+                .context("step_pin: emb")?;
+            let tb_s = rk
+                .dev
+                .step_pin
+                .slice(tb_off, tb.len())
+                .context("step_pin: consts")?;
+            rk.hip.run_batch(&[
+                Job::MemcpyH2d {
+                    dst: &rk.emb.own,
+                    dst_offset: rk.emb.off,
+                    src: emb_s,
+                    stream: &rk.dev.stream,
+                },
+                Job::MemcpyH2d {
+                    dst: &rk.dev.consts,
+                    dst_offset: 0,
+                    src: tb_s,
+                    stream: &rk.dev.stream,
+                },
+            ])?;
+        } else {
+            buf_h2d(rk, BufK::Emb, &e)?;
+            rk.hip
+                .memcpy_h2d_at_blocking(&rk.dev.consts, 0, &tb, &rk.dev.stream)?;
+        }
     } else {
         rk.hip
             .memcpy_h2d_at_blocking(&rk.dev.consts, 0, &tb, &rk.dev.stream)?;
@@ -15846,7 +15921,10 @@ pub(super) fn decode_step_with(
         _ => None,
     };
     let per_layer = lazy.is_none() && rk.gsplit != super::run::GraphSplit::Step;
-    let at_l1 = ovl && use_graph && (per_layer || lazy.is_some());
+    let at_l1 = ovl
+        && use_graph
+        && (per_layer || lazy.is_some())
+        && !(f.fn_ple_resident && early.is_none());
     if early.is_some() && !(at_l1 && lazy.is_some()) {
         early_take(rk, &mut early, &mut dloc)?;
         early_late(rk, ph, &cafter, &dloc, wu, &mut late)?;
@@ -15862,19 +15940,16 @@ pub(super) fn decode_step_with(
         miss121(&mut rk.f121, &stat, g1);
         stat.ple_hits += c.0;
         stat.ple_nvme += c.1;
-        rk.hip.memcpy_h2d_at_blocking(
+        let ov = rk.ple_ov.as_ref().context("ple_ov")?;
+        rk.hip.memcpy_h2d_at(
             &rk.rows.own,
             rk.rows.off,
-            &ov.staged.as_slice()[..nst],
+            ov.staged.slice(0, nst).context("the PLE staging")?,
             &rk.dev.stream,
         )?;
         stat.ple_ms += g1.elapsed().as_secs_f64() * 1e3;
         lap(&mut stat, "ple_l0");
     }
-    let ev = (
-        rk.hip.create_event(EventFlags::Default)?,
-        rk.hip.create_event(EventFlags::Default)?,
-    );
     let launches0 = rk.dev.launches;
     let lg;
     let t_ev0;
@@ -16050,7 +16125,8 @@ pub(super) fn decode_step_with(
         // other layers) or value 0 (nothing in flight: the gate passes); the table crosses in
         // order on the step's stream before the first exec
         let mut one98 = (0u64, 0u64);
-        if gr.one.is_some() && lazy.is_some() {
+        let static_no_gate = rk.tier.tier.all_vram() && rk.ring.is_none();
+        if gr.one.is_some() && lazy.is_some() && !static_no_gate {
             let blocks: Vec<(u32, u32)> = seg_plan
                 .iter()
                 .flat_map(|s| gr.lazy[&key].runs[s].gates.iter().copied())
@@ -16088,12 +16164,37 @@ pub(super) fn decode_step_with(
                 &rk.dev.stream,
             )?;
         }
-        rk.hip.record_event(&ev.0, &rk.dev.stream)?;
+        let fast_one_seg =
+            seg_plan.len() == 1 && !at_l1 && (static_no_gate || gr.one.is_some());
+        if fast_one_seg {
+            let (a, e) = seg_plan[0];
+            let exec = if lazy.is_some() {
+                &gr.lazy[&key].runs[&(a, e)].exec
+            } else {
+                &gr.map[&key].segs[0].0
+            };
+            t_ev0 = Instant::now();
+            rk.hip.run_batch(&[
+                Job::RecordEvent {
+                    event: &rk.dev.step_ev.0,
+                    stream: &rk.dev.stream,
+                },
+                Job::GraphLaunch {
+                    exec,
+                    stream: &rk.dev.stream,
+                },
+                Job::RecordEvent {
+                    event: &rk.dev.step_ev.1,
+                    stream: &rk.dev.stream,
+                },
+            ])?;
+        } else {
+        rk.hip.record_event(&rk.dev.step_ev.0, &rk.dev.stream)?;
         t_ev0 = Instant::now();
         for (si, &(a, e)) in seg_plan.iter().enumerate() {
             if at_l1 && a == super::plan::PLE_LAYER {
                 // FN58b: the late rows gathered while the layers before the PLE layer run; the
-                // copy crosses on the side stream (after everything before the step: ev.0) and
+                // copy crosses on the side stream (after everything before the step: step_ev.0) and
                 // the PLE layer's graph waits on it -- every HIP call on this thread
                 lap(&mut stat, "issue");
                 let g1 = Instant::now();
@@ -16120,7 +16221,7 @@ pub(super) fn decode_step_with(
                 stat.ple_hits += c.0;
                 stat.ple_nvme += c.1;
                 if let Some(side) = ov.stream.as_ref() {
-                    rk.hip.stream_wait_event(side, &ev.0)?;
+                    rk.hip.stream_wait_event(side, &rk.dev.step_ev.0)?;
                     rk.hip.memcpy_h2d_at(
                         &rk.rows.own,
                         rk.rows.off,
@@ -16181,7 +16282,8 @@ pub(super) fn decode_step_with(
             };
             rk.hip.graph_launch(exec, &rk.dev.stream)?;
         }
-        rk.hip.record_event(&ev.1, &rk.dev.stream)?;
+        rk.hip.record_event(&rk.dev.step_ev.1, &rk.dev.stream)?;
+        }
         ensure!(
             early.is_none(),
             "FN119d: an early step passed its PLE layer with the round's ids unread"
@@ -16216,10 +16318,10 @@ pub(super) fn decode_step_with(
             gr.write_record()?;
         }
     } else {
-        rk.hip.record_event(&ev.0, &rk.dev.stream)?;
+        rk.hip.record_event(&rk.dev.step_ev.0, &rk.dev.stream)?;
         t_ev0 = Instant::now();
         lg = step_body(rk, em, bucket, dp, complete, cc, &mut stat, true)?;
-        rk.hip.record_event(&ev.1, &rk.dev.stream)?;
+        rk.hip.record_event(&rk.dev.step_ev.1, &rk.dev.stream)?;
         stat.launches = rk.dev.launches - launches0;
         gr.eager += 1;
     }
@@ -16237,7 +16339,7 @@ pub(super) fn decode_step_with(
     let deferred = rk.lev.defer && rk.mtp.is_some() && mtp_verify(f);
     let ov = rk.ov112.is_some();
     if ov {
-        let log_m = (complete && !deferred).then_some(cc.m);
+        let log_m = (complete && !deferred && !tier_static_vram(rk)).then_some(cc.m);
         ov112_queue(rk, lg, b * wu, &rq, log_m)?;
     }
     // FN119 (`--fn-device-step ahead`): the device walk + the drafter round issued behind the
@@ -16245,19 +16347,23 @@ pub(super) fn decode_step_with(
     if let Some(ah) = ah {
         ensure!(ov, "FN119: the issue-ahead needs FN112's queued pick");
         let t = Instant::now();
-        ahead_issue(
-            rk,
-            em,
-            recs,
-            ah,
-            &pos[..n],
-            &dloc,
-            w,
-            bucket,
-            lg,
-            None,
-            None,
-        )?;
+        if rk.ahead.as_ref().is_some_and(|a| a.df2_mode) {
+            df2_ahead_issue(rk, f, ah, &pos[..n], &dloc, w, df2_cp)?;
+        } else {
+            ahead_issue(
+                rk,
+                em,
+                recs,
+                ah,
+                &pos[..n],
+                &dloc,
+                w,
+                bucket,
+                lg,
+                None,
+                None,
+            )?;
+        }
         *stat.host.entry("ahead_issue").or_insert(0.0) += t.elapsed().as_secs_f64() * 1e3;
     }
     // FN113b: host-only work under the step's device span (the prefix tree's demotions)
@@ -16268,17 +16374,17 @@ pub(super) fn decode_step_with(
     let wkey = (1u64 << 63) | (u64::from(bucket) << 8) | u64::from(w);
     let tw = Instant::now();
     if rk.xmiss.as_ref().is_some_and(|x| x.step) {
-        xmiss_wait(rk, &ev.1)?;
+        xmiss_wait(rk)?;
     }
     match rk.ov112.as_ref() {
         Some(o) if ov => rk.dev.wait_event(&o.ev, wkey)?,
-        _ => rk.dev.wait_event(&ev.1, wkey)?,
+        _ => rk.dev.wait_event(&rk.dev.step_ev.1, wkey)?,
     }
     let tr = Instant::now();
     lap(&mut stat, "wait");
-    stat.dev_ms = f64::from(rk.hip.elapsed_ms(&ev.0, &ev.1)?);
+    stat.dev_ms = f64::from(rk.hip.elapsed_ms(&rk.dev.step_ev.0, &rk.dev.step_ev.1)?);
     if let Some(o) = rk.ov112.as_mut() {
-        o.dev_ms += f64::from(rk.hip.elapsed_ms(&ev.1, &o.ev)?);
+        o.dev_ms += f64::from(rk.hip.elapsed_ms(&rk.dev.step_ev.1, &o.ev)?);
     }
     rk.dev.waits.borrow_mut().push((
         wkey,
@@ -18281,15 +18387,17 @@ fn apply(
             let mtp = (rk.mtp.is_some() || super::df2spec::on(f)) && st.law.is_some();
             ensure!(w == 1 || mtp, "a width-{w} step without the MTP law");
             // FN119d (`next`): the pending round feeds this step early only at its own shape (the
-            // same ready set, a chain long enough for the width); otherwise it is read now
-            let early_ok = st
-                .rpend
-                .as_ref()
-                .is_some_and(|p| mtp && w > 1 && p.n == n && p.kn + 1 >= w);
+            // same ready set, a chain long enough for the width, non-tree); otherwise it is read now
+            let early_ok = st.rpend.as_ref().is_some_and(|p| {
+                mtp && w > 1 && tree.is_none() && p.n == n && p.kn + 1 >= w
+            });
             if st.rpend.is_some() && !early_ok {
                 resolve_pending(rk, st, ple, ph, true)?;
             }
-            let early_kn = st.rpend.as_ref().map(|p| (p.kn, p.bucket));
+            let early_kn = st
+                .rpend
+                .as_ref()
+                .map(|p| (p.kn, p.bucket, p.df2_mode, p.df2_kept_rows));
             // FN17: the pad rows' slot is never a sequence's home (a swap passes through it)
             ensure!(
                 st.slots[SPARE as usize].is_none(),
@@ -18346,8 +18454,19 @@ fn apply(
             // FN113b: the tree's pending demotions run under this step's device span
             let pcr = &mut st.pc;
             let mut got: Option<(Vec<u32>, Vec<Vec<u32>>)> = None;
+            let mut got_df2: Option<Vec<Vec<u32>>> = None;
             let mut reader = |r: &mut Rank<'_, '_>| -> anyhow::Result<Vec<Vec<u32>>> {
-                let (kn, bk) = early_kn.context("FN119d: no round pending")?;
+                let (kn, bk, df2_m, kept) = early_kn.context("FN119d: no round pending")?;
+                if df2_m {
+                    let (dr, _) = r
+                        .df2
+                        .as_mut()
+                        .context("Wave 2B: no df2")?
+                        .sync_and_read_ahead(n, kn as usize, kept, 0, None, 0)?;
+                    let d: Vec<Vec<u32>> = (0..n).map(|i| dr[i][..wu - 1].to_vec()).collect();
+                    got_df2 = Some(dr);
+                    return Ok(d);
+                }
                 let raw = resolve_ids(r, kn, bk)?;
                 let stride = saber_kernels::fn22::IDS_STRIDE as usize;
                 let d: Vec<Vec<u32>> = (0..n)
@@ -18381,15 +18500,22 @@ fn apply(
                     None
                 },
                 tree_meta.as_ref().map(|(p, _, _, _)| p),
+                &st.df2_cp,
             )?;
             // FN119d: the round read under the step -- its records, the drafts the step fed
             let early_step = early_kn.is_some();
             let drafts = if early_step {
-                let (raw, d) = got
-                    .take()
-                    .context("FN119d: an early step never read its round's ids")?;
-                round_post(rk, st, ple, ph, &raw, true)?;
-                d
+                if let Some(dr) = got_df2.take() {
+                    let d: Vec<Vec<u32>> = (0..n).map(|i| dr[i][..wu - 1].to_vec()).collect();
+                    df2_round_post(rk, st, dr)?;
+                    d
+                } else {
+                    let (raw, d) = got
+                        .take()
+                        .context("FN119d: an early step never read its round's ids")?;
+                    round_post(rk, st, ple, ph, &raw, true)?;
+                    d
+                }
             } else {
                 drafts
             };
@@ -18634,8 +18760,48 @@ fn apply(
                 lv.drafts.clear();
                 lv.tree_plan = None;
             }
-            // QW4-DFP-B1: the DFlash2 drafter after the commit (no MTP layer, no issue-ahead)
+            // QW4-DFP-B1 / Wave 2B: the DFlash2 drafter after the commit (with FN119 GPU issue-ahead)
             if super::df2spec::on(f) {
+                let df2_ahead = rk.ahead.as_ref().is_some_and(|a| a.df2_mode);
+                let k_out = df2_next_k(st);
+                let tree_rows = if n == 1 { f.spec_tree_rows() } else { 0 };
+                if let Some(iss) = issued.filter(|i| df2_ahead && i.round) {
+                    if !*redo && iss.kn as usize == k_out && iss.tree_rows == tree_rows {
+                        let next_ok = st.ds.next()
+                            && tree_rows == 0
+                            && rk.ahead.as_ref().is_some_and(|a| a.early.is_some())
+                            && st.slots[..n].iter().flatten().all(|l| l.lk.is_none());
+                        if next_ok {
+                            let tm = Instant::now();
+                            if rk.ple_ov.as_ref().is_some_and(|o| o.pre_on) {
+                                let _ = ple_pregather(ple, ph, st.slots[..n].iter_mut().flatten())?;
+                            }
+                            let kept_rows: u64 = acc.iter().map(|&a| u64::from(a) + 1).sum();
+                            st.rpend = Some(super::dstep::RoundPend {
+                                kn: k_out as u32,
+                                n,
+                                bucket: bucket_for(n),
+                                tm,
+                                rd0: rk.rd_t.clone(),
+                                first: false,
+                                df2_mode: true,
+                                df2_kept_rows: kept_rows,
+                            });
+                            if let Some(a) = rk.ahead.as_mut() {
+                                a.c.next_pending += 1;
+                            }
+                            return Ok((Vec::new(), Vec::new()));
+                        }
+                        df2_finish_ahead(rk, ple, ph, st, &pend.pos0, acc, last, k_out, tree_rows)?;
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                    if let Some(d) = rk.df2.as_mut() {
+                        d.drain_ahead()?;
+                    }
+                    if let Some(a) = rk.ahead.as_mut() {
+                        a.c.redo += 1;
+                    }
+                }
                 df2_after_commit(rk, ple, ph, recs, f, st, &pend.pos0, w, acc, last)?;
                 return Ok((Vec::new(), Vec::new()));
             }
@@ -18782,6 +18948,8 @@ fn apply(
                         tm,
                         rd0,
                         first: false,
+                        df2_mode: false,
+                        df2_kept_rows: 0,
                     });
                     if let Some(a) = rk.ahead.as_mut() {
                         a.c.next_pending += 1;
@@ -19015,7 +19183,7 @@ fn apply(
             // under it, as `next` does after a commit)
             let fdefer = super::run::first_step_defer(f)
                 && st.ds.next()
-                && rk.ahead.as_ref().is_some_and(|a| a.early.is_some())
+                && rk.ahead.as_ref().is_some_and(|a| a.early.is_some() && !a.df2_mode)
                 && st.slots[s].as_ref().is_some_and(|l| l.lk.is_none());
             let kvf = fdev.is_none()
                 && super::run::first_step_kv(f)
@@ -19281,6 +19449,8 @@ fn apply(
                     tm,
                     rd0: rk.rd_t.clone(),
                     first: true,
+                    df2_mode: false,
+                    df2_kept_rows: 0,
                 });
             }
             if pending {
@@ -19305,6 +19475,8 @@ fn apply(
                     tm,
                     rd0: rk.rd_t.clone(),
                     first: true,
+                    df2_mode: false,
+                    df2_kept_rows: 0,
                 });
             }
             // FN113b: an END node's target part landed before the next command's device work
@@ -19778,6 +19950,65 @@ fn df2_rounds(
     Ok(())
 }
 
+/// Wave 2B: complete an in-flight pure DFlash2 GPU issue-ahead round (syncs `done_ev`, runs
+/// `ple_pregather` while `bgraphs` finishes, populates `lv.drafts` + optional b1 `TreePlan`).
+#[allow(clippy::too_many_arguments)]
+fn df2_finish_ahead(
+    rk: &mut Rank<'_, '_>,
+    ple: &mut PleTier,
+    ph: &PleHash,
+    st: &mut SrvState,
+    pos0: &[u32],
+    acc: &[u32],
+    last: &[u32],
+    k_out: usize,
+    tree_rows: u32,
+) -> anyhow::Result<()> {
+    let tm = Instant::now();
+    let n = acc.len();
+    let kept_rows: u64 = acc.iter().map(|&a| u64::from(a) + 1).sum();
+    let cp0 = st.df2_cp.first().copied().map(|[lo, hi, pos, invt, tk]| {
+        if invt == 0 {
+            [0; 5]
+        } else {
+            [lo, hi, pos.wrapping_add(acc[0]).wrapping_add(1), invt, tk]
+        }
+    });
+    let ple_ov = rk.ple_ov.as_ref().is_some_and(|o| o.pre_on);
+    let d = rk.df2.as_mut().context("df2 ahead: no drafter")?;
+    let slots = &mut st.slots[..n];
+    let (dr, next_plan) = d.finish_ahead(n, k_out, kept_rows, last[0], cp0, tree_rows, || {
+        if ple_ov {
+            let _ = ple_pregather(ple, ph, slots.iter_mut().flatten())?;
+        }
+        Ok(())
+    })?;
+    if rk.rank == 0 && st.ms.rounds % 512 == 0 {
+        println!(
+            "fndf2 p2 rank0: round {} n {n} (ahead): append dev {:.3} ms, round dev {:.3} ms",
+            st.ms.rounds, d.append_dev_ms, d.round_dev_ms
+        );
+    }
+    for (i, dv) in dr.into_iter().enumerate() {
+        if let Some(lv) = st.slots[i].as_mut() {
+            let want_pos = pos0[i] + acc[i] + 1;
+            ensure!(
+                lv.len == want_pos && lv.next == last[i],
+                "QW4-DFP ahead: slot {i} committed to {} / {}, expected {} / {}",
+                lv.len,
+                lv.next,
+                want_pos,
+                last[i]
+            );
+            lv.drafts = dv;
+            lv.tree_plan = if i == 0 { next_plan.clone() } else { None };
+        }
+    }
+    st.ms.rounds += 1;
+    st.ms.host_ms += tm.elapsed().as_secs_f64() * 1e3;
+    Ok(())
+}
+
 /// FN16: one MTP decode step on rank 0 -- the law's width for the ready set (the table at the
 /// bucket, the EMA cap arm, the pools' context), the verify rows (`Cmd::Decode`), F40's walk per
 /// slot (`verify::walk_slot`: the 27B's drawn-row code), the dense rows the seam could not decide,
@@ -19927,25 +20158,45 @@ fn mtp_step(
     }
     let mut ah: Option<super::dstep::AheadCmd> = None;
     if st.ds.ahead() && rk.ahead.is_some() {
-        let kn = next_k(st);
-        let chain_ok = rk
-            .mtp
-            .as_ref()
-            .and_then(|m| m.chain.as_ref())
-            .is_some_and(|c| c.check.is_none() && c.conf.is_none());
-        // FN119c: any batch whose sequences all draft (b > 1 composes the chain inputs per sequence)
-        let ok = n >= 1
-            && w > 1
-            && !st.asw.is_some_and(|a| a.df2)
-            && per.iter().all(|p| p.1)
-            && !law.dynamic
-            && !adaptive
-            && kn >= 2
-            && chain_ok
-            && samp.iter().all(|s| {
-                let (p, pen, _) = serve::row_req(s);
-                super::dstep::ahead_sampling_ok(&p, &pen)
-            });
+        let df2_mode = rk.ahead.as_ref().is_some_and(|a| a.df2_mode);
+        let kn = if df2_mode {
+            df2_next_k(st) as u32
+        } else {
+            next_k(st)
+        };
+        let ok = if df2_mode {
+            super::df2spec::on(f)
+                && tree_plan_opt.is_none()
+                && n >= 1
+                && w > 1
+                && w <= 8
+                && per.iter().all(|p| p.1)
+                && kn >= 1
+                && kn < super::df2::BLOCK as u32
+                && samp.iter().all(|s| {
+                    let (p, pen, _) = serve::row_req(s);
+                    super::dstep::ahead_sampling_ok(&p, &pen)
+                })
+        } else {
+            let chain_ok = rk
+                .mtp
+                .as_ref()
+                .and_then(|m| m.chain.as_ref())
+                .is_some_and(|c| c.check.is_none() && c.conf.is_none());
+            // FN119c: any batch whose sequences all draft (b > 1 composes the chain inputs per sequence)
+            n >= 1
+                && w > 1
+                && !st.asw.is_some_and(|a| a.df2)
+                && per.iter().all(|p| p.1)
+                && !law.dynamic
+                && !adaptive
+                && kn >= 2
+                && chain_ok
+                && samp.iter().all(|s| {
+                    let (p, pen, _) = serve::row_req(s);
+                    super::dstep::ahead_sampling_ok(&p, &pen)
+                })
+        };
         if let Some(a) = rk.ahead.as_mut() {
             a.c.steps += 1;
             if !ok {
@@ -19972,6 +20223,7 @@ fn mtp_step(
         }
     }
     let ahead_step = ah.is_some();
+    let dense_stage = ahead_step && !rk.ahead.as_ref().is_some_and(|a| a.df2_mode);
     let (outs, _) = lead(
         rk,
         em,
@@ -19994,7 +20246,7 @@ fn mtp_step(
     )?;
     let mut outs = outs;
     ds_fill(
-        rk, em, ple, ph, recs, cfg, f, gr, dp, st, &mut outs, &reqs, wu, ahead_step,
+        rk, em, ple, ph, recs, cfg, f, gr, dp, st, &mut outs, &reqs, wu, dense_stage,
     )?;
     let fed: Vec<Vec<u32>> = st
         .pend
@@ -20037,7 +20289,7 @@ fn mtp_step(
             st,
             &Cmd::Dense {
                 rows: dense_rows.clone(),
-                stage: ahead_step,
+                stage: dense_stage,
             },
         )?;
         if let (Some(plan), Some(path_rows)) = (tree_plan_opt.as_ref(), tree_path_rows.as_ref()) {
@@ -20297,24 +20549,30 @@ fn ds_fill(
 
 /// FN119 (`--fn-device-step ahead`): the issue-ahead's buffers on this rank (serve plane, the
 /// device chain, FN57's device pick + FN112's queued reads).
-fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
+fn ahead_alloc(rk: &mut Rank<'_, '_>, recs: &PackRecs, f: &FnFlags) -> anyhow::Result<()> {
     use super::dstep::{AheadRt, AHEAD_PLUGIN};
     if !f.device_step()?.ahead() {
         return Ok(());
     }
-    let Some(inb) = rk
+    let mtp_inb = rk
         .mtp
         .as_ref()
         .and_then(|m| m.chain.as_ref())
-        .map(|c| c.inb.len())
-    else {
+        .map(|c| c.inb.len());
+    let df2_enabled = !std::env::var("QW4DF2_AHEAD").is_ok_and(|v| v == "0");
+    let df2_mode = df2_enabled
+        && mtp_inb.is_none()
+        && super::df2spec::on(f)
+        && rk.df2.as_ref().is_some_and(super::df2::Df2Rank::is_tp2)
+        && recs.emb_i8_slices().is_some();
+    if mtp_inb.is_none() && !df2_mode {
         println!(
             "fnahead119 rank{}: STANDS DOWN to lazy -- no device chain (the issue-ahead drives its \
              round)",
             rk.rank
         );
         return Ok(());
-    };
+    }
     if rk.dpick.is_none() || rk.ov112.is_none() {
         // the default form stands down to `lazy` (FN57's device pick + FN112's queued reads feed it)
         println!(
@@ -20324,8 +20582,98 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    let mb = rk.pair.mb;
+    let woff = super::dstep::win_off(mb);
+    ensure!(
+        woff + super::dstep::WIN_BYTES <= mb,
+        "FN119: the window ({woff} + {} B) past the AR mailbox slot ({mb} B)",
+        super::dstep::WIN_BYTES
+    );
+    if df2_mode {
+        let wk = ahead_walk_kernel(true)?;
+        rk.table
+            .get(wk.plugin, wk.symbol)
+            .with_context(|| format!("{}::{} not loaded", wk.plugin, wk.symbol))?;
+        rk.table
+            .get(AHEAD_PLUGIN, "fn119a_push")
+            .with_context(|| format!("{AHEAD_PLUGIN}::fn119a_push not loaded"))?;
+        let ctr = rk.hip.malloc(256)?;
+        let dev = rk.hip.malloc(AheadRt::END as u64)?;
+        rk.hip.memset(&ctr, 0, &rk.dev.stream)?;
+        rk.hip.memset(&dev, 0, &rk.dev.stream)?;
+        let stg = rk.hip.host_malloc(8192)?;
+        let var = rk.hip.host_malloc(4096)?;
+        let cs = rk.hip.host_malloc(4096)?;
+        let ev = rk.hip.create_event(EventFlags::DisableTiming)?;
+        let (emb_q, emb_sc) = recs.emb_i8_slices().context("Wave 2B: emb_i8 missing")?;
+        let q_bytes = emb_q.len();
+        let sc_off = q_bytes.div_ceil(4096) * 4096;
+        let sc_bytes = emb_sc.len() * 2;
+        let mut emb_buf = rk.hip.host_malloc((sc_off + sc_bytes) as u64)?;
+        {
+            let dst = emb_buf.as_mut_slice();
+            dst[..q_bytes].copy_from_slice(emb_q);
+            for (j, &sc) in emb_sc.iter().enumerate() {
+                dst[sc_off + 2 * j..sc_off + 2 * j + 2].copy_from_slice(&sc.to_le_bytes());
+            }
+        }
+        let q_ptr = emb_buf.addr() as u64;
+        let sc_ptr = q_ptr + sc_off as u64;
+        rk.df2
+            .as_mut()
+            .context("Wave 2B: no df2")?
+            .self_test_emb_i8(recs, q_ptr, sc_ptr)?;
+        let df2_next_enabled = !std::env::var("QW4DF2_NEXT").is_ok_and(|v| v == "0");
+        let early = if f.device_step()?.next() && df2_next_enabled {
+            let e = super::dstep::Early {
+                ids: rk.hip.host_malloc(4096)?,
+                ids_ev: rk.hip.create_event(EventFlags::DisableTiming)?,
+                tb: rk.hip.host_malloc(rk.dev.consts.len())?,
+                out0: rk.hip.host_malloc(4096)?,
+                stash: rk.hip.host_malloc(4096)?,
+                stash_ev: rk.hip.create_event(EventFlags::DisableTiming)?,
+                plog: rk.hip.host_malloc(4096)?,
+                plog_ev: rk.hip.create_event(EventFlags::DisableTiming)?,
+                plog_m: None,
+                stin: rk.hip.host_malloc(4096)?,
+            };
+            Some(e)
+        } else {
+            None
+        };
+        rk.hip.sync_stream(&rk.dev.stream)?;
+        println!(
+            "fnahead119 rank{}: ON (DFlash2{}) -- {}::{} + GPU prep_ahead + UVA emb_i8 ({:.1} MiB \
+             pinned, 64/64 self-test PASS, window +{woff:#x} {} B)",
+            rk.rank,
+            if early.is_some() { " + NEXT" } else { "" },
+            wk.plugin,
+            wk.symbol,
+            emb_buf.len() as f64 / 1_048_576.0,
+            super::dstep::WIN_BYTES,
+        );
+        rk.ahead = Some(AheadRt {
+            ctr,
+            dev,
+            stg,
+            var,
+            var_stride: 0,
+            cs,
+            ev,
+            issued: None,
+            chk: None,
+            runs_off: 0,
+            var_hw: Vec::new(),
+            early,
+            df2_mode: true,
+            emb_pin: Some((emb_buf, q_ptr, sc_ptr)),
+            c: super::dstep::AheadCounts::default(),
+        });
+        return Ok(());
+    }
+    let inb = mtp_inb.context("FN119: mtp inb")?;
     // QW4-WP6e: the routed walk (`ahead_walk_kernel`; the parent at exec::WMAX)
-    let wk = ahead_walk_kernel()?;
+    let wk = ahead_walk_kernel(false)?;
     rk.table
         .get(wk.plugin, wk.symbol)
         .with_context(|| format!("{}::{} not loaded", wk.plugin, wk.symbol))?;
@@ -20345,13 +20693,6 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
             .get(super::dstep::AHEAD2_PLUGIN, k)
             .with_context(|| format!("flashnext_ahead2::{k} not loaded"))?;
     }
-    let mb = rk.pair.mb;
-    let woff = super::dstep::win_off(mb);
-    ensure!(
-        woff + super::dstep::WIN_BYTES <= mb,
-        "FN119: the window ({woff} + {} B) past the AR mailbox slot ({mb} B)",
-        super::dstep::WIN_BYTES
-    );
     let ctr = rk.hip.malloc(256)?;
     let dev = rk.hip.malloc(AheadRt::END as u64)?;
     rk.hip.memset(&ctr, 0, &rk.dev.stream)?;
@@ -20420,6 +20761,8 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, f: &FnFlags) -> anyhow::Result<()> {
             crate::flashnext::exec::WMAX as usize
         ],
         early,
+        df2_mode: false,
+        emb_pin: None,
         c: super::dstep::AheadCounts::default(),
     });
     Ok(())
@@ -20438,24 +20781,172 @@ fn ahead_launch(
     ahead_launch_in(rk, super::dstep::AHEAD_PLUGIN, sym, grid, block, ptrs, ints)
 }
 
-/// QW4-WP6e: FN119a's walk at the MTP drafter's widest verify (`exec::WMAX` = 5), routed through
-/// `qw4::walk_symbol` (`dstep::walk_kernel`). QW4-DFP-A4b: the issue-ahead serves the MTP device chain
-/// only, so it stays at the const 5 on every geometry (the parent, 8-word blocks, `AHEAD_ROWS` 40);
-/// a served DFlash2 issue-ahead at Qwen4's `exec::wmax()` 8 needs the 16-word region (round B).
-fn ahead_walk_kernel() -> anyhow::Result<super::dstep::WalkKernel> {
-    let wk = super::dstep::walk_kernel(
-        super::dstep::AHEAD_PLUGIN,
-        "fn119a_walk",
-        crate::flashnext::exec::WMAX,
-    )?;
+/// QW4-WP6e / Wave 2B: FN119a's walk at `exec::WMAX` (5 for MTP, 8 for pure DFlash2).
+fn ahead_walk_kernel(df2_mode: bool) -> anyhow::Result<super::dstep::WalkKernel> {
+    let w = if df2_mode {
+        8
+    } else {
+        crate::flashnext::exec::WMAX
+    };
+    let want_sq = if df2_mode { 16 } else { 8 };
+    let wk = super::dstep::walk_kernel(super::dstep::AHEAD_PLUGIN, "fn119a_walk", w)?;
     ensure!(
-        wk.sq_words == 8,
-        "FN119a: {}::{} takes {}-word sequence blocks; the issue-ahead's region is 8 words a sequence",
+        wk.sq_words == want_sq,
+        "FN119a: {}::{} takes {}-word sequence blocks; expected {want_sq}",
         wk.plugin,
         wk.symbol,
         wk.sq_words
     );
     Ok(wk)
+}
+
+/// Wave 2B: pure DFlash2 GPU-side issue-ahead behind verify (runs on both ranks before the host
+/// waits on `ov112`): pushes seam to peer P2P window, runs `fn119a_walk_w8`, signals `d.verify_ev`,
+/// queues D2H of walk result + `a.ev`, and immediately launches `Df2Rank::issue_ahead` on `d.c.st`.
+#[allow(clippy::too_many_arguments)]
+fn df2_ahead_issue(
+    rk: &mut Rank<'_, '_>,
+    f: &FnFlags,
+    ah: &super::dstep::AheadCmd,
+    pos0: &[u32],
+    drafts: &[Vec<u32>],
+    w: u32,
+    couple: &[super::couple::CoupleRow],
+) -> anyhow::Result<()> {
+    use super::dstep::{AheadRt, Issued, AHEAD_ROWS};
+    let n = pos0.len();
+    let wu = w as usize;
+    ensure!(
+        n >= 1
+            && (2..=8).contains(&w)
+            && n * wu <= AHEAD_ROWS
+            && ah.blocks.len() == n * wu
+            && drafts.len() == n,
+        "Wave 2B: df2_ahead_issue bad shape n={n} w={w} blocks={} drafts={}",
+        ah.blocks.len(),
+        drafts.len()
+    );
+    let seam = rk
+        .dpick
+        .as_ref()
+        .context("the device pick")?
+        .out
+        .addr()
+        .as_u64();
+    let woff = super::dstep::win_off(rk.pair.mb);
+    let r = rk.rank as usize;
+    let win_own = rk.pair.st[r].scratch + woff;
+    let win_peer = rk.pair.st[1 - r].scratch + woff;
+    let wk = ahead_walk_kernel(true)?;
+    {
+        let a = rk.ahead.as_mut().context("FN119: the ahead")?;
+        a.c.issued += 1;
+        if n > 1 {
+            a.c.multi += 1;
+        }
+        let b = a.stg.as_mut_slice();
+        b[..AheadRt::OUT].fill(0);
+        for (row, blk) in ah.blocks.iter().enumerate() {
+            let mut blk = *blk;
+            blk[5] = row as u32;
+            for (q, x) in blk.iter().enumerate() {
+                let o = AheadRt::RP + row * 32 + 4 * q;
+                b[o..o + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        for (i, d) in drafts.iter().enumerate() {
+            let sq = wk.sq_block((i * wu) as u32, w, (wu - 1) as u32, d);
+            for (q, x) in sq.iter().enumerate() {
+                let o = AheadRt::SQ + i * (wk.sq_words * 4) + 4 * q;
+                b[o..o + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        rk.hip.run_batch(&[Job::MemcpyPinned {
+            dev: &a.dev,
+            dev_offset: 0,
+            host: &a.stg,
+            host_offset: 0,
+            bytes: AheadRt::OUT as u64,
+            kind: saber_hip::MemcpyKind::HostToDevice,
+            stream: &rk.dev.stream,
+        }])?;
+    }
+    let (base, ctr, emb_q_dev, emb_sc_dev) = {
+        let a = rk.ahead.as_ref().context("FN119: the ahead")?;
+        let &(_, q_ptr, sc_ptr) = a.emb_pin.as_ref().context("Wave 2B: emb_pin missing")?;
+        (a.dev.addr().as_u64(), a.ctr.addr().as_u64(), q_ptr, sc_ptr)
+    };
+    let (rp, sq, out, rowout) = (
+        base + AheadRt::RP as u64,
+        base + AheadRt::SQ as u64,
+        base + AheadRt::OUT as u64,
+        base + AheadRt::ROWOUT as u64,
+    );
+    ahead_launch(
+        rk,
+        "fn119a_push",
+        [1, 1, 1],
+        256,
+        &[seam, win_peer, ctr],
+        &[super::dstep::push_rows(n, wu) as i32, AHEAD_ROWS as i32],
+    )?;
+    ahead_launch_in(
+        rk,
+        wk.plugin,
+        wk.symbol,
+        [n as u32, 1, 1],
+        32 * wk.waves,
+        &[seam, win_own, ctr, rp, sq, out, rowout],
+        &[n as i32, AHEAD_ROWS as i32],
+    )?;
+    {
+        let a = rk.ahead.as_ref().context("FN119: the ahead")?;
+        let d = rk.df2.as_ref().context("Wave 2B: no df2")?;
+        rk.hip.run_batch(&[
+            Job::RecordEvent {
+                event: d.verify_ev(),
+                stream: &rk.dev.stream,
+            },
+            Job::MemcpyPinned {
+                dev: &a.dev,
+                dev_offset: AheadRt::OUT as u64,
+                host: &a.stg,
+                host_offset: AheadRt::OUT as u64,
+                bytes: (AheadRt::END - AheadRt::OUT) as u64,
+                kind: saber_hip::MemcpyKind::DeviceToHost,
+                stream: &rk.dev.stream,
+            },
+            Job::RecordEvent {
+                event: &a.ev,
+                stream: &rk.dev.stream,
+            },
+        ])?;
+    }
+    let tree_rows = if n == 1 { f.spec_tree_rows() } else { 0 };
+    let k_out = ah.kn as usize;
+    let round_ok = rk.df2.as_mut().context("Wave 2B: no df2")?.issue_ahead(
+        &rk.dev.stream,
+        out,
+        emb_q_dev,
+        emb_sc_dev,
+        pos0,
+        couple,
+        w,
+        k_out,
+        tree_rows,
+    )?;
+    let a = rk.ahead.as_mut().context("FN119: the ahead")?;
+    if round_ok {
+        a.c.rounds += 1;
+    } else {
+        a.c.no_round += 1;
+    }
+    a.issued = Some(Issued {
+        kn: ah.kn,
+        round: round_ok,
+        tree_rows,
+    });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20593,7 +21084,7 @@ fn ahead_issue(
         }
         // QW4-WP6e: the routed walk's sequence block (the parent's 8 words at exec::WMAX; the
         // region below is sized for them -- `ahead_walk_kernel` refuses another)
-        let wk = ahead_walk_kernel()?;
+        let wk = ahead_walk_kernel(false)?;
         for (i, d) in drafts.iter().enumerate() {
             let sq = wk.sq_block((i * wu) as u32, w, (wu - 1) as u32, d);
             for (q, x) in sq.iter().enumerate() {
@@ -20633,7 +21124,7 @@ fn ahead_issue(
         // it as landed (h8: two b8 walks merged a stale peer seam -> FATAL by the host's check)
         &[super::dstep::push_rows(n, wu) as i32, AHEAD_ROWS as i32],
     )?;
-    let wk = ahead_walk_kernel()?;
+    let wk = ahead_walk_kernel(false)?;
     ahead_launch_in(
         rk,
         wk.plugin,
@@ -20812,7 +21303,11 @@ fn ahead_issue(
         // a variant crosses a band / sparse edge: today's round at the commit
         let a = rk.ahead.as_mut().context("FN119: the ahead")?;
         a.c.no_round += 1;
-        a.issued = Some(Issued { kn, round: false });
+        a.issued = Some(Issued {
+            kn,
+            round: false,
+            tree_rows: 0,
+        });
         return Ok(());
     }
     let (tabs0, toffs0) = first.context("FN119: the chain variants")?;
@@ -21022,7 +21517,11 @@ fn ahead_issue(
     }
     let a = rk.ahead.as_mut().context("FN119: the ahead")?;
     a.c.rounds += 1;
-    a.issued = Some(Issued { kn, round: true });
+    a.issued = Some(Issued {
+        kn,
+        round: true,
+        tree_rows: 0,
+    });
     Ok(())
 }
 
@@ -21479,6 +21978,28 @@ fn round_post(
     Ok(())
 }
 
+/// Wave 2B Phase 3: finalize a deferred DFlash2 `st.rpend` round after `sync_and_read_ahead`.
+fn df2_round_post(rk: &Rank<'_, '_>, st: &mut SrvState, dr: Vec<Vec<u32>>) -> anyhow::Result<()> {
+    let rp = st.rpend.take().context("Wave 2B: no df2 round pending")?;
+    for (i, dv) in dr.into_iter().enumerate().take(rp.n) {
+        if let Some(lv) = st.slots[i].as_mut() {
+            lv.drafts = dv;
+            lv.tree_plan = None;
+        }
+    }
+    if rk.rank == 0 && st.ms.rounds % 512 == 0 {
+        if let Some(d) = rk.df2.as_ref() {
+            println!(
+                "fndf2 p2 rank0: round {} n {} (ahead+next): append dev {:.3} ms, round dev {:.3} ms",
+                st.ms.rounds, rp.n, d.append_dev_ms, d.round_dev_ms
+            );
+        }
+    }
+    st.ms.rounds += 1;
+    st.ms.host_ms += rp.tm.elapsed().as_secs_f64() * 1e3;
+    Ok(())
+}
+
 /// FN119d: resolve the pending round before a command the early path does not take (`form`:
 /// a decode step of another shape; else another command).
 fn resolve_pending(
@@ -21488,11 +22009,24 @@ fn resolve_pending(
     ph: &PleHash,
     form: bool,
 ) -> anyhow::Result<()> {
-    let Some((kn, bucket)) = st.rpend.as_ref().map(|p| (p.kn, p.bucket)) else {
+    let Some((kn, bucket, n, df2_m, kept)) = st
+        .rpend
+        .as_ref()
+        .map(|p| (p.kn, p.bucket, p.n, p.df2_mode, p.df2_kept_rows))
+    else {
         return Ok(());
     };
-    let raw = resolve_ids(rk, kn, bucket)?;
-    round_post(rk, st, ple, ph, &raw, false)?;
+    if df2_m {
+        let (dr, _) = rk
+            .df2
+            .as_mut()
+            .context("Wave 2B: no df2")?
+            .sync_and_read_ahead(n, kn as usize, kept, 0, None, 0)?;
+        df2_round_post(rk, st, dr)?;
+    } else {
+        let raw = resolve_ids(rk, kn, bucket)?;
+        round_post(rk, st, ple, ph, &raw, false)?;
+    }
     if let Some(a) = rk.ahead.as_mut() {
         if form {
             a.c.next_res_form += 1;
@@ -21513,6 +22047,26 @@ fn early_emb(
     bucket: u32,
     w: u32,
 ) -> anyhow::Result<()> {
+    if rk.ahead.as_ref().is_some_and(|a| a.df2_mode) {
+        buf_need(rk, bucket * w, "the embedding rows")?;
+        let d = rk.df2.as_ref().context("Wave 2B: no df2")?;
+        let &(_, emb_q, emb_sc) = rk
+            .ahead
+            .as_ref()
+            .and_then(|a| a.emb_pin.as_ref())
+            .context("Wave 2B: emb_pin missing")?;
+        // `issue_ahead` already ran on `&rk.dev.stream`, so `ptoks` is strictly ordered in stream!
+        d.launch_vemb_i8(
+            &rk.dev.stream,
+            emb_q,
+            emb_sc,
+            rk.emb.addr().as_u64(),
+            n,
+            bucket,
+            w,
+        )?;
+        return Ok(());
+    }
     use saber_model::qwen4_exp::layer_graph::Group;
     let rows = bucket as usize * w as usize;
     let half = VOCAB as usize / 2;
@@ -21713,7 +22267,7 @@ fn lead(
         }
     };
     let tx = Instant::now();
-    let _ = rk.peer.exchange().xchg_bytes("fn.cmd", &serve::enc(cmd)?)?;
+    cmd_send(rk, &serve::enc(cmd)?)?;
     let xw = tx.elapsed().as_secs_f64() * 1e3;
     if xw > 20.0 {
         // FN119c: rank 1 reached the command exchange late (its previous apply ran long)
@@ -22891,7 +23445,7 @@ fn serve_rank(
         let fail = f.fail_after(1)?;
         let mut decodes = 0u64;
         loop {
-            let b = rk.peer.exchange().xchg_bytes("fn.cmd", &[])?;
+            let b = cmd_recv(rk)?;
             let cmd = serve::dec(&b)?;
             if cmd == Cmd::Stop {
                 break;
@@ -22950,10 +23504,7 @@ fn serve_rank(
         if super::run::pf_pipe_on(f) {
             println!("{}", rk.pf178.line(rk.rank));
         }
-        let _ = rk
-            .peer
-            .exchange()
-            .xchg_bytes("fn.cmd", &serve::enc(&Cmd::Stop)?);
+        let _ = cmd_send(rk, &serve::enc(&Cmd::Stop)?);
         return r;
     }
     let port = f.fn_serve.context("--fn-serve PORT")?;
@@ -23161,10 +23712,7 @@ fn serve_rank(
                     }
                     if last_noop.elapsed().as_secs() >= 60 {
                         last_noop = Instant::now();
-                        let _ = rk
-                            .peer
-                            .exchange()
-                            .xchg_bytes("fn.cmd", &serve::enc(&Cmd::Noop)?)?;
+                        cmd_send(rk, &serve::enc(&Cmd::Noop)?)?;
                         refresh(rk, ple, &st);
                     }
                     continue;
@@ -23276,10 +23824,7 @@ fn serve_rank(
     if let Err(e) = &r {
         saber_serve::fatal::set_after(0, format!("{e:#}"), std::time::Duration::from_secs(1));
     } else {
-        let _ = rk
-            .peer
-            .exchange()
-            .xchg_bytes("fn.cmd", &serve::enc(&Cmd::Stop)?);
+        let _ = cmd_send(rk, &serve::enc(&Cmd::Stop)?);
     }
     if let Some(pc) = st.pc.as_mut() {
         pc.wait();
@@ -23505,6 +24050,31 @@ fn hand_boot(
             l
         };
         rt.line = Some(line);
+        let cmd_line = if rank == 0 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let p = std::path::PathBuf::from(format!(
+                "/dev/shm/saber-fn117b-cmd-{}-{nanos}",
+                std::process::id()
+            ));
+            let l = ShmLine::create(&p, cap, to)
+                .map_err(|e| anyhow::anyhow!("FN117b: the cmd line: {e}"))?;
+            peer.exchange()
+                .xchg_bytes("fn117b.cmdline", p.as_os_str().as_bytes())?;
+            peer.rendezvous("fn117b.cmdline.mapped")?;
+            l.unlink()
+                .map_err(|e| anyhow::anyhow!("FN117b: the cmd line: {e}"))?;
+            l
+        } else {
+            let name = peer.exchange().xchg_bytes("fn117b.cmdline", &[])?;
+            let p = std::path::PathBuf::from(std::ffi::OsString::from_vec(name));
+            let l = ShmLine::open(&p, cap, to)
+                .map_err(|e| anyhow::anyhow!("FN117b: the cmd line: {e}"))?;
+            peer.rendezvous("fn117b.cmdline.mapped")?;
+            l
+        };
+        rt.cmd_line = Some(cmd_line);
     }
     println!(
         "fnhand117b rank{rank}: form {} (boot){}{}",
@@ -23743,6 +24313,43 @@ fn hand_s2_keep(
         h.s2_void += 1;
     }
     Ok(same)
+}
+
+/// Send a command frame from rank 0 to rank 1 over the shared `cmd_line` (fallback to TCP if
+/// `cmd_line` is disabled or the payload exceeds its slot capacity).
+fn cmd_send(rk: &mut Rank<'_, '_>, bytes: &[u8]) -> anyhow::Result<()> {
+    let Some(line) = rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()) else {
+        let _ = rk.peer.exchange().xchg_bytes("fn.cmd", bytes)?;
+        return Ok(());
+    };
+    if !bytes.is_empty() && bytes.len() <= line.cap() {
+        let _ = line
+            .exchange_var(bytes, false)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(())
+    } else {
+        let _ = line
+            .exchange_var(&[], false)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let _ = rk.peer.exchange().xchg_bytes("fn.cmd", bytes)?;
+        Ok(())
+    }
+}
+
+/// Receive the next command frame on rank 1 from rank 0 over `cmd_line` (fallback to TCP on
+/// empty sentinel or when `cmd_line` is disabled).
+fn cmd_recv(rk: &mut Rank<'_, '_>) -> anyhow::Result<Vec<u8>> {
+    let Some(line) = rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()) else {
+        return Ok(rk.peer.exchange().xchg_bytes("fn.cmd", &[])?);
+    };
+    let b = line
+        .exchange_var(&[], true)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if b.is_empty() {
+        Ok(rk.peer.exchange().xchg_bytes("fn.cmd", &[])?)
+    } else {
+        Ok(b)
+    }
 }
 
 /// FN117b (S6): the pick exchange -- the shared line under `--fn-hand s6` (a frame wider than the

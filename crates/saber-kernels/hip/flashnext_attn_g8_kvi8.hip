@@ -1,5 +1,6 @@
 // Calibration-free online per-64-dim symmetric INT8 KV attention kernels at GQA 8 (Qwen4-35B-A3B).
 // Separate code object so `flashnext_attn_g8` keeps its exact bytes. Built with -ffp-contract=off.
+#define SATTN_OPT_QV_LDS 1
 #include "sattn_prefill.h"
 #include "sattn_decode.h"
 

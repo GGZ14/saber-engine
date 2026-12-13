@@ -418,6 +418,16 @@ impl PackRecs {
         Ok(n)
     }
 
+    /// Wave 2B: expose the resident int8row embedding table (`u8 [V * D]`, `fp16 [V]`) for
+    /// zero-VRAM pinned UVA GPU dequantization in DFlash2 issue-ahead.
+    #[must_use]
+    pub fn emb_i8_slices(&self) -> Option<(&[u8], &[u16])> {
+        self.emb_i8
+            .0
+            .get()
+            .map(|(u, sc)| (u.as_slice(), sc.as_slice()))
+    }
+
     /// The record `name` for `rank` (the rank's own first, then `shared/`), and where it lives.
     pub fn record(&self, rank: u32, name: &str) -> anyhow::Result<(&Value, PathBuf)> {
         if let Some(r) = self.ranks[rank as usize].get(name) {

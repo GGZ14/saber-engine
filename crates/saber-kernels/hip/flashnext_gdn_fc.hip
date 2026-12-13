@@ -2,6 +2,7 @@
 // the f16-carry recurrent / fused updates (each row's state rounded through f16 before the next, so a w-row
 // window equals w single-token steps), and the same with the gated norm + fp8 quant tail after each (sequence,
 // head) (FN86, `_rc` = the reciprocal-scale arm). Bodies in sgdn_rec.h; this file names the symbols.
+#define SGDN_OPT_F16_STREAM 1
 #include "sgdn_rec.h"
 
 extern "C" __global__ __launch_bounds__(256) void fn_gdn_recurrent_update_fc_f16s_k128_v128_ab1_norm0_vs1(

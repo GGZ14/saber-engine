@@ -100,7 +100,10 @@ __device__ __forceinline__ void i8_gemm_impl(const void *__restrict__ Av,
   constexpr int ACH = BM * BK / 16 / NT;
   constexpr int LDA = BK + 8;
   static_assert(ACH == 1 && BK == 128 && NT == 128, "one 16-element chunk a thread, 8 a group");
-  __shared__ unsigned char sA[BM * LDA];
+  // Double-buffer sA (4,352 B LDS) so each 128-K tile needs only 1 LDS-only fence (cutting 32 full
+  // __syncthreads() to 16 LDS-only barriers) and stream weights non-temporally (stops 254 MB lm_head
+  // from thrashing the 64 MiB Infinity Cache).
+  __shared__ unsigned char sA[2][BM * LDA];
   __shared__ float sAs[2][BM];
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int n0 = blockIdx.x * BN;
@@ -128,8 +131,8 @@ __device__ __forceinline__ void i8_gemm_impl(const void *__restrict__ Av,
     for (int i = 0; i < MYF; ++i)
 #pragma unroll
       for (int ks = 0; ks < KSTEP; ++ks)
-        dst[i][ks] = *(const uint2_t *)(bbase + (long)i * NW * K * 16
-                                        + ((long)kt * KSTEP + ks) * 256);
+        dst[i][ks] = __builtin_nontemporal_load(
+            (const uint2_t *)(bbase + (long)i * NW * K * 16 + ((long)kt * KSTEP + ks) * 256));
   };
   auto fetch_a = [&](int kt) {
     if (QA) {
@@ -142,6 +145,7 @@ __device__ __forceinline__ void i8_gemm_impl(const void *__restrict__ Av,
     }
   };
   auto step = [&](int kt, bfrag_t &cur, bfrag_t &nxt) {
+    const int buf = kt & 1;
     if (QA) {
       typedef __bf16 bf16x8v __attribute__((ext_vector_type(8)));
       bf16x8v xa, xb;
@@ -159,13 +163,15 @@ __device__ __forceinline__ void i8_gemm_impl(const void *__restrict__ Av,
 #pragma unroll
       for (int d = 1; d < 8; d <<= 1) a = fmaxf(a, __shfl_xor(a, d, 32));
       const float sc = a / 127.f;
-      *(uint4_t *)(&sA[ar * LDA + acol]) = i8_pack16(ob, sc);
-      if ((tid & 7) == 0) sAs[kt & 1][ar] = sc;
+      *(uint4_t *)(&sA[buf][ar * LDA + acol]) = i8_pack16(ob, sc);
+      if ((tid & 7) == 0) sAs[buf][ar] = sc;
     } else {
-      *(uint4_t *)(&sA[ar * LDA + acol]) = alo;
-      if ((tid & 7) == 0) sAs[kt & 1][ar] = asn;
+      *(uint4_t *)(&sA[buf][ar * LDA + acol]) = alo;
+      if ((tid & 7) == 0) sAs[buf][ar] = asn;
     }
-    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
     if (kt + 1 < ktiles) {
       fetch_b(nxt, kt + 1);
       fetch_a(kt + 1);
@@ -180,16 +186,15 @@ __device__ __forceinline__ void i8_gemm_impl(const void *__restrict__ Av,
 #pragma unroll
       for (int ks = 0; ks < KSTEP; ++ks) {
         const uint2_t av =
-            *(const uint2_t *)(&sA[(lane & 15) * LDA + ks * 16 + (lane >> 4) * 8]);
+            *(const uint2_t *)(&sA[buf][(lane & 15) * LDA + ks * 16 + (lane >> 4) * 8]);
         tile[i] = i8_wmma(av, cur[i][ks], tile[i]);
       }
-    __syncthreads();
 #pragma unroll
     for (int i = 0; i < MYF; ++i)
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int row = m0 + i8_acc_row(lane, e);
-        const float as = row < M ? sAs[kt & 1][i8_acc_row(lane, e)] : 0.f;
+        const float as = row < M ? sAs[buf][i8_acc_row(lane, e)] : 0.f;
         acc[i][e] = __builtin_fmaf((float)tile[i][e], as, acc[i][e]);
       }
   };
@@ -623,6 +628,7 @@ __device__ __forceinline__ void i8far_exchange(const __bf16 *sp, const int m0, c
     const unsigned long long t0 = wall_clock64();
     while (i8far_acq(&fa.mflags[wg]) < s) {
       if (wall_clock64() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); break; }
+      __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
@@ -646,9 +652,6 @@ __device__ __forceinline__ void i8r_gemm_n64(const __bf16 *__restrict__ A,
                                              const FarArgs *fa, int bx, int by) {
   constexpr int BM = 16, BN = 64, NT = 128, KSTEP = 8, KT = I8R_K / 128, PF = I8R_PF;
   static_assert(KT % PF == 0, "the ring divides K");
-  __shared__ unsigned char sq[MR * I8R_LDQ];
-  __shared__ float ss[MR * 16];
-  __shared__ float lds[I8R_K];
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int n0 = bx * BN;
   const int m0 = by * BM;
@@ -657,30 +660,148 @@ __device__ __forceinline__ void i8r_gemm_n64(const __bf16 *__restrict__ A,
   if (FAR) i8far_begin(*fa, far_s);
   const unsigned char *bbase = W + ((long)(n0 / 16) + wave) * (long)I8R_K * 16
                                + (long)(lane & 15) * 16 + (long)(lane >> 4) * 8;
+  const int wcol = n0 + wave * 16 + (lane & 15);
+  const float wsv = Ws[min(wcol, N - 1)];
+  floatx8 acc;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) acc[e] = 0.f;
+
+#if I8R_HB == 128
+  if constexpr (MR == 16) {
+    // 2-block ring (`4,480 B` LDS vs `35,972 B` -> 4x occupancy on 16-row decode/verify) with NT
+    // weight loads and aliased `far_p`. Bit-exact to full-row `i8r_stage_rows` + `i8_wmma` chain.
+    constexpr int BK = 128, LDA = BK + 8;
+    __shared__ union {
+      struct {
+        unsigned char sA[2][BM * LDA];
+        float sAs[2][BM];
+      } r;
+      __bf16 far_p[BM * BN];
+    } u;
+    const int nr = min(MR, M - m0);
+    const int sr = tid >> 3, sc8 = tid & 7;
+    const bool slive = sr < nr;
+    const int srow = m0 + (slive ? sr : 0);
+    bf16x8v xa, xb;
+    float4 sgv[4];
+    auto fetch_a = [&](int kt) {
+      const int j0 = kt * BK + sc8 * 16;
+      const __bf16 *p = A + (long)srow * I8R_K + j0;
+      xa = *(const bf16x8v *)p;
+      xb = *(const bf16x8v *)(p + 8);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) sgv[e] = *(const float4 *)(sg + j0 + e * 4);
+    };
+    auto put_a = [&](int buf) {
+      if (!slive) return;
+      float v[16];
+#pragma unroll
+      for (int e = 0; e < 16; e += 4) {
+        const float4 s4 = sgv[e >> 2];
+        v[e]     = (float)(e < 8 ? xa[e]     : xb[e - 8]) * s4.x;
+        v[e + 1] = (float)(e < 8 ? xa[e + 1] : xb[e - 7]) * s4.y;
+        v[e + 2] = (float)(e < 8 ? xa[e + 2] : xb[e - 6]) * s4.z;
+        v[e + 3] = (float)(e < 8 ? xa[e + 3] : xb[e - 5]) * s4.w;
+      }
+      i8_fwht128_t16(v);
+#pragma unroll
+      for (int e = 0; e < 16; ++e) v[e] *= 0.08838834764831845f;
+      float am = 0.f;
+#pragma unroll
+      for (int e = 0; e < 16; ++e) am = fmaxf(am, fabsf(v[e]));
+#pragma unroll
+      for (int d = 1; d < 8; d <<= 1) am = fmaxf(am, i8r_x(am, d));
+      const float s = am / 127.f;
+      *(uint4_t *)(&u.r.sA[buf][sr * LDA + sc8 * 16]) = i8_pack16(v, s);
+      if (sc8 == 0) u.r.sAs[buf][sr] = s;
+    };
+    uint2_t b0[KSTEP], b1[KSTEP];
+    auto fetch_b = [&](uint2_t (&dst)[KSTEP], int kt) {
+#pragma unroll
+      for (int ks = 0; ks < KSTEP; ++ks)
+        dst[ks] = __builtin_nontemporal_load((const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256));
+    };
+    fetch_a(0);
+    fetch_b(b0, 0);
+    put_a(0);
+    i8r_bar();
+    const int ar = lane & 15, kh = (lane >> 4) * 8;
+    for (int kt = 0; kt < KT; ++kt) {
+      const int buf = kt & 1;
+      const bool more = kt + 1 < KT;
+      if (more) {
+        fetch_a(kt + 1);
+        if (buf == 0) fetch_b(b1, kt + 1);
+        else fetch_b(b0, kt + 1);
+      }
+      intx8 tile = {0, 0, 0, 0, 0, 0, 0, 0};
+      const unsigned char *ap = &u.r.sA[buf][ar * LDA + kh];
+#pragma unroll
+      for (int ks = 0; ks < KSTEP; ++ks)
+        tile = i8_wmma(*(const uint2_t *)(ap + ks * 16), (buf == 0) ? b0[ks] : b1[ks], tile);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int rr = i8_acc_row(lane, e);
+        const float as = (rr < nr) ? u.r.sAs[buf][rr] : 0.f;
+        acc[e] = __builtin_fmaf((float)tile[e], as, acc[e]);
+      }
+      if (more) {
+        put_a(buf ^ 1);
+        i8r_bar();
+      }
+    }
+    if (wcol < N) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int row = m0 + i8_acc_row(lane, e);
+        if (row < M) C[(long)row * LDC + wcol] = (__bf16)(acc[e] * wsv);
+      }
+    }
+    if (FAR) {
+      i8r_bar();
+      const float s = wsv;
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        u.far_p[i8_acc_row(lane, e) * BN + wave * 16 + (lane & 15)] = (__bf16)(acc[e] * s);
+      i8far_exchange<BM, NT>(u.far_p, m0, M, *fa, far_s);
+    }
+    return;
+  }
+#endif
+
+  __shared__ union {
+    struct {
+      unsigned char sq[MR * I8R_LDQ];
+      float ss[MR * 16];
+#if I8R_HB != 128
+      float lds[I8R_K];
+#endif
+    } s;
+    __bf16 far_p[BM * BN];
+  } sh;
   I8rPre<MR> pre;
 #if I8R_PRE
   pre.load(A, sg, m0, M);
 #endif
-  const int wcol = n0 + wave * 16 + (lane & 15);
-  const float wsv = Ws[min(wcol, N - 1)];
   uint2_t rb[PF][KSTEP];
   auto fetch = [&](int p, int kt) {
 #pragma unroll
     for (int ks = 0; ks < KSTEP; ++ks)
-      rb[p][ks] = *(const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256);
+      rb[p][ks] = __builtin_nontemporal_load((const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256));
   };
 #pragma unroll
   for (int p = 0; p < PF; ++p) fetch(p, p);
 #if !I8R_PRE
   pre.load(A, sg, m0, M);
 #endif
-  i8r_stage_rows<MR>(A, pre, m0, M, sq, ss, lds);
+#if I8R_HB != 128
+  i8r_stage_rows<MR>(A, pre, m0, M, sh.s.sq, sh.s.ss, sh.s.lds);
+#else
+  i8r_stage_rows<MR>(A, pre, m0, M, sh.s.sq, sh.s.ss, nullptr);
+#endif
   i8r_bar();
   const int ar = min(lane & 15, MR - 1);
-  const unsigned char *arow = sq + ar * I8R_LDQ + (lane >> 4) * 8;
-  floatx8 acc;
-#pragma unroll
-  for (int e = 0; e < 8; ++e) acc[e] = 0.f;
+  const unsigned char *arow = sh.s.sq + ar * I8R_LDQ + (lane >> 4) * 8;
 #pragma unroll 1
   for (int kt0 = 0; kt0 < KT; kt0 += PF) {
 #pragma unroll
@@ -697,7 +818,7 @@ __device__ __forceinline__ void i8r_gemm_n64(const __bf16 *__restrict__ A,
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int rr = i8_acc_row(lane, e);
-        const float as = (m0 + rr < M && rr < MR) ? ss[rr * 16 + kt] : 0.f;
+        const float as = (m0 + rr < M && rr < MR) ? sh.s.ss[rr * 16 + kt] : 0.f;
         acc[e] = __builtin_fmaf((float)tile[e], as, acc[e]);
       }
     }
@@ -710,12 +831,12 @@ __device__ __forceinline__ void i8r_gemm_n64(const __bf16 *__restrict__ A,
     }
   }
   if (FAR) {
-    __shared__ __bf16 far_p[BM * BN];
+    i8r_bar();
     const float s = wsv;
 #pragma unroll
     for (int e = 0; e < 8; ++e)
-      far_p[i8_acc_row(lane, e) * BN + wave * 16 + (lane & 15)] = (__bf16)(acc[e] * s);
-    i8far_exchange<BM, NT>(far_p, m0, M, *fa, far_s);
+      sh.far_p[i8_acc_row(lane, e) * BN + wave * 16 + (lane & 15)] = (__bf16)(acc[e] * s);
+    i8far_exchange<BM, NT>(sh.far_p, m0, M, *fa, far_s);
   }
 }
 
@@ -876,7 +997,7 @@ __device__ __forceinline__ void i8p_gemm_n64(const unsigned char *__restrict__ A
   auto fetch = [&](int p, int kt) {
 #pragma unroll
     for (int ks = 0; ks < KSTEP; ++ks) {
-      rb[p][ks] = *(const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256);
+      rb[p][ks] = __builtin_nontemporal_load((const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256));
       ra[p][ks] = *(const uint2_t *)(abase + kt * 128 + ks * 16);
     }
   };
@@ -996,7 +1117,7 @@ __device__ __forceinline__ void i8p_gemm_n64_mt(const unsigned char *__restrict_
   auto fetch_b = [&](int p, int kt) {
 #pragma unroll
     for (int ks = 0; ks < KSTEP; ++ks)
-      rb[p][ks] = *(const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256);
+      rb[p][ks] = __builtin_nontemporal_load((const uint2_t *)(bbase + ((long)kt * KSTEP + ks) * 256));
   };
 #pragma unroll
   for (int p = 0; p < PF; ++p) fetch_b(p, p);
@@ -1015,6 +1136,12 @@ __device__ __forceinline__ void i8p_gemm_n64_mt(const unsigned char *__restrict_
 #pragma unroll
     for (int p = 0; p < PF; ++p) {
       const int kt = kt0 + p;
+      uint2_t ra[MT][KSTEP];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int ks = 0; ks < KSTEP; ++ks)
+          ra[mt][ks] = *(const uint2_t *)(abase[mt] + kt * 128 + ks * 16);
       intx8 tile[MT];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt)
@@ -1024,10 +1151,7 @@ __device__ __forceinline__ void i8p_gemm_n64_mt(const unsigned char *__restrict_
       for (int ks = 0; ks < KSTEP; ++ks) {
         const uint2_t bv = rb[p][ks];
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-          const uint2_t av = *(const uint2_t *)(abase[mt] + kt * 128 + ks * 16);
-          tile[mt] = i8_wmma(av, bv, tile[mt]);
-        }
+        for (int mt = 0; mt < MT; ++mt) tile[mt] = i8_wmma(ra[mt][ks], bv, tile[mt]);
       }
       if (kt + PF < KT) fetch_b(p, kt + PF);
       __builtin_amdgcn_sched_barrier(0);

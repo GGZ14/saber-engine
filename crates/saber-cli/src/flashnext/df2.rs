@@ -256,6 +256,55 @@ impl<'h, 'm> Dev<'h, 'm> {
         Ok(a)
     }
 
+    pub fn launch_on(
+        &mut self,
+        stream: &Stream,
+        sym: &str,
+        grid: [u64; 3],
+        block: u32,
+        args: &[A],
+    ) -> anyhow::Result<()> {
+        let plugin = self
+            .plugin_of
+            .get(sym)
+            .with_context(|| format!("{sym}: in none of {PLUGINS:?}"))?;
+        let (f, d) = self.table.get(plugin, sym).context("table")?;
+        let exp: Vec<_> = d
+            .arg
+            .iter()
+            .filter(|a| !a.value_kind.starts_with("hidden"))
+            .collect();
+        ensure!(
+            exp.len() == args.len(),
+            "{sym}: {} explicit args declared, {} given",
+            exp.len(),
+            args.len()
+        );
+        let mut img = vec![0u8; d.kernarg_segment_size as usize];
+        for (a, v) in exp.iter().zip(args) {
+            let o = a.offset as usize;
+            let b: Vec<u8> = match v {
+                A::P(x) => x.to_le_bytes().to_vec(),
+                A::I(x) => x.to_le_bytes().to_vec(),
+                A::L(x) => x.to_le_bytes().to_vec(),
+                A::F(x) => x.to_le_bytes().to_vec(),
+            };
+            ensure!(
+                b.len() == a.size as usize && o + b.len() <= img.len(),
+                "{sym}: arg {:?} is {} B, given {} B",
+                a.name,
+                a.size,
+                b.len()
+            );
+            img[o..o + b.len()].copy_from_slice(&b);
+        }
+        let g = grid.map(|x| u32::try_from(x).expect("grid"));
+        self.hip
+            .launch(f, g, [block, 1, 1], 0, stream, &mut img)?;
+        self.launches += 1;
+        Ok(())
+    }
+
     pub fn launch(
         &mut self,
         sym: &str,
@@ -473,6 +522,9 @@ pub struct Df2 {
     nslots: u64,
     /// QW4-DFP-B2: the batched round's / append's tables (`BTAB`)
     pub btab: u64,
+    /// Wave 2B: host-staged per-sequence metadata `[MB][8]` u32 (`pos0, ctx_slot, couple[5], 0`)
+    /// consumed by `qw4_df2_prep_ahead`.
+    pub ahead_meta: u64,
     /// QW4-DF2-P1: resident MASK row `[D]` f32 on card + staged anchor bf16 rows `[MB][D]` bf16
     /// consumed by `qw4_df2_emb_fill` inside the captured round graph.
     pub mask_dev: u64,
@@ -883,6 +935,7 @@ impl Df2 {
             cstride,
             nslots,
             btab: c.alloc(BTAB)?,
+            ahead_meta: c.alloc(256)?,
             mask_dev,
             anch_bf16,
             kc,
@@ -1674,6 +1727,7 @@ impl Df2 {
             cstride,
             nslots,
             btab: c.alloc(BTAB)?,
+            ahead_meta: c.alloc(256)?,
             mask_dev,
             anch_bf16,
             taps: 0,
@@ -3876,6 +3930,7 @@ const STG_ANCH: usize = 2048; // MB * D * 2 = 32,768 B (anchor bf16 rows)
 const STG_OUT: usize = 34_816; // MB * 64 = 512 B (ptoks readback)
 const STG_CAND: usize = 35_840; // (BLOCK - 1) * TOPK * 8 = 896 B (tree lattice cand64)
 const STG_SCORES: usize = 36_864; // (BLOCK - 1) * TOPK * TOPK * 4 = 7,168 B (tree lattice scores)
+const STG_AHEAD_META: usize = 45_056; // MB * 8 * 4 = 256 B (Wave 2B issue-ahead metadata)
 
 /// QW4-DFP-A3 / QW4-DF2-P1: the drafter inside the engine (rank 0): its own stream / table on the
 /// rank's HIP thread, the tap buffer the target's layers copy into (`Emitter::df2_tap`), captured
@@ -3901,6 +3956,7 @@ pub struct Df2Rank<'h> {
     ev: [Event; 2],
     aev: [Event; 2],
     verify_ev: Event,
+    done_ev: Event,
     /// the last round's / append's device ms (events on the drafter's stream)
     pub round_dev_ms: f64,
     pub append_dev_ms: f64,
@@ -3991,6 +4047,7 @@ impl<'h> Df2Rank<'h> {
             hip.create_event(EventFlags::Default)?,
         ];
         let verify_ev = hip.create_event(EventFlags::DisableTiming)?;
+        let done_ev = hip.create_event(EventFlags::DisableTiming)?;
         let layer_kind = dr
             .tp2
             .as_ref()
@@ -4036,6 +4093,7 @@ impl<'h> Df2Rank<'h> {
             ev,
             aev,
             verify_ev,
+            done_ev,
             round_dev_ms: 0.0,
             append_dev_ms: 0.0,
             rounds: 0,
@@ -4087,6 +4145,7 @@ impl<'h> Df2Rank<'h> {
             hip.create_event(EventFlags::Default)?,
         ];
         let verify_ev = hip.create_event(EventFlags::DisableTiming)?;
+        let done_ev = hip.create_event(EventFlags::DisableTiming)?;
         println!(
             "fndf2 rank0: drafter resident {:.1} MiB (iu8 layers + W8 head screen + bf16 rerank + \
              {} KV rings + the tap buffer {} rows + {} more slot contexts {:.1} MiB) in {:.1} s",
@@ -4112,6 +4171,7 @@ impl<'h> Df2Rank<'h> {
             ev,
             aev,
             verify_ev,
+            done_ev,
             round_dev_ms: 0.0,
             append_dev_ms: 0.0,
             rounds: 0,
@@ -4129,6 +4189,363 @@ impl<'h> Df2Rank<'h> {
     #[must_use]
     pub fn is_tp2(&self) -> bool {
         self.dr.tp2.is_some()
+    }
+
+    /// Wave 2B: event recorded on the target stream once `fn119a_walk_w8` + verify taps are ready.
+    #[must_use]
+    pub fn verify_ev(&self) -> &Event {
+        &self.verify_ev
+    }
+
+    /// Wave 2B Phase 3: launch `qw4_df2_vemb_i8` on `stream` (the target verify stream) reading
+    /// `dr.btab + Df2::T_PTOKS` directly from GPU memory and dequantizing `bucket * w` verify
+    /// rows from pinned UVA `emb_i8` into `out_bf16` (`rk.emb`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_vemb_i8(
+        &self,
+        stream: &Stream,
+        emb_q_dev: u64,
+        emb_sc_dev: u64,
+        out_bf16: u64,
+        n: usize,
+        bucket: u32,
+        w: u32,
+    ) -> anyhow::Result<()> {
+        let rows = u64::from(bucket) * u64::from(w);
+        let (f, d) = self
+            .c
+            .table
+            .get("qw4_df2_tp2", "qw4_df2_vemb_i8")
+            .context("qw4_df2_tp2::qw4_df2_vemb_i8 not loaded")?;
+        let args = [
+            A::P(self.dr.btab + Df2::T_PTOKS),
+            A::P(emb_q_dev),
+            A::P(emb_sc_dev),
+            A::P(out_bf16),
+            i(n as u64)?,
+            i(u64::from(bucket))?,
+            i(u64::from(w))?,
+        ];
+        ensure!(
+            args.len() == d.arg.len(),
+            "qw4_df2_vemb_i8: {} args (manifest {})",
+            args.len(),
+            d.arg.len()
+        );
+        let mut img = vec![0u8; d.kernarg_segment_size as usize];
+        for (a, desc) in args.iter().zip(&d.arg) {
+            let o = desc.offset as usize;
+            match *a {
+                A::P(v) => img[o..o + 8].copy_from_slice(&v.to_le_bytes()),
+                A::I(v) => img[o..o + 4].copy_from_slice(&v.to_le_bytes()),
+                A::L(v) => img[o..o + 8].copy_from_slice(&v.to_le_bytes()),
+                A::F(v) => img[o..o + 4].copy_from_slice(&v.to_le_bytes()),
+            }
+        }
+        self.c.hip.launch(
+            f,
+            [u32::try_from(rows)?, 1, 1],
+            [256, 1, 1],
+            0,
+            stream,
+            &mut img,
+        )?;
+        Ok(())
+    }
+
+    /// Wave 2B: boot self-test proving GPU `qw4_df2_anch_emb_i8` (pinned UVA int8row dequant)
+    /// matches host `store::embed_rows` bit-for-bit across 64 tokens spanning the full vocab.
+    pub fn self_test_emb_i8(
+        &mut self,
+        recs: &super::store::PackRecs,
+        emb_q_dev: u64,
+        emb_sc_dev: u64,
+    ) -> anyhow::Result<()> {
+        let vocab = VOCAB as u32;
+        let mut ids: Vec<u32> = (0..58u64)
+            .map(|i| ((i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17) % u64::from(vocab)) as u32)
+            .collect();
+        ids.extend_from_slice(&[0, 1, MASK_ID, 124_159, 124_160, vocab - 1]);
+        ensure!(ids.len() == 64, "df2 emb self-test size");
+        let row_bytes = (D * 2) as usize;
+        for chunk in ids.chunks(MB as usize) {
+            let n = chunk.len();
+            let mut tb = vec![0u8; n * 4];
+            for (j, &tok) in chunk.iter().enumerate() {
+                tb[4 * j..4 * j + 4].copy_from_slice(&tok.to_le_bytes());
+            }
+            self.c.write(self.dr.btab + Df2::T_ANCH, &tb)?;
+            self.c.launch(
+                "qw4_df2_anch_emb_i8",
+                [n as u64, 1, 1],
+                256,
+                &[
+                    A::P(self.dr.btab + Df2::T_ANCH),
+                    A::P(emb_q_dev),
+                    A::P(emb_sc_dev),
+                    A::P(self.dr.anch_bf16),
+                    i(n as u64)?,
+                ],
+            )?;
+            let got = self.c.read(self.dr.anch_bf16, (n * row_bytes) as u64)?;
+            let want = super::store::embed_rows(recs, chunk)?;
+            ensure!(
+                got == want,
+                "Wave 2B: qw4_df2_anch_emb_i8 differs from host embed_rows on {chunk:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Wave 2B: issue the entire DFlash2 append + draft round directly on `target_stream`
+    /// right behind `fn119a_walk_w8` BEFORE the host waits for verify! Keeping everything on
+    /// `target_stream` avoids cross-stream `StreamWaitEvent` HW queue contention during the
+    /// 40-layer target verify graph. Zero host syncs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_ahead(
+        &mut self,
+        target_stream: &Stream,
+        walk_out_dev: u64,
+        emb_q_dev: u64,
+        emb_sc_dev: u64,
+        pos0: &[u32],
+        couple: &[super::couple::CoupleRow],
+        w: u32,
+        k_out: usize,
+        tree_rows: u32,
+    ) -> anyhow::Result<bool> {
+        if self.check.is_some() {
+            return Ok(false);
+        }
+        self.settle()?;
+        let n = pos0.len();
+        let nw = n as u64 * u64::from(w);
+        if !(1..=MB as usize).contains(&n)
+            || !(1..BLOCK as usize).contains(&k_out)
+            || !(1..=APR).contains(&nw)
+        {
+            return Ok(false);
+        }
+        let m_app = append_bucket(nw) as usize;
+        let key = (n, k_out);
+        let hip = self.c.hip;
+        // Capture missing append / round graphs on `c.st` (graph execs are stream-independent).
+        if !self.agraphs.contains_key(&m_app) {
+            hip.begin_capture(&self.c.st, StreamCaptureMode::ThreadLocal)?;
+            self.dr
+                .store_batch_compact(&mut self.c, m_app as u64, self.tap, self.rows)?;
+            let g = hip.end_capture(&self.c.st)?;
+            self.agraphs.insert(m_app, hip.instantiate(&g)?);
+        }
+        if !self.bgraphs.contains_key(&key) {
+            hip.begin_capture(&self.c.st, StreamCaptureMode::ThreadLocal)?;
+            self.dr
+                .round_b_k(&mut self.c, n as u64, k_out as u64, true)?;
+            let g = hip.end_capture(&self.c.st)?;
+            self.bgraphs.insert(key, hip.instantiate(&g)?);
+        }
+        let meta_bytes = n * 32;
+        {
+            let dst = &mut self.stg.as_mut_slice()[STG_AHEAD_META..STG_AHEAD_META + meta_bytes];
+            dst.fill(0);
+            for (s, &p0) in pos0.iter().enumerate() {
+                ensure!(s < self.map.len(), "df2 ahead: slot {s}");
+                let o = s * 32;
+                let ctx = u32::try_from(self.map[s])?;
+                dst[o..o + 4].copy_from_slice(&p0.to_le_bytes());
+                dst[o + 4..o + 8].copy_from_slice(&ctx.to_le_bytes());
+                if let Some(&cr) = couple.get(s) {
+                    for (q, wv) in cr.into_iter().enumerate() {
+                        dst[o + 8 + 4 * q..o + 12 + 4 * q].copy_from_slice(&wv.to_le_bytes());
+                    }
+                }
+            }
+        }
+        // 1. H2D `ahead_meta` directly on `target_stream` (already strictly ordered behind walk).
+        let (meta_dev, meta_off) = self.c.find(self.dr.ahead_meta, meta_bytes as u64)?;
+        hip.run_batch(&[saber_hip::Job::MemcpyPinned {
+            dev: meta_dev,
+            dev_offset: meta_off,
+            host: &self.stg,
+            host_offset: STG_AHEAD_META as u64,
+            bytes: meta_bytes as u64,
+            kind: saber_hip::MemcpyKind::HostToDevice,
+            stream: target_stream,
+        }])?;
+        // 2. Populate `btab` from `walk_out` + `ahead_meta`, then dequant anchor embeddings via UVA.
+        self.c.launch_on(
+            target_stream,
+            "qw4_df2_prep_ahead",
+            [1, 1, 1],
+            256,
+            &[
+                A::P(walk_out_dev),
+                A::P(self.dr.ahead_meta),
+                A::P(self.dr.btab),
+                i(n as u64)?,
+                i(u64::from(w))?,
+            ],
+        )?;
+        self.c.launch_on(
+            target_stream,
+            "qw4_df2_anch_emb_i8",
+            [n as u64, 1, 1],
+            256,
+            &[
+                A::P(self.dr.btab + Df2::T_ANCH),
+                A::P(emb_q_dev),
+                A::P(emb_sc_dev),
+                A::P(self.dr.anch_bf16),
+                i(n as u64)?,
+            ],
+        )?;
+        // 3. Batch append graph + draft graph + async D2H of `ptoks` (+ lattice for b1 tree) + `done_ev`.
+        let out_bytes = 64 * n;
+        let is_rank1 = self.dr.tp2.as_ref().is_some_and(|t| t.rank == 1);
+        let want_tree = !is_rank1 && tree_rows >= 2 && n == 1 && k_out == (BLOCK - 1) as usize;
+        let cand_bytes = ((BLOCK - 1) * TOPK * 8) as usize;
+        let scores_bytes = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
+        let (out_dev, out_off) = self.c.find(self.dr.btab + Df2::T_PTOKS, out_bytes as u64)?;
+        let mut jobs = Vec::with_capacity(11);
+        jobs.push(saber_hip::Job::RecordEvent {
+            event: &self.aev[0],
+            stream: target_stream,
+        });
+        jobs.push(saber_hip::Job::GraphLaunch {
+            exec: &self.agraphs[&m_app],
+            stream: target_stream,
+        });
+        jobs.push(saber_hip::Job::RecordEvent {
+            event: &self.aev[1],
+            stream: target_stream,
+        });
+        jobs.push(saber_hip::Job::RecordEvent {
+            event: &self.ev[0],
+            stream: target_stream,
+        });
+        jobs.push(saber_hip::Job::GraphLaunch {
+            exec: &self.bgraphs[&key],
+            stream: target_stream,
+        });
+        jobs.push(saber_hip::Job::RecordEvent {
+            event: &self.ev[1],
+            stream: target_stream,
+        });
+        jobs.push(saber_hip::Job::MemcpyPinned {
+            dev: out_dev,
+            dev_offset: out_off,
+            host: &self.stg,
+            host_offset: STG_OUT as u64,
+            bytes: out_bytes as u64,
+            kind: saber_hip::MemcpyKind::DeviceToHost,
+            stream: target_stream,
+        });
+        if want_tree {
+            let (cand_dev, cand_off) = self.c.find(self.dr.cand, cand_bytes as u64)?;
+            let (scores_dev, scores_off) = self.c.find(self.dr.scores, scores_bytes as u64)?;
+            jobs.push(saber_hip::Job::MemcpyPinned {
+                dev: cand_dev,
+                dev_offset: cand_off,
+                host: &self.stg,
+                host_offset: STG_CAND as u64,
+                bytes: cand_bytes as u64,
+                kind: saber_hip::MemcpyKind::DeviceToHost,
+                stream: target_stream,
+            });
+            jobs.push(saber_hip::Job::MemcpyPinned {
+                dev: scores_dev,
+                dev_offset: scores_off,
+                host: &self.stg,
+                host_offset: STG_SCORES as u64,
+                bytes: scores_bytes as u64,
+                kind: saber_hip::MemcpyKind::DeviceToHost,
+                stream: target_stream,
+            });
+        }
+        jobs.push(saber_hip::Job::RecordEvent {
+            event: &self.done_ev,
+            stream: target_stream,
+        });
+        hip.run_batch(&jobs)?;
+        Ok(true)
+    }
+
+    /// Wave 2B: complete an in-flight `issue_ahead` round, hiding `on_inflight` (PLE pregather)
+    /// before syncing `done_ev`, then reading `ptoks` and optional b1 `TreePlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_ahead<F>(
+        &mut self,
+        n: usize,
+        k_out: usize,
+        kept_rows: u64,
+        anchor0: u32,
+        couple0: Option<super::couple::CoupleRow>,
+        tree_rows: u32,
+        on_inflight: F,
+    ) -> anyhow::Result<(Vec<Vec<u32>>, Option<saber_engine::spec_tree::TreePlan>)>
+    where
+        F: FnOnce() -> anyhow::Result<()>,
+    {
+        on_inflight()?;
+        self.sync_and_read_ahead(n, k_out, kept_rows, anchor0, couple0, tree_rows)
+    }
+
+    /// Wave 2B: sync `done_ev` and parse the completed `issue_ahead` drafts (+ optional tree).
+    pub fn sync_and_read_ahead(
+        &mut self,
+        n: usize,
+        k_out: usize,
+        kept_rows: u64,
+        anchor0: u32,
+        couple0: Option<super::couple::CoupleRow>,
+        tree_rows: u32,
+    ) -> anyhow::Result<(Vec<Vec<u32>>, Option<saber_engine::spec_tree::TreePlan>)> {
+        let hip = self.c.hip;
+        hip.sync_event(&self.done_ev)?;
+        if self.rounds % 64 == 0 {
+            self.append_dev_ms = f64::from(hip.elapsed_ms(&self.aev[0], &self.aev[1])?);
+            self.round_dev_ms = f64::from(hip.elapsed_ms(&self.ev[0], &self.ev[1])?);
+        }
+        self.rounds += 1;
+        self.appended += kept_rows;
+        let out_bytes = 64 * n;
+        let is_rank1 = self.dr.tp2.as_ref().is_some_and(|t| t.rank == 1);
+        let want_tree = !is_rank1 && tree_rows >= 2 && n == 1 && k_out == (BLOCK - 1) as usize;
+        let cand_bytes = ((BLOCK - 1) * TOPK * 8) as usize;
+        let scores_bytes = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
+        let stg_buf = self.stg.as_slice();
+        let w = &stg_buf[STG_OUT..STG_OUT + out_bytes];
+        let out: Vec<Vec<u32>> = (0..n)
+            .map(|q| {
+                (1..=k_out)
+                    .map(|j| {
+                        let o = 64 * q + 4 * j;
+                        u32::from_le_bytes([w[o], w[o + 1], w[o + 2], w[o + 3]])
+                    })
+                    .collect()
+            })
+            .collect();
+        let plan = if want_tree {
+            let cand_b = &stg_buf[STG_CAND..STG_CAND + cand_bytes];
+            let scores_b = &stg_buf[STG_SCORES..STG_SCORES + scores_bytes];
+            Self::build_tree_plan(
+                tree_rows,
+                self.adaptive_tree,
+                anchor0,
+                cand_b,
+                scores_b,
+                couple0,
+            )
+        } else {
+            None
+        };
+        Ok((out, plan))
+    }
+
+    /// Wave 2B: drain a refused `issue_ahead` dummy round (`T_ASLOT` was all -1, zero KV mutation).
+    pub fn drain_ahead(&mut self) -> anyhow::Result<()> {
+        self.c.hip.sync_event(&self.done_ev)?;
+        Ok(())
     }
 
     /// QW4-DF2-P2: the device allocation owning `addr` inside the drafter's buffers (for `pcache`
@@ -4346,10 +4763,6 @@ impl<'h> Df2Rank<'h> {
         ensure!(kept >= 1, "df2: empty batched append");
         let m_app = append_bucket(kept as u64) as usize;
         let hip = self.c.hip;
-        if let Some(vs) = after_verify {
-            hip.record_event(&self.verify_ev, vs)?;
-            hip.stream_wait_event(&self.c.st, &self.verify_ev)?;
-        }
         {
             let dst = &mut self.stg.as_mut_slice()[STG_APP..STG_APP + (3 * APR * 4) as usize];
             let mut o = 0usize;
@@ -4360,26 +4773,89 @@ impl<'h> Df2Rank<'h> {
                 }
             }
         }
-        let slice = self
-            .stg
-            .slice(STG_APP, (3 * APR * 4) as usize)
-            .context("stg app slice")?;
-        self.c.write_async(self.dr.btab + Df2::T_APOS, slice)?;
         if !self.agraphs.contains_key(&m_app) {
+            if let Some(vs) = after_verify {
+                hip.record_event(&self.verify_ev, vs)?;
+                hip.stream_wait_event(&self.c.st, &self.verify_ev)?;
+            }
+            let slice = self
+                .stg
+                .slice(STG_APP, (3 * APR * 4) as usize)
+                .context("stg app slice")?;
+            self.c.write_async(self.dr.btab + Df2::T_APOS, slice)?;
             hip.begin_capture(&self.c.st, StreamCaptureMode::ThreadLocal)?;
             self.dr
                 .store_batch_compact(&mut self.c, m_app as u64, self.tap, self.rows)?;
             let g = hip.end_capture(&self.c.st)?;
             self.agraphs.insert(m_app, hip.instantiate(&g)?);
+            let mut jobs = vec![
+                saber_hip::Job::RecordEvent {
+                    event: &self.aev[0],
+                    stream: &self.c.st,
+                },
+                saber_hip::Job::GraphLaunch {
+                    exec: &self.agraphs[&m_app],
+                    stream: &self.c.st,
+                },
+                saber_hip::Job::RecordEvent {
+                    event: &self.aev[1],
+                    stream: &self.c.st,
+                },
+            ];
+            if let Some(t) = wait {
+                jobs.push(saber_hip::Job::StreamWaitEvent {
+                    stream: t,
+                    event: &self.aev[1],
+                });
+            }
+            hip.run_batch(&jobs)?;
+        } else {
+            // Steady state: submit verify handoff + H2D + graph launch + events in 1 HipThread batch.
+            let (btab_dev, btab_off) = self.c.find(self.dr.btab + Df2::T_APOS, 3 * APR * 4)?;
+            let mut jobs = Vec::with_capacity(7);
+            if let Some(vs) = after_verify {
+                jobs.push(saber_hip::Job::RecordEvent {
+                    event: &self.verify_ev,
+                    stream: vs,
+                });
+                jobs.push(saber_hip::Job::StreamWaitEvent {
+                    stream: &self.c.st,
+                    event: &self.verify_ev,
+                });
+            }
+            jobs.push(saber_hip::Job::MemcpyPinned {
+                dev: btab_dev,
+                dev_offset: btab_off,
+                host: &self.stg,
+                host_offset: STG_APP as u64,
+                bytes: 3 * APR * 4,
+                kind: saber_hip::MemcpyKind::HostToDevice,
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::RecordEvent {
+                event: &self.aev[0],
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::GraphLaunch {
+                exec: &self.agraphs[&m_app],
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::RecordEvent {
+                event: &self.aev[1],
+                stream: &self.c.st,
+            });
+            if let Some(t) = wait {
+                jobs.push(saber_hip::Job::StreamWaitEvent {
+                    stream: t,
+                    event: &self.aev[1],
+                });
+            }
+            hip.run_batch(&jobs)?;
         }
-        hip.record_event(&self.aev[0], &self.c.st)?;
-        hip.graph_launch(&self.agraphs[&m_app], &self.c.st)?;
-        hip.record_event(&self.aev[1], &self.c.st)?;
         self.appended += kept as u64;
-        if let Some(t) = wait {
+        if wait.is_some() {
             // QW4-DFP-B3: left in flight; the target's stream (its next pass rewrites the taps)
             // waits for it on the card, the host does not
-            hip.stream_wait_event(t, &self.aev[1])?;
             self.inflight = true;
             return Ok(());
         }
@@ -4649,33 +5125,8 @@ fn build_tree_plan(
                 }
             }
         }
-        let tab_sl = self
-            .stg
-            .slice(STG_TAB, Df2::T_ANCH as usize)
-            .context("stg tab slice")?;
-        let anch_sl = self
-            .stg
-            .slice(STG_ANCH, anch_bytes)
-            .context("stg anch slice")?;
-        self.c.write_async(self.dr.btab, tab_sl)?;
-        self.c.write_async(self.dr.anch_bf16, anch_sl)?;
         let key = (n, k_out);
-        if !self.bgraphs.contains_key(&key) {
-            hip.begin_capture(&self.c.st, StreamCaptureMode::ThreadLocal)?;
-            self.dr
-                .round_b_k(&mut self.c, n as u64, k_out as u64, true)?;
-            let g = hip.end_capture(&self.c.st)?;
-            self.bgraphs.insert(key, hip.instantiate(&g)?);
-        }
-        hip.record_event(&self.ev[0], &self.c.st)?;
-        hip.graph_launch(&self.bgraphs[&key], &self.c.st)?;
-        hip.record_event(&self.ev[1], &self.c.st)?;
         let out_bytes = 64 * n;
-        let out_sl = self
-            .stg
-            .slice_mut(STG_OUT, out_bytes)
-            .context("stg out slice")?;
-        self.c.read_async(self.dr.btab + Df2::T_PTOKS, out_sl)?;
         let is_rank1 = self.dr.tp2.as_ref().is_some_and(|t| t.rank == 1);
         let want_tree = !is_rank1
             && tree_rows >= 2
@@ -4683,25 +5134,129 @@ fn build_tree_plan(
             && k_out == (BLOCK - 1) as usize;
         let cand_bytes = ((BLOCK - 1) * TOPK * 8) as usize;
         let scores_bytes = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
-        if want_tree {
-            let cand_sl = self
+        if !self.bgraphs.contains_key(&key) {
+            let tab_sl = self
                 .stg
-                .slice_mut(STG_CAND, cand_bytes)
-                .context("stg cand slice")?;
-            self.c.read_async(self.dr.cand, cand_sl)?;
-            let scores_sl = self
+                .slice(STG_TAB, Df2::T_ANCH as usize)
+                .context("stg tab slice")?;
+            let anch_sl = self
                 .stg
-                .slice_mut(STG_SCORES, scores_bytes)
-                .context("stg scores slice")?;
-            self.c.read_async(self.dr.scores, scores_sl)?;
+                .slice(STG_ANCH, anch_bytes)
+                .context("stg anch slice")?;
+            self.c.write_async(self.dr.btab, tab_sl)?;
+            self.c.write_async(self.dr.anch_bf16, anch_sl)?;
+            hip.begin_capture(&self.c.st, StreamCaptureMode::ThreadLocal)?;
+            self.dr
+                .round_b_k(&mut self.c, n as u64, k_out as u64, true)?;
+            let g = hip.end_capture(&self.c.st)?;
+            self.bgraphs.insert(key, hip.instantiate(&g)?);
+            hip.record_event(&self.ev[0], &self.c.st)?;
+            hip.graph_launch(&self.bgraphs[&key], &self.c.st)?;
+            hip.record_event(&self.ev[1], &self.c.st)?;
+            let out_sl = self
+                .stg
+                .slice_mut(STG_OUT, out_bytes)
+                .context("stg out slice")?;
+            self.c.read_async(self.dr.btab + Df2::T_PTOKS, out_sl)?;
+            if want_tree {
+                let cand_sl = self
+                    .stg
+                    .slice_mut(STG_CAND, cand_bytes)
+                    .context("stg cand slice")?;
+                self.c.read_async(self.dr.cand, cand_sl)?;
+                let scores_sl = self
+                    .stg
+                    .slice_mut(STG_SCORES, scores_bytes)
+                    .context("stg scores slice")?;
+                self.c.read_async(self.dr.scores, scores_sl)?;
+            }
+            hip.record_event(&self.done_ev, &self.c.st)?;
+        } else {
+            // Steady state: batch 2 H2Ds + event + graph launch + event + 1..3 D2Hs into 1 HipThread call.
+            let (tab_dev, tab_off) = self.c.find(self.dr.btab, Df2::T_ANCH)?;
+            let (anch_dev, anch_off) = self.c.find(self.dr.anch_bf16, anch_bytes as u64)?;
+            let (out_dev, out_off) = self.c.find(self.dr.btab + Df2::T_PTOKS, out_bytes as u64)?;
+            let mut jobs = Vec::with_capacity(8);
+            jobs.push(saber_hip::Job::MemcpyPinned {
+                dev: tab_dev,
+                dev_offset: tab_off,
+                host: &self.stg,
+                host_offset: STG_TAB as u64,
+                bytes: Df2::T_ANCH,
+                kind: saber_hip::MemcpyKind::HostToDevice,
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::MemcpyPinned {
+                dev: anch_dev,
+                dev_offset: anch_off,
+                host: &self.stg,
+                host_offset: STG_ANCH as u64,
+                bytes: anch_bytes as u64,
+                kind: saber_hip::MemcpyKind::HostToDevice,
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::RecordEvent {
+                event: &self.ev[0],
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::GraphLaunch {
+                exec: &self.bgraphs[&key],
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::RecordEvent {
+                event: &self.ev[1],
+                stream: &self.c.st,
+            });
+            jobs.push(saber_hip::Job::MemcpyPinned {
+                dev: out_dev,
+                dev_offset: out_off,
+                host: &self.stg,
+                host_offset: STG_OUT as u64,
+                bytes: out_bytes as u64,
+                kind: saber_hip::MemcpyKind::DeviceToHost,
+                stream: &self.c.st,
+            });
+            if want_tree {
+                let (cand_dev, cand_off) = self.c.find(self.dr.cand, cand_bytes as u64)?;
+                let (scores_dev, scores_off) = self.c.find(self.dr.scores, scores_bytes as u64)?;
+                jobs.push(saber_hip::Job::MemcpyPinned {
+                    dev: cand_dev,
+                    dev_offset: cand_off,
+                    host: &self.stg,
+                    host_offset: STG_CAND as u64,
+                    bytes: cand_bytes as u64,
+                    kind: saber_hip::MemcpyKind::DeviceToHost,
+                    stream: &self.c.st,
+                });
+                jobs.push(saber_hip::Job::MemcpyPinned {
+                    dev: scores_dev,
+                    dev_offset: scores_off,
+                    host: &self.stg,
+                    host_offset: STG_SCORES as u64,
+                    bytes: scores_bytes as u64,
+                    kind: saber_hip::MemcpyKind::DeviceToHost,
+                    stream: &self.c.st,
+                });
+            }
+            jobs.push(saber_hip::Job::RecordEvent {
+                event: &self.done_ev,
+                stream: &self.c.st,
+            });
+            hip.run_batch(&jobs)?;
         }
         on_inflight()?;
-        hip.sync_stream(&self.c.st)?;
+        hip.sync_event(&self.done_ev)?;
+        // Sample GPU event timings every 64 rounds (saves 2 synchronous HipThread IPCs/step).
+        let sample_ms = self.rounds % 64 == 0;
         if self.app_chained {
-            self.append_dev_ms = f64::from(hip.elapsed_ms(&self.aev[0], &self.aev[1])?);
+            if sample_ms {
+                self.append_dev_ms = f64::from(hip.elapsed_ms(&self.aev[0], &self.aev[1])?);
+            }
             self.app_chained = false;
         }
-        self.round_dev_ms = f64::from(hip.elapsed_ms(&self.ev[0], &self.ev[1])?);
+        if sample_ms {
+            self.round_dev_ms = f64::from(hip.elapsed_ms(&self.ev[0], &self.ev[1])?);
+        }
         self.rounds += 1;
         let stg_buf = self.stg.as_slice();
         let w = &stg_buf[STG_OUT..STG_OUT + out_bytes];
@@ -4842,6 +5397,8 @@ mod tests {
         const { assert!(Df2::T_ANCH < Df2::T_APOS) };
         const { assert!(Df2::T_AROW + 4 * APR == BTAB) };
         const { assert!(STG_SCORES + ((BLOCK - 1) * TOPK * TOPK * 4) as usize <= STG_BYTES as usize) };
+        const { assert!(STG_SCORES + ((BLOCK - 1) * TOPK * TOPK * 4) as usize <= STG_AHEAD_META) };
+        const { assert!(STG_AHEAD_META + 256 <= STG_BYTES as usize) };
     }
 
     /// QW4-DF2-P2: bf16 context KV ring sizing (10 MiB max/slot, 5 KiB/row, 2*NL regions).

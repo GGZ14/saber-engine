@@ -75,7 +75,7 @@ fn bf16(b: &[u8], i: usize) -> f32 {
 }
 
 /// Quantize a bf16 `[n, k]` mixing matrix: the record bytes (codes `[n, k]`, then f32 scales
-/// `[n, k / G]`).
+/// `[n, k / G]`). Rows are quantized in parallel across up to 16 threads (100% bit-exact).
 pub fn quantize(w: &[u8], n: usize, k: usize) -> anyhow::Result<Vec<u8>> {
     ensure!(w.len() == 2 * n * k, "bf16 [{n}, {k}]: {} B", w.len());
     let g = group(k);
@@ -86,25 +86,54 @@ pub fn quantize(w: &[u8], n: usize, k: usize) -> anyhow::Result<Vec<u8>> {
     let ng = k / g;
     let mut codes = vec![0u8; n * k];
     let mut sc = vec![0f32; n * ng];
-    for r in 0..n {
-        for q in 0..ng {
-            let mut amax = 0f32;
-            for c in q * g..(q + 1) * g {
-                let v = bf16(w, r * k + c);
-                ensure!(v.is_finite(), "row {r}: non-finite weight");
-                amax = amax.max(v.abs());
+    let nthreads = 16usize.min(n).max(1);
+    let rows_per_t = n.div_ceil(nthreads);
+    let errs: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
+        let mut hs = Vec::with_capacity(nthreads);
+        let mut c_rest = codes.as_mut_slice();
+        let mut s_rest = sc.as_mut_slice();
+        for ti in 0..nthreads {
+            let r0 = ti * rows_per_t;
+            let r1 = (r0 + rows_per_t).min(n);
+            if r0 >= r1 {
+                break;
             }
-            let s = amax / 448.0;
-            sc[r * ng + q] = s;
-            if s == 0.0 {
-                continue;
-            }
-            for c in q * g..(q + 1) * g {
-                let x = bf16(w, r * k + c) / s;
-                ensure!(x.abs() < 464.0, "row {r} col {c}: {x} out of e4m3 range");
-                codes[r * k + c] = saber_cpux::e4m3_rne(x);
-            }
+            let nr = r1 - r0;
+            let (c_chunk, c_next) = c_rest.split_at_mut(nr * k);
+            let (s_chunk, s_next) = s_rest.split_at_mut(nr * ng);
+            c_rest = c_next;
+            s_rest = s_next;
+            hs.push(s.spawn(move || -> anyhow::Result<()> {
+                for lr in 0..nr {
+                    let r = r0 + lr;
+                    for q in 0..ng {
+                        let mut amax = 0f32;
+                        for c in q * g..(q + 1) * g {
+                            let v = bf16(w, r * k + c);
+                            ensure!(v.is_finite(), "row {r}: non-finite weight");
+                            amax = amax.max(v.abs());
+                        }
+                        let s_val = amax / 448.0;
+                        s_chunk[lr * ng + q] = s_val;
+                        if s_val == 0.0 {
+                            continue;
+                        }
+                        for c in q * g..(q + 1) * g {
+                            let x = bf16(w, r * k + c) / s_val;
+                            ensure!(x.abs() < 464.0, "row {r} col {c}: {x} out of e4m3 range");
+                            c_chunk[lr * k + c] = saber_cpux::e4m3_rne(x);
+                        }
+                    }
+                }
+                Ok(())
+            }));
         }
+        hs.into_iter()
+            .map(|h| h.join().expect("hc8 quantize thread"))
+            .collect()
+    });
+    for e in errs {
+        e?;
     }
     codes.extend(sc.iter().flat_map(|x| x.to_le_bytes()));
     Ok(codes)

@@ -295,7 +295,14 @@ __device__ __forceinline__ void grid_barrier(int* bar, int num_wg) {
       __threadfence();
       atomicExch(bar, 0);
     } else {
-      while (atomicAdd(bar, 0) != 0) __builtin_amdgcn_s_sleep(8);
+      while (
+#ifdef SGDN_OPT_F16_STREAM
+          __hip_atomic_load(bar, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != 0)
+        __builtin_amdgcn_s_sleep(1);
+#else
+          atomicAdd(bar, 0) != 0)
+        __builtin_amdgcn_s_sleep(8);
+#endif
     }
   }
   __syncthreads();
@@ -368,12 +375,13 @@ __device__ __forceinline__ void fused_update(const FusedArgs& a, const Nq8Args* 
 
 // the recurrent update + the norm + quant tail (the tail runs whatever the slot: on the o the rows left)
 template <int KIND, bool AB_BF16, bool CARRY, int NQ8>
-__device__ __forceinline__ void recurrent_nq8(const RecArgs& a, const Nq8Args& tail, int n, int hv) {
+__device__ __forceinline__ void recurrent_nq8(const RecArgs& a, const Nq8Args& tail, int n, int hv,
+                                              const float* i8sg = nullptr) {
   recurrent_rows<KIND, AB_BF16, false, 1, CARRY>(a, n, hv, 0, nullptr);
   const int bos = a.cu[n], T = a.cu[n + 1] - bos;
   if (T <= 0) return;
   __syncthreads();
-  nq8_tail<NQ8 == 2>(a.o, a.H, tail, bos, T, hv);
+  nq8_tail<NQ8 == 2, NQ8 == 3, NQ8 == 4>(a.o, a.H, tail, bos, T, hv, i8sg);
 }
 
 }  // namespace sgdn

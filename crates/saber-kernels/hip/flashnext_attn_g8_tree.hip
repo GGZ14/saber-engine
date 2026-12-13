@@ -2,6 +2,7 @@
 // Instantiates `sattn_decode.h` (`MaskBy::Ancestor`, `RowSrc::Uniform`, `Tail::Partial`) for
 // online INT8 KV (`i8kv`), FP8 KV (`fp8kv`), and BF16 KV (`bf16kv`) at NW=5 (10 rows x GQA 8 = 80)
 // and NW=8 (16 rows x GQA 8 = 128). Built with -ffp-contract=off (`flashnext_attn` prefix).
+#define SATTN_OPT_QV_LDS 1
 #include "sattn_decode.h"
 
 namespace qw4_tree_attn {

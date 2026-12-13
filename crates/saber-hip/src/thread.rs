@@ -246,6 +246,13 @@ pub enum Job<'a> {
         /// The value.
         value: u32,
     },
+    /// `hipGraphLaunch` of an instantiated graph exec on `stream`.
+    GraphLaunch {
+        /// Instantiated graph exec to replay.
+        exec: &'a GraphExec,
+        /// Stream to launch on.
+        stream: &'a Stream,
+    },
     /// `hipStreamSynchronize`.
     SyncStream {
         /// Stream to drain.
@@ -340,6 +347,10 @@ pub(crate) enum RawJob {
         word: DeviceAddr,
         value: u32,
     },
+    GraphLaunch {
+        exec: RawGraphExec,
+        stream: RawStream,
+    },
     SyncStream {
         stream: RawStream,
     },
@@ -361,6 +372,7 @@ impl RawJob {
             | RawJob::Memset { stream, .. }
             | RawJob::StreamWaitValueGte { stream, .. }
             | RawJob::StreamWriteValue32 { stream, .. }
+            | RawJob::GraphLaunch { stream, .. }
             | RawJob::SyncStream { stream } => (s(stream), None),
             RawJob::RecordEvent { event, stream } | RawJob::StreamWaitEvent { stream, event } => {
                 (s(stream), e(event))
@@ -607,6 +619,10 @@ impl RawJob {
                 word,
                 value,
             },
+            Job::GraphLaunch { exec, stream } => RawJob::GraphLaunch {
+                exec: exec.raw,
+                stream: stream.raw,
+            },
             Job::SyncStream { stream } => RawJob::SyncStream { stream: stream.raw },
             Job::SyncEvent { event } => RawJob::SyncEvent { event: event.raw },
             Job::DeviceSynchronize => RawJob::DeviceSynchronize,
@@ -696,6 +712,9 @@ impl RawJob {
                 word,
                 value,
             } => unsafe { lib.stream_write_value32(ctx, stream.as_ptr(), word.as_ptr(), value) },
+            RawJob::GraphLaunch { exec, stream } => unsafe {
+                lib.graph_launch(ctx, exec.as_ptr(), stream.as_ptr())
+            },
             RawJob::SyncStream { stream } => unsafe {
                 lib.stream_synchronize(ctx, stream.as_ptr())
             },

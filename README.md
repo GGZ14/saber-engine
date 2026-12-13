@@ -16,11 +16,16 @@ Measured on **2× Radeon AI PRO R9700** (`TP=2`, 210 W/card cap, cold prefix cac
 
 | Model & Format | Single-Stream Decode (`b=1`) | Concurrency (`c=8`) | Prefill (`8k` / `32k` / `64k`) | Context |
 |---|---:|---:|---:|---:|
-| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(preferred)* | **395–445 tok/s** *(10.2 ms update)* | **861.9 agg tok/s** | **14,958 / 14,761 / 13,988 tok/s** | 1,048,576 |
+| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(preferred)* | **427.5 med / up to 611 tok/s** *(9.8–10.0 ms update)* | **940.0 agg tok/s** *(145.0/req)* | **15,050 / 14,760 / 14,112 tok/s** | 1,048,576 |
 | **Qwen4-35B-A3B · EXL3 v2** *(native, zero repack)* | **376–412 tok/s** *(10.6 ms update)* | **833.1 agg tok/s** | **13,465 / 13,424 / 12,826 tok/s** | 1,048,576 |
 | **Qwen3.8-27B · MACaQ W4A8-NARI3 + D-Flash 2** *(TP=2 / TP=1)* | **229–237 tok/s** *(TTFT 38 ms)* | **644 agg tok/s** | **~5,200 tok/s** | 262,144 |
 | **Inkling 2 Mini · NVFP4 + D-Flash 2** *(TP=2 / TP=1)* | Fast MoE *(22 GB self-contained)* | Multi-stream | High-throughput MXFP8/NVFP4 | Full |
 | **Qwen3.8 Flash-Next · MACaQ** *(TP=2)* | MoE *(8-bit trunk + FP8 KV)* | Multi-stream | High-throughput | 262,144 |
+
+**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` highlights (`26.12.2.2`, 39 s boot):**
+- **Single-stream (`b=1`):** `427.5 tok/s` weighted median (`json 610.6`, `math 606.4`, `code 467.8`, `file_edit 424.9`, `summarization 398.1`, `reasoning 360.9` tok/s), `9.8–10.0 ms` update p50 (`10.8 ms` p99), `41 ms` TTFT p50.
+- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`358.1 / 508.8 / 700.0 / 940.0 agg tok/s`** (`422.8 / 314.3 / 210.5 / 145.0` per-request median tok/s).
+- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`12,282 / 15,050 / 14,853 / 14,760 / 14,112 tok/s`**.
 
 ---
 

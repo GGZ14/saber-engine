@@ -212,6 +212,45 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
   const float kd = a.kscale ? a.kscale[seq * a.nkvh + kvh] : 1.0f;
   const float mul = (a.sm_scale * kd) * kLog2e;
 
+#ifdef SATTN_OPT_QV_LDS
+  // Q as the B operand of the score WMMA: keep low chunks in registers and stage high chunks in
+  // lane-private LDS. For NW=4 on bf16/fp8 KV, staging only 4 chunks (2 KiB/wave) cuts total LDS
+  // from 28,672 -> 20,480 B (lifting occupancy from 2 -> 3 WGs/CU = +50%) with PRIV=0!
+  constexpr int kQvHi = (NW == 4 && !S::KV8) ? 4 : 8;
+  constexpr int kQvLo = 16 - kQvHi;
+  u32x4 qv_lo[kQvLo];
+  __shared__ u32x4 qv_hi[NW][kQvHi][32];
+  {
+    const uint16_t* qp = (const uint16_t*)a.query + (tok * a.nqh + qhead) * kHead + 8 * hh;
+#pragma unroll
+    for (int t = 0; t < kQvLo; ++t) qv_lo[t] = ld16(qp + 16 * t);
+#pragma unroll
+    for (int t = 0; t < kQvHi; ++t) qv_hi[wv][t][lane] = ld16(qp + 16 * (kQvLo + t));
+  }
+  auto q_convert = [&]() {
+#pragma unroll
+    for (int t = 0; t < kQvLo; ++t) {
+      const u32x4 w = qv_lo[t];
+      u32x4 o;
+      o.x = rtz_pair(bf_lo(w.x) * mul, bf_hi(w.x) * mul);
+      o.y = rtz_pair(bf_lo(w.y) * mul, bf_hi(w.y) * mul);
+      o.z = rtz_pair(bf_lo(w.z) * mul, bf_hi(w.z) * mul);
+      o.w = rtz_pair(bf_lo(w.w) * mul, bf_hi(w.w) * mul);
+      qv_lo[t] = o;
+    }
+#pragma unroll
+    for (int t = 0; t < kQvHi; ++t) {
+      const u32x4 w = qv_hi[wv][t][lane];
+      u32x4 o;
+      o.x = rtz_pair(bf_lo(w.x) * mul, bf_hi(w.x) * mul);
+      o.y = rtz_pair(bf_lo(w.y) * mul, bf_hi(w.y) * mul);
+      o.z = rtz_pair(bf_lo(w.z) * mul, bf_hi(w.z) * mul);
+      o.w = rtz_pair(bf_lo(w.w) * mul, bf_hi(w.w) * mul);
+      qv_hi[wv][t][lane] = o;
+    }
+  };
+#define SATTN_QF(t) ((t) < kQvLo ? __builtin_bit_cast(f16x8, qv_lo[(t)]) : __builtin_bit_cast(f16x8, qv_hi[wv][(t) - kQvLo][lane]))
+#else
   // Q as the B operand of the score WMMA: lane (c, h) holds dims 16 t + 8 h .. +7 of row c, f16 RTZ (the raw
   // bf16 chunks are converted in place, after the first tile's V fetch has been issued)
   u32x4 qv[16];
@@ -233,6 +272,7 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
     }
   };
 #define SATTN_QF(t) __builtin_bit_cast(f16x8, qv[t])
+#endif
 
   // mask inputs
   int klimit = 0, tail0 = 0;
@@ -410,6 +450,7 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
       }
     }
     lds_sync();
+#ifndef SATTN_OPT_QV_LDS
     if constexpr (S::kVAhead) {
       if (t + 1 < t_hi) {
         const uint32_t vl[2] = {v_lane(t + 1, 0), v_lane(t + 1, 1)};
@@ -432,7 +473,7 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
         }
       }
     }
-
+#endif
     // ---- scores: A = K (row = key c of the tile, k = dims 16 t + 8 h ..), B = Q, chain over t ascending
     f32x8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
     auto k_load = [&](KRaw (&r)[4], int g) {
@@ -451,9 +492,39 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
         }
       }
     };
+#ifdef SATTN_OPT_QV_LDS
+    auto v_ahead_prefetch = [&]() {
+      if constexpr (S::kVAhead) {
+        if (t + 1 < t_hi) {
+          const uint32_t vl[2] = {v_lane(t + 1, 0), v_lane(t + 1, 1)};
+#pragma unroll
+          for (int n = 0; n < S::kVPerWave; ++n) {
+            int job = vjob(n);
+            if (S::kVAll || job < S::kVJobs) {
+              vreg[n] = load_tr16(v_src(page_next, vl, job));
+              if constexpr (S::I8) {
+                const int db = job >> 1, kg = job & 1;
+                if constexpr (S::KM == KeyMap::List) {
+                  const int s = slots[vl[kg]];
+                  vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+                } else {
+                  const int key = min((t + 1) * 16 + 8 * kg + vi, last);
+                  vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page_next) + kVScaleOff + (key & 15) * 8 + db * 2));
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+#endif
     if constexpr (S::kKTwoInFlight) {
       KRaw kr[2][4];
       k_load(kr[0], 0);
+#ifdef SATTN_OPT_QV_LDS
+      // Issue next-tile V prefetch AFTER current-tile K group 0 loads so FIFO loadcnt retires K first.
+      v_ahead_prefetch();
+#endif
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
         if (g + 1 < 4) k_load(kr[(g + 1) & 1], g + 1);
@@ -467,6 +538,9 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
     } else {
       KRaw kr[4];
       k_load(kr, 0);
+#ifdef SATTN_OPT_QV_LDS
+      v_ahead_prefetch();
+#endif
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
         sched_fence();

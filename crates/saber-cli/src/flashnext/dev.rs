@@ -1017,6 +1017,11 @@ pub struct RankDev<'h> {
     pub ev_push_done: Event,
     /// The arena (shared: FN42b's borrow lends its wide tail to the expert tier's copy queue).
     pub arena: std::rc::Rc<DevicePtr>,
+    /// Pre-allocated per-step timing events (`ev.0`, `ev.1`) so `decode_step_with` avoids
+    /// `hipEventCreate`/`hipEventDestroy` on every decode step.
+    pub step_ev: (Event, Event),
+    /// Pre-allocated pinned host staging buffer (4 MiB) for async batched `Emb` + `consts` H2D.
+    pub step_pin: saber_hip::PinnedBuf,
     /// Per-chunk constant tables.
     pub consts: DevicePtr,
     /// The bf16 cos/sin cache.
@@ -1074,6 +1079,11 @@ impl<'h> RankDev<'h> {
             ev_pack.push(hip.create_event(EventFlags::DisableTiming)?);
         }
         let ev_push_done = hip.create_event(EventFlags::DisableTiming)?;
+        let step_ev = (
+            hip.create_event(EventFlags::Default)?,
+            hip.create_event(EventFlags::Default)?,
+        );
+        let step_pin = hip.host_malloc(4 << 20)?;
         let arena = std::rc::Rc::new(hip.malloc(sizes.total())?);
         hip.memset(&arena, 0, &stream)?;
         let consts = hip.malloc(8 << 20)?;
@@ -1086,6 +1096,8 @@ impl<'h> RankDev<'h> {
             ar_stream,
             ev_pack,
             ev_push_done,
+            step_ev,
+            step_pin,
             arena,
             consts,
             cs,
