@@ -518,11 +518,16 @@ impl Ep2Budget {
     }
 }
 
+/// Minimum live `MemAvailable` kept unpinned when live memory telemetry is present.
+pub const AVAIL_FREE_FLOOR: u64 = 4 * GIB;
+
 /// The host side: the pinned RAM L2 per rank beside the box and the 27B's pinned use.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostBudget {
     /// `MemTotal` of the box.
     pub mem_total: u64,
+    /// Optional live `MemAvailable` from `/proc/meminfo` (None in synthetic tests).
+    pub mem_available: Option<u64>,
     /// What the box itself uses (OS, services): 8 GiB on this box (`free -g`).
     pub box_used: u64,
     /// RAM left free for the OS page cache and the other workstreams: 16 GiB.
@@ -539,6 +544,8 @@ pub struct HostBudget {
     /// FN99: the token embedding half in pinned RAM per rank (`--fn-embed-placement ram`, read in
     /// place by the drafter chain; 0 = the VRAM half, FN22's).
     pub embed_per_rank: u64,
+    /// FN113: the tiered prefix tree's pinned RAM slab per rank (`--fn-prefix-tree-ram-gib`).
+    pub prefix_tree_per_rank: u64,
 }
 
 impl HostBudget {
@@ -547,6 +554,7 @@ impl HostBudget {
     pub fn this_box(mem_total: u64) -> HostBudget {
         HostBudget {
             mem_total,
+            mem_available: None,
             box_used: 8 * GIB,
             free_floor: 16 * GIB,
             serve_pinned: 4 * GIB,
@@ -554,7 +562,16 @@ impl HostBudget {
             ple_cache_per_rank: GIB,
             kv_ram_per_rank: 0,
             embed_per_rank: 0,
+            prefix_tree_per_rank: 0,
         }
+    }
+
+    /// Attach a live `MemAvailable` reading so pinning never crowds live host RAM past
+    /// [`AVAIL_FREE_FLOOR`].
+    #[must_use]
+    pub fn with_mem_available(mut self, avail: u64) -> HostBudget {
+        self.mem_available = Some(avail);
+        self
     }
 
     /// FN99: with the embedding half of `bytes` a rank in pinned RAM.
@@ -571,8 +588,15 @@ impl HostBudget {
         self
     }
 
-    /// FN45b4: the bytes the boot pins: the serve plane + every rank's L2 (+ spare), PLE cache
-    /// and KV slab. `l2_slots` per rank.
+    /// FN113: with the tiered prefix tree's pinned RAM slab of `bytes` a rank.
+    #[must_use]
+    pub fn with_prefix_tree(mut self, bytes: u64) -> HostBudget {
+        self.prefix_tree_per_rank = bytes;
+        self
+    }
+
+    /// FN45b4: the bytes the boot pins: the serve plane + every rank's L2 (+ spare), PLE cache,
+    /// KV slab, embedding half, and prefix tree RAM tier. `l2_slots` per rank.
     #[must_use]
     pub fn pinned(&self, l2_slots: &[u64], stride: u64) -> u64 {
         self.serve_pinned
@@ -583,27 +607,62 @@ impl HostBudget {
                         + self.ple_cache_per_rank
                         + self.kv_ram_per_rank
                         + self.embed_per_rank
+                        + self.prefix_tree_per_rank
                 })
                 .sum::<u64>()
     }
 
-    /// FN45b4: refuse a boot whose pinned bytes ([`Self::pinned`]) exceed [`Self::pinnable`]
-    /// (the expert RAM cache is NOT shrunk to make room: that needs a replay number).
+    /// Bytes the engine may pin on this host considering both static `MemTotal` reserves and
+    /// (when set) live `MemAvailable` minus [`AVAIL_FREE_FLOOR`].
+    #[must_use]
+    pub fn effective_pinnable(&self) -> u64 {
+        let stat = self.pinnable();
+        match self.mem_available {
+            Some(avail) => stat.min(avail.saturating_sub(AVAIL_FREE_FLOOR)),
+            None => stat,
+        }
+    }
+
+    /// FN45b4: refuse a boot whose pinned bytes ([`Self::pinned`]) exceed
+    /// [`Self::effective_pinnable`] (the expert RAM cache is NOT shrunk to make room: that needs a
+    /// replay number).
     pub fn check(&self, l2_slots: &[u64], stride: u64) -> Result<(), BudgetError> {
-        let (want, have) = (self.pinned(l2_slots, stride), self.pinnable());
+        let (want, have) = (self.pinned(l2_slots, stride), self.effective_pinnable());
         if want > have {
             let g = |b: u64| b as f64 / GIB as f64;
+            let pt = if self.prefix_tree_per_rank > 0 {
+                format!(
+                    " + prefix tree {} x {:.2}",
+                    l2_slots.len(),
+                    g(self.prefix_tree_per_rank)
+                )
+            } else {
+                String::new()
+            };
+            let cap_why = match self.mem_available {
+                Some(avail) if avail.saturating_sub(AVAIL_FREE_FLOOR) < self.pinnable() => {
+                    format!(
+                        "live MemAvailable {:.2} - floor {:.0} (MemTotal {:.2})",
+                        g(avail),
+                        g(AVAIL_FREE_FLOOR),
+                        g(self.mem_total)
+                    )
+                }
+                _ => format!(
+                    "MemTotal {:.2} - box {:.0} - free floor {:.0}",
+                    g(self.mem_total),
+                    g(self.box_used),
+                    g(self.free_floor)
+                ),
+            };
             return Err(BudgetError::Plan(format!(
-                "the host pins {:.2} GiB (serve {:.2} + L2 + PLE + KV RAM {} x {:.2}) past the \
-                 {:.2} GiB pinnable (MemTotal {:.2} - box {:.0} - free floor {:.0})",
+                "the host pins {:.2} GiB (serve {:.2} + L2 + PLE + KV RAM {} x {:.2}{pt}) past the \
+                 {:.2} GiB pinnable ({cap_why})",
                 g(want),
                 g(self.serve_pinned),
                 l2_slots.len(),
                 g(self.kv_ram_per_rank),
                 g(have),
-                g(self.mem_total),
-                g(self.box_used),
-                g(self.free_floor)
             )));
         }
         Ok(())
@@ -622,7 +681,7 @@ impl HostBudget {
         step: u64,
     ) -> u64 {
         let base = self.clone().with_kv_ram(0).pinned(l2_slots, stride);
-        let left = self.pinnable().saturating_sub(base) / l2_slots.len().max(1) as u64;
+        let left = self.effective_pinnable().saturating_sub(base) / l2_slots.len().max(1) as u64;
         let per = left.saturating_sub(kv_align) / (8 * kv_token_bytes);
         per / step * step
     }
@@ -639,7 +698,7 @@ impl HostBudget {
     /// what fits. One more slot per rank is the swap spare.
     #[must_use]
     pub fn default_l2_slots(&self, complement: u64, stride: u64) -> u64 {
-        let avail = self.pinnable().saturating_sub(
+        let avail = self.effective_pinnable().saturating_sub(
             self.serve_pinned + self.ranks * (self.ple_cache_per_rank + self.embed_per_rank),
         );
         let fit = (avail / self.ranks / stride).saturating_sub(1);
@@ -654,7 +713,7 @@ impl HostBudget {
         l2_slots: u64,
         stride: u64,
     ) -> Result<(), BudgetError> {
-        ledger.declare(Pool::HostPinned, self.pinnable())?;
+        ledger.declare(Pool::HostPinned, self.effective_pinnable())?;
         ledger.reserve(Pool::HostPinned, "serve.pinned", self.serve_pinned)?;
         for r in 0..self.ranks {
             ledger.reserve(
@@ -681,6 +740,13 @@ impl HostBudget {
                     self.embed_per_rank,
                 )?;
             }
+            if self.prefix_tree_per_rank > 0 {
+                ledger.reserve(
+                    Pool::HostPinned,
+                    &format!("ptree.ram.rank{r}"),
+                    self.prefix_tree_per_rank,
+                )?;
+            }
         }
         Ok(())
     }
@@ -690,12 +756,16 @@ impl HostBudget {
     pub fn boot_line(&self, l2_slots: u64, complement: u64, stride: u64) -> String {
         let g = |b: u64| b as f64 / GIB as f64;
         let l2 = (l2_slots + 1) * stride;
+        let avail_note = match self.mem_available {
+            Some(a) => format!(" (MemAvailable {:.2})", g(a)),
+            None => String::new(),
+        };
         format!(
-            "fnhost: MemTotal {:.2} GiB - box {:.0} - free floor {:.0} = {:.2} GiB pinnable: serve {:.2} + {} x (L2 {} slots + 1 spare = {:.3} GiB + PLE cache {:.2} GiB{}{}) = {:.2} GiB | L2 {} the {} non-resident records per rank: {}",
+            "fnhost: MemTotal {:.2} GiB{avail_note} - box {:.0} - free floor {:.0} = {:.2} GiB pinnable: serve {:.2} + {} x (L2 {} slots + 1 spare = {:.3} GiB + PLE cache {:.2} GiB{}{}{}) = {:.2} GiB | L2 {} the {} non-resident records per rank: {}",
             g(self.mem_total),
             g(self.box_used),
             g(self.free_floor),
-            g(self.pinnable()),
+            g(self.effective_pinnable()),
             g(self.serve_pinned),
             self.ranks,
             l2_slots,
@@ -706,6 +776,11 @@ impl HostBudget {
             } else {
                 String::new()
             },
+            if self.prefix_tree_per_rank > 0 {
+                format!(" + prefix tree {:.2} GiB", g(self.prefix_tree_per_rank))
+            } else {
+                String::new()
+            },
             if self.embed_per_rank > 0 {
                 format!(" + embed {:.3} GiB", g(self.embed_per_rank))
             } else {
@@ -713,7 +788,11 @@ impl HostBudget {
             },
             g(self.serve_pinned
                 + self.ranks
-                    * (l2 + self.ple_cache_per_rank + self.kv_ram_per_rank + self.embed_per_rank)),
+                    * (l2
+                        + self.ple_cache_per_rank
+                        + self.kv_ram_per_rank
+                        + self.prefix_tree_per_rank
+                        + self.embed_per_rank)),
             if l2_slots >= complement { "covers" } else { "does NOT cover" },
             complement,
             if l2_slots >= complement {

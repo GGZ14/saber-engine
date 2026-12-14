@@ -167,7 +167,7 @@ if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
   # BetterBench neutral). Re-derive the number after any change to the expert slots, the L2, the tree or MemTotal.
   # 10-25 LR-N: coupled drafting (sampled rows draft with the target's own seeded noise): single +5.7 %, conc-8 +1.7 %, agent chars/s +10 %,
   # temp-0 bytes and seeded outputs identical on/off (every committed token is still the target's draw). `--spec-couple off` = the control.
-  for d in "--fn-kv-lazy 1024" "--fn-prefix-tree-ram-gib 4.5" "--fn-prefill-yield 1" "--fn-ring-idle" "--fn-kv-admit-slab-tokens 338592" "--spec-couple on"; do
+  for d in "--fn-kv-lazy 1024" "--fn-prefill-yield 1" "--fn-ring-idle" "--fn-kv-admit-slab-tokens 338592" "--spec-couple on"; do
     set -- $d
     case " ${ARGS[*]:-} " in *" --fn-kv-ram-gib "*) case "$1" in --fn-kv-lazy|--fn-kv-admit-slab-tokens) continue ;; esac ;; esac
     case " ${ARGS[*]:-} " in *" $1 "*|*" $1="*) ;; *) ARGS+=("$@") ;; esac

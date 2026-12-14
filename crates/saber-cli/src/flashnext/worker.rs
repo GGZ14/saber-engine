@@ -2773,6 +2773,7 @@ fn run_rank(
         pool_excl,
         xg,
         glue: glue_census,
+        prefix_tree_half_gib,
     } = boot;
     let ri = rank as usize;
     // FN107: the placement this boot RUNS is the plan's (a plain boot may stand down to vram)
@@ -2786,6 +2787,7 @@ fn run_rank(
     if f.host_wait == saber_exec::HostWait::Block {
         hip.set_device_schedule(saber_hip::DeviceSchedule::BlockingSync)?;
     }
+    let mut pt_half_gib = prefix_tree_half_gib;
     if let Some(peer) = peer.as_ref() {
         peer.agree("fn13.argv", {
             // every plan input the pair shares (the argv minus the rank's own two flags)
@@ -2803,7 +2805,38 @@ fn run_rank(
             }
             d.finish()
         })?;
+        // Agree on the exact per-rank prefix tree RAM tier across ranks (live `MemAvailable`
+        // could shift between rank 0 and rank 1's `plan_boot_tp`; taking the min guarantees
+        // identical `RamTree` page counts on both ranks).
+        let mine = pt_half_gib.unwrap_or(u8::MAX);
+        let theirs = peer
+            .exchange()
+            .xchg_bytes("fn.ptree.ram", &[mine])?
+            .first()
+            .copied()
+            .unwrap_or(mine);
+        let agreed = mine.min(theirs);
+        pt_half_gib = (agreed != u8::MAX).then_some(agreed);
     }
+    let f_pt;
+    let f = match pt_half_gib {
+        Some(0) => {
+            f_pt = FnFlags {
+                fn_prefix_tree: Some("off".to_string()),
+                fn_prefix_tree_ram_gib: super::run::PrefixTreeRam::Auto,
+                ..f.clone()
+            };
+            &f_pt
+        }
+        Some(h) => {
+            f_pt = FnFlags {
+                fn_prefix_tree_ram_gib: super::run::PrefixTreeRam::HalfGib(h),
+                ..f.clone()
+            };
+            &f_pt
+        }
+        None => f,
+    };
     // FN117b (`--fn-hand`): the slices' state; S6's shared pick line is made here (rank 0 creates
     // the file, rank 1 maps it by the name rank 0 sends, both meet, rank 0 removes the name)
     let hand = if let Some(peer) = peer.as_ref() {
@@ -20921,7 +20954,15 @@ fn apply(
                         .stash = stash;
                 }
                 let kn = next_k(st);
-                let refused_node = matches!(fd.prep, Some(pcache::EndPrep::Refused));
+                let mut refused_node = matches!(fd.prep, Some(pcache::EndPrep::Refused));
+                // Both ranks must agree before branching into `drafter_round` (which executes TP=2
+                // collectives): if either rank refused the END node, both take the redo path.
+                if let Some(peer) = rk.peer.as_ref() {
+                    let p = peer
+                        .exchange()
+                        .xchg_bytes("fn.end.ref", &[u8::from(refused_node)])?;
+                    refused_node |= p.first() == Some(&1);
+                }
                 let f_rows = f_t.elapsed().as_secs_f64() * 1e3;
                 let f_t = Instant::now();
                 let dr = if !*redo && !refused_node && kn == fd.kn {

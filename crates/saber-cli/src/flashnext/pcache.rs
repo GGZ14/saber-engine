@@ -1380,10 +1380,12 @@ pub(super) struct Tree {
 impl Tree {
     /// The tier's pinned slab (`host_malloc`, FN106d) of `ram_bytes` rounded down to pages.
     pub fn open(hip: &HipThread, o: TreeOpts) -> anyhow::Result<Tree> {
-        let pages = (o.ram_bytes / TREE_PAGE) as u32;
+        let pages = u32::try_from(o.ram_bytes / TREE_PAGE)
+            .context("--fn-prefix-tree-ram-gib: page count overflow")?;
         ensure!(
-            pages >= 16,
-            "--fn-prefix-tree-ram-gib: at least 16 pages of 2 MiB"
+            (256..=4096).contains(&pages),
+            "--fn-prefix-tree-ram-gib: must be 0.5..=8 GiB per rank (256..=4096 pages of 2 MiB, \
+             got {pages} pages)"
         );
         let slab = hip.host_malloc(u64::from(pages) * TREE_PAGE)?;
         let words =

@@ -98,8 +98,175 @@ pub const DEFAULT_FN_PREFIX_TREE: &str = "on";
 /// FN113b: the tree's drive tier a rank (`kv.pcache`) when `--fn-kv-pcache-gib` is absent (the
 /// held setting: 4 GiB a rank).
 pub const DEFAULT_FN_PREFIX_TREE_DRIVE_GIB: f64 = 4.0;
-/// FN113: the tree's pinned RAM tier a rank (1.5 GiB = 3.0 GiB a box, inside the 4.0 GiB X1 freed).
-pub const DEFAULT_FN_PREFIX_TREE_RAM_GIB: f64 = 1.5;
+/// Allowed explicit `--fn-prefix-tree-ram-gib` tiers in exact 0.5 GiB (256 × 2 MiB THP page)
+/// increments per rank: 0.5, 1, 1.5, 2, 2.5, 3, 4, 4.5, 6, 8 GiB/rank.
+/// - Floor `0.5 GiB` (256 pages) guarantees single 8k-token nodes (~27–70 pages) fit comfortably.
+/// - Ceiling `8.0 GiB` (16 GiB total on TP=2) stays within safe THP / KFD pin limits.
+pub const PREFIX_TREE_RAM_TIERS_HALF_GIB: &[u8] = &[1, 2, 3, 4, 5, 6, 8, 9, 12, 16];
+/// Maximum tier `auto` picks (4.5 GiB/rank = 9.0 GiB on TP=2).
+pub const DEFAULT_FN_PREFIX_TREE_AUTO_MAX_HALF_GIB: u8 = 9;
+/// Fallback tier when `auto` is inspected outside `plan_boot` (1.5 GiB/rank = 3 × 0.5 GiB).
+pub const DEFAULT_FN_PREFIX_TREE_FALLBACK_HALF_GIB: u8 = 3;
+
+/// Hardened `--fn-prefix-tree-ram-gib` setting: `auto` (host-RAM-aware, up to 4.5 GiB/rank) or
+/// one of the allowed discrete tiers (`0.5 | 1 | 1.5 | 2 | 2.5 | 3 | 4 | 4.5 | 6 | 8` GiB/rank).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefixTreeRam {
+    /// Automatically pick the largest allowed tier (up to 4.5 GiB/rank) that fits the host's
+    /// pinnable RAM (`MemTotal` reserves and live `MemAvailable`).
+    #[default]
+    Auto,
+    /// Explicit GiB per rank, stored in exact 0.5 GiB units (`h ∈ PREFIX_TREE_RAM_TIERS_HALF_GIB`).
+    HalfGib(u8),
+}
+
+impl PrefixTreeRam {
+    /// Canonical spellings advertised to `--help` and `saber-console`.
+    pub const POSSIBLE: &'static [&'static str] = &[
+        "auto", "0.5", "1", "1.5", "2", "2.5", "3", "4", "4.5", "6", "8",
+    ];
+
+    /// Parse a CLI / config value into a hardened [`PrefixTreeRam`].
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let v: f64 = t.parse().map_err(|_| {
+            format!(
+                "--fn-prefix-tree-ram-gib {s}: allowed values are {} (GiB per rank; TP=2 pins 2x)",
+                Self::POSSIBLE.join(", ")
+            )
+        })?;
+        if !v.is_finite() {
+            return Err(format!(
+                "--fn-prefix-tree-ram-gib {s}: must be finite; allowed values are {}",
+                Self::POSSIBLE.join(", ")
+            ));
+        }
+        if v == 0.0 {
+            return Err(format!(
+                "--fn-prefix-tree-ram-gib 0: cannot be 0; use --fn-prefix-tree off to disable the \
+                 prefix tree (allowed values: {})",
+                Self::POSSIBLE.join(", ")
+            ));
+        }
+        let h2 = v * 2.0;
+        let hr = h2.round();
+        if v > 0.0 && (h2 - hr).abs() < 1e-9 && hr >= 1.0 && hr <= 255.0 {
+            let h = hr as u8;
+            if PREFIX_TREE_RAM_TIERS_HALF_GIB.contains(&h) {
+                return Ok(Self::HalfGib(h));
+            }
+        }
+        Err(format!(
+            "--fn-prefix-tree-ram-gib {s}: unsupported value; allowed values are {} (GiB per rank; \
+             TP=2 pins 2x)",
+            Self::POSSIBLE.join(", ")
+        ))
+    }
+
+    /// Exact bytes for a `0.5 GiB` unit count (always a multiple of 2 MiB `TREE_PAGE`).
+    #[must_use]
+    pub const fn bytes_of_half_gib(h: u8) -> u64 {
+        (h as u64) << 29
+    }
+
+    /// Human-readable label for a `0.5 GiB` tier (`1 -> "0.5"`, `9 -> "4.5"`, `16 -> "8"`).
+    #[must_use]
+    pub const fn label_half_gib(h: u8) -> &'static str {
+        match h {
+            1 => "0.5",
+            2 => "1",
+            3 => "1.5",
+            4 => "2",
+            5 => "2.5",
+            6 => "3",
+            8 => "4",
+            9 => "4.5",
+            12 => "6",
+            16 => "8",
+            _ => "?",
+        }
+    }
+
+    /// Largest auto tier (`<= 4.5 GiB/rank`) that fits within `avail_per_rank` bytes.
+    #[must_use]
+    pub fn best_auto_tier(avail_per_rank: u64) -> Option<u8> {
+        PREFIX_TREE_RAM_TIERS_HALF_GIB
+            .iter()
+            .rev()
+            .copied()
+            .find(|&h| {
+                h <= DEFAULT_FN_PREFIX_TREE_AUTO_MAX_HALF_GIB
+                    && Self::bytes_of_half_gib(h) <= avail_per_rank
+            })
+    }
+
+    /// Largest allowed tier (up to `8 GiB/rank`) that fits within `avail_per_rank` bytes.
+    #[must_use]
+    pub fn largest_fitting_tier(avail_per_rank: u64) -> Option<u8> {
+        PREFIX_TREE_RAM_TIERS_HALF_GIB
+            .iter()
+            .rev()
+            .copied()
+            .find(|&h| Self::bytes_of_half_gib(h) <= avail_per_rank)
+    }
+
+    /// Canonical string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::HalfGib(h) => Self::label_half_gib(h),
+        }
+    }
+}
+
+impl std::fmt::Display for PrefixTreeRam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Clap `TypedValueParser` for [`PrefixTreeRam`] that advertises [`PrefixTreeRam::POSSIBLE`]
+/// (making `saber-console` treat it as a closed enum dropdown) while giving actionable errors for
+/// `0` and out-of-range floats.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixTreeRamParser;
+
+impl clap::builder::TypedValueParser for PrefixTreeRamParser {
+    type Value = PrefixTreeRam;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let s = value.to_str().ok_or_else(|| {
+            clap::Error::raw(
+                clap::error::ErrorKind::InvalidUtf8,
+                "--fn-prefix-tree-ram-gib: invalid UTF-8\n",
+            )
+            .with_cmd(cmd)
+        })?;
+        PrefixTreeRam::parse(s).map_err(|msg| {
+            let _ = arg;
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{msg}\n")).with_cmd(cmd)
+        })
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            PrefixTreeRam::POSSIBLE
+                .iter()
+                .map(|&v| clap::builder::PossibleValue::new(v)),
+        ))
+    }
+}
 /// FN113b: where the tree stores a prompt's END node (`--fn-prefix-tree-end`): `live` = `side`
 /// WITHOUT the m - 1 row drafter pass (the node keeps the drafter rows as the prompt's own m-row
 /// pass leaves them -- drafter-only bytes; h1 attributed 3.2 of the 6.7 ms END block to that
@@ -292,11 +459,23 @@ impl FnFlags {
                 !self.no_fn_kv_pcache,
                 "--fn-prefix-tree on keeps its nodes on the drive: not with --no-fn-kv-pcache"
             );
-            let g = self.fn_prefix_tree_ram_gib;
-            ensure!(
-                (0.0625..=8.0).contains(&g),
-                "--fn-prefix-tree-ram-gib {g}: 0.0625..8 GiB a rank"
-            );
+        }
+        // Always validate `--fn-prefix-tree-ram-gib` (not only when `--fn-prefix-tree on` is
+        // passed explicitly: DEFAULT_FN_PREFIX_TREE is `"on"`).
+        match self.fn_prefix_tree_ram_gib {
+            PrefixTreeRam::Auto => {}
+            PrefixTreeRam::HalfGib(h) => {
+                ensure!(
+                    PREFIX_TREE_RAM_TIERS_HALF_GIB.contains(&h),
+                    "--fn-prefix-tree-ram-gib: allowed values are {} (GiB per rank)",
+                    PrefixTreeRam::POSSIBLE.join(", ")
+                );
+                ensure!(
+                    self.prefix_tree(),
+                    "--fn-prefix-tree-ram-gib {}: the prefix tree is off (--fn-prefix-tree on --fn-serve PORT)",
+                    PrefixTreeRam::label_half_gib(h)
+                );
+            }
         }
         ensure!(
             self.fn_prefix_tree_cuts == "today" || self.prefix_tree(),
@@ -514,7 +693,7 @@ impl FnFlags {
     #[must_use]
     pub fn prefix_tree_opts(&self) -> Option<super::worker::TreeOpts> {
         self.prefix_tree().then_some(super::worker::TreeOpts {
-            ram_bytes: (self.fn_prefix_tree_ram_gib * (1u64 << 30) as f64) as u64,
+            ram_bytes: self.prefix_tree_ram_bytes(),
             min_gap: self.fn_prefix_tree_min_gap,
             sys_min: self.fn_prefix_tree_sys_min,
             cuts: saber_mem::prefix_tree::CutRule::parse(&self.fn_prefix_tree_cuts)
@@ -524,12 +703,18 @@ impl FnFlags {
         })
     }
 
-    /// FN113: the tree's pinned RAM bytes a rank (0 = off).
+    /// FN113: the tree's pinned RAM bytes a rank (0 = off; `auto` uses the unbudgeted 1.5 GiB
+    /// fallback here and is host-RAM-sized in `plan_boot_at_tp`).
     #[must_use]
     pub fn prefix_tree_ram_bytes(&self) -> u64 {
-        self.prefix_tree_opts().map_or(0, |o| {
-            o.ram_bytes / super::worker::TREE_PAGE * super::worker::TREE_PAGE
-        })
+        if !self.prefix_tree() {
+            return 0;
+        }
+        let h = match self.fn_prefix_tree_ram_gib {
+            PrefixTreeRam::Auto => DEFAULT_FN_PREFIX_TREE_FALLBACK_HALF_GIB,
+            PrefixTreeRam::HalfGib(h) => h,
+        };
+        PrefixTreeRam::bytes_of_half_gib(h)
     }
 
     /// FN45c3 / FN66: the conversation cut's floor -- `--fn-kv-pcache-min-tokens`, else
@@ -1033,10 +1218,11 @@ pub struct FnFlags {
     /// `--fn-kv-pcache-gib` (16 a rank) and replaces FN45c3's conversation cut.
     #[arg(long, value_parser = ["off", "on"])]
     pub fn_prefix_tree: Option<String>,
-    /// Flash-Next (FN113): the tree's pinned RAM tier in GiB a rank (2 MiB THP pages; counted in
-    /// `fnhost` beside `kv.ram`).
-    #[arg(long, default_value_t = DEFAULT_FN_PREFIX_TREE_RAM_GIB)]
-    pub fn_prefix_tree_ram_gib: f64,
+    /// Flash-Next (FN113): the tree's pinned RAM tier in GiB per rank (2 MiB THP pages; counted in
+    /// `fnhost` beside `kv.ram`; TP=2 pins 2x). `auto` (default) picks the largest safe tier up to
+    /// 4.5 GiB/rank that fits host RAM. Use `--fn-prefix-tree off` to disable the prefix tree.
+    #[arg(long, default_value = "auto", value_parser = PrefixTreeRamParser)]
+    pub fn_prefix_tree_ram_gib: PrefixTreeRam,
     /// Flash-Next (FN113b): where the END node is stored -- `live` (the default: its copies off
     /// the decode step on the mover's stream, the drafter rows as the prompt's own pass leaves
     /// them), `side` (the same copies after the cut's m - 1 row drafter pass), `step` (FN113: inside `Cmd::First`, the control),
@@ -4067,7 +4253,7 @@ impl FnFlags {
             && self.fn_image_cache.is_none()
             && self.fn_pf_pipe == DEFAULT_FN_PF_PIPE
             && self.fn_pf_mtp_async.as_deref() != Some("on")
-            && self.fn_prefix_tree_ram_gib == DEFAULT_FN_PREFIX_TREE_RAM_GIB
+            && self.fn_prefix_tree_ram_gib == PrefixTreeRam::Auto
             && self.fn_prefix_tree_end == DEFAULT_FN_PREFIX_TREE_END
             && self.fn_prefix_tree_demote == "on"
             && self.fn_prefix_tree_min_gap == saber_mem::prefix_tree::DEFAULT_MIN_GAP
@@ -5889,6 +6075,17 @@ pub(super) fn mem_total() -> anyhow::Result<u64> {
     Ok(kb * 1024)
 }
 
+pub(super) fn mem_available() -> Option<u64> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = m
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))?
+        .parse()
+        .ok()?;
+    Some(kb * 1024)
+}
+
 /// The next request's PLE rows gathered ahead: (request index, row ids, (distinct, cache hits,
 /// NVMe reads, read s), gather ms).
 type Prefetched = (usize, Vec<u64>, (u64, u64, u64, f64), f64);
@@ -5944,6 +6141,10 @@ pub struct Boot {
     pub xg: super::xtp2::XGeom,
     /// FN120e: the glue-fold census and the region it sized (the class `fn.glue120`).
     pub glue: GlueCensus,
+    /// Resolved per-rank prefix tree RAM tier from `plan_boot`:
+    /// `None` = prefix tree off; `Some(0)` = `auto` stood down (insufficient host RAM);
+    /// `Some(h)` = resolved `0.5 GiB` tier `h` (applied identically on all ranks).
+    pub prefix_tree_half_gib: Option<u8>,
 }
 
 /// FN18: the default runtime ledger (`--fn-ledger-exact` / `--no-fn-ledger-exact`). FN18c
@@ -7228,6 +7429,11 @@ pub fn plan_boot_at_tp(
         }
     }
     let mut host = HostBudget::this_box(mem_total()?);
+    if !cfg!(test) {
+        if let Some(avail) = mem_available() {
+            host = host.with_mem_available(avail);
+        }
+    }
     host.ranks = u64::from(tp);
     // FN51: the Flash-Next plane pins no park staging (the 27B's 4 GiB `serve.pinned`): its own
     // pinned bytes outside the classes are the warm/verify stage (64 slots), the xptr mirrors and
@@ -7288,17 +7494,65 @@ pub fn plan_boot_at_tp(
     }
     // FN45b4: the tier's pinned KV slab counts in the host law; a boot past the pinnable bytes
     // is refused (the expert RAM cache is not shrunk for it) unless `--fn-kv-ram-overcommit`
+    let mut prefix_tree_half_gib: Option<u8> = None;
     if let Some(g) = f.kv_geom_tp(pctx, tp) {
         // FN45c3: + the prompt cache's pinned staging buffer (declared, refused past it at open)
-        let pc = if f.pcache_gib().is_some() {
+        let pc_stage = if f.pcache_gib().is_some() {
             super::worker::pcache_staging_bound(pctx, f.max_chunk())
         } else {
             0
         };
-        // FN113: + the tree's pinned RAM tier (refused past the pin law like the slab)
-        let pc = pc + f.prefix_tree_ram_bytes();
-        host = host.with_kv_ram(g.ram_alloc_all() + pc);
+        host = host.with_kv_ram(g.ram_alloc_all() + pc_stage);
         let mut l2: Vec<u64> = laws.iter().map(|l| u64::from(l.tier.ram_slots)).collect();
+        // FN113: account for the prefix tree's pinned RAM tier separately from `kv.ram`.
+        // Under `auto`, choose the largest allowed tier (up to 4.5 GiB/rank) that fits host RAM.
+        if f.prefix_tree() {
+            match f.fn_prefix_tree_ram_gib {
+                PrefixTreeRam::HalfGib(h) => {
+                    host = host.with_prefix_tree(PrefixTreeRam::bytes_of_half_gib(h));
+                    prefix_tree_half_gib = Some(h);
+                }
+                PrefixTreeRam::Auto => {
+                    let base = host.pinned(&l2, plan_stride);
+                    let cap = host.effective_pinnable();
+                    let avail_per_rank = cap.saturating_sub(base) / l2.len().max(1) as u64;
+                    if let Some(h) = PrefixTreeRam::best_auto_tier(avail_per_rank) {
+                        let b = PrefixTreeRam::bytes_of_half_gib(h);
+                        host = host.with_prefix_tree(b);
+                        prefix_tree_half_gib = Some(h);
+                        println!(
+                            "fnptree113: auto-sized RAM tier to {} GiB/rank ({:.2} GiB total for \
+                             tp={tp}; {:.2} GiB/rank host headroom)",
+                            PrefixTreeRam::label_half_gib(h),
+                            (b * u64::from(tp)) as f64 / (1u64 << 30) as f64,
+                            avail_per_rank as f64 / (1u64 << 30) as f64
+                        );
+                    } else if f.fn_kv_ram_overcommit {
+                        let h = DEFAULT_FN_PREFIX_TREE_FALLBACK_HALF_GIB;
+                        host = host.with_prefix_tree(PrefixTreeRam::bytes_of_half_gib(h));
+                        prefix_tree_half_gib = Some(h);
+                    } else if base <= cap {
+                        // Fixed classes fit, but < 0.5 GiB/rank remains for the RAM prefix tree.
+                        if f.fn_prefix_tree.as_deref() == Some("on") {
+                            bail!(
+                                "--fn-prefix-tree on: only {:.2} GiB/rank of pinnable host RAM \
+                                 remains for the prefix tree (minimum is 0.5 GiB/rank); pass \
+                                 --fn-prefix-tree off or reduce --fn-max-ctx",
+                                avail_per_rank as f64 / (1u64 << 30) as f64
+                            );
+                        }
+                        println!(
+                            "fnptree113: STANDS DOWN -- only {:.2} GiB/rank of pinnable host RAM \
+                             remains (minimum is 0.5 GiB/rank); prefix tree disabled for this boot",
+                            avail_per_rank as f64 / (1u64 << 30) as f64
+                        );
+                        prefix_tree_half_gib = Some(0);
+                    }
+                    // else: `base > cap` -> leave prefix_tree_per_rank = 0 so the lazy-vision cap
+                    // or standard KV-slab refusal handles the over-budget base below.
+                }
+            }
+        }
         // FN55c: CAP THE LEND first -- with the arena's patches at their default, a lazy region
         // that does not pin is planned smaller (the largest arena whose region keeps every
         // record in VRAM or RAM); only when none does is the L2 capped (below)
@@ -7346,7 +7600,7 @@ pub fn plan_boot_at_tp(
             // the boot's pins with no L2 slot (the spares counted), then what is left a rank
             let zeros = vec![0u64; l2.len()];
             let base = host.pinned(&zeros, plan_stride);
-            let per = host.pinnable().saturating_sub(base) / l2.len().max(1) as u64;
+            let per = host.effective_pinnable().saturating_sub(base) / l2.len().max(1) as u64;
             let cap = per / plan_stride;
             l2_capped = true;
             for (i, l) in laws.iter_mut().enumerate() {
@@ -7378,14 +7632,31 @@ pub fn plan_boot_at_tp(
                 // LR-K: the arm's own refusal, the largest slab that pins named (beside the same
                 // L2; a bigger slab's paged index also moves expert slots into the L2, so the
                 // named value is an upper bound -- step down by a few k if it is refused too)
-                let base = host.clone().with_kv_ram(pc).pinned(&l2, plan_stride);
-                let left = host.pinnable().saturating_sub(base) / l2.len().max(1) as u64;
+                let base = host.clone().with_kv_ram(pc_stage).pinned(&l2, plan_stride);
+                let left = host.effective_pinnable().saturating_sub(base) / l2.len().max(1) as u64;
                 let max = g.admit_slab_tokens_in(left);
                 bail!(
                     "--fn-kv-admit-slab-tokens {t}: {e}; the largest admission slab this host pins \
                      beside the expert RAM cache and the prefix tree is ~{max} tokens a rank (the \
                      default is {})",
                     super::kvwire::admit_slab_tokens(pctx)
+                );
+            } else if matches!(f.fn_prefix_tree_ram_gib, PrefixTreeRam::HalfGib(_))
+                && host.clone().with_prefix_tree(0).check(&l2, plan_stride).is_ok()
+            {
+                let without_pt = host.clone().with_prefix_tree(0).pinned(&l2, plan_stride);
+                let avail_per_rank =
+                    host.effective_pinnable().saturating_sub(without_pt) / l2.len().max(1) as u64;
+                let hint = match PrefixTreeRam::largest_fitting_tier(avail_per_rank) {
+                    Some(max_h) => format!(
+                        "the largest safe value on this host is {} GiB/rank (or use `auto`)",
+                        PrefixTreeRam::label_half_gib(max_h)
+                    ),
+                    None => "less than 0.5 GiB/rank remains; pass --fn-prefix-tree off or reduce --fn-max-ctx".to_string(),
+                };
+                bail!(
+                    "--fn-prefix-tree-ram-gib {}: {e}; {hint}",
+                    f.fn_prefix_tree_ram_gib
                 );
             } else {
                 bail!(
@@ -7494,6 +7765,7 @@ pub fn plan_boot_at_tp(
         pool_excl,
         xg,
         glue,
+        prefix_tree_half_gib,
     })
 }
 
@@ -7528,6 +7800,7 @@ fn engine_tp2(
         pool_excl: _,
         xg: _,
         glue: _,
+        prefix_tree_half_gib: _,
     } = boot;
     for (r, h) in hips.iter().enumerate() {
         h.set_device(r as i32)?;
@@ -10610,6 +10883,94 @@ mod tests {
         assert!(fnx(&["--fn-prefix-tree-ram-gib", "2"])
             .refuse_on_27b()
             .is_err());
+    }
+
+    #[test]
+    fn fn113_prefix_tree_ram_gib_is_hardened_and_auto_sized() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct P {
+            #[command(flatten)]
+            f: FnFlags,
+        }
+        let try_fnx = |args: &[&str]| {
+            P::try_parse_from(std::iter::once("saber").chain(args.iter().copied())).map(|p| p.f)
+        };
+
+        // Default is `auto`
+        let d = fnx(&["--fn-serve", "8099"]);
+        assert_eq!(d.fn_prefix_tree_ram_gib, PrefixTreeRam::Auto);
+        d.kv_tier_check(2).unwrap();
+
+        // Every allowed tier parses and produces exact 2 MiB-aligned bytes in 0.5..=8 GiB.
+        for (s, half) in [
+            ("0.5", 1u8),
+            ("1", 2),
+            ("1.0", 2),
+            ("1.5", 3),
+            ("2", 4),
+            ("2.0", 4),
+            ("2.5", 5),
+            ("3", 6),
+            ("4", 8),
+            ("4.5", 9),
+            ("6", 12),
+            ("8", 16),
+            ("8.0", 16),
+        ] {
+            let f = try_fnx(&["--fn-serve", "8099", "--fn-prefix-tree-ram-gib", s])
+                .unwrap_or_else(|e| panic!("expected {s} to parse: {e}"));
+            assert_eq!(f.fn_prefix_tree_ram_gib, PrefixTreeRam::HalfGib(half));
+            assert_eq!(f.prefix_tree_ram_bytes(), u64::from(half) << 29);
+            assert_eq!(f.prefix_tree_ram_bytes() % super::super::worker::TREE_PAGE, 0);
+            // Validates even when `--fn-prefix-tree` is omitted (previously bypassed!)
+            f.kv_tier_check(2).unwrap();
+        }
+
+        // `0` gives an actionable error pointing to `--fn-prefix-tree off`
+        for z in ["0", "0.0"] {
+            let e = try_fnx(&["--fn-serve", "8099", "--fn-prefix-tree-ram-gib", z])
+                .err()
+                .expect("0 must be rejected")
+                .to_string();
+            assert!(e.contains("--fn-prefix-tree off"), "{e}");
+        }
+
+        // Out-of-range, non-tier, negative, and non-finite values are rejected at parse time
+        for bad in [
+            "-1", "0.01", "0.0625", "0.25", "0.75", "3.5", "5", "7", "8.5", "16", "64", "NaN",
+            "inf", "-inf", "abc",
+        ] {
+            assert!(
+                try_fnx(&["--fn-serve", "8099", "--fn-prefix-tree-ram-gib", bad]).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // Explicit value with `--fn-prefix-tree off` (or without `--fn-serve`) is refused
+        assert!(
+            fnx(&["--fn-serve", "8099", "--fn-prefix-tree", "off", "--fn-prefix-tree-ram-gib", "2"])
+                .kv_tier_check(2)
+                .is_err()
+        );
+        assert!(fnx(&["--fn-prefix-tree-ram-gib", "2"])
+            .kv_tier_check(2)
+            .is_err());
+
+        // Auto tier selection respects 4.5 GiB/rank cap and steps down cleanly on smaller hosts
+        const GIB: u64 = 1 << 30;
+        assert_eq!(PrefixTreeRam::best_auto_tier(20 * GIB), Some(9)); // capped at 4.5 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(9 * (GIB / 2)), Some(9)); // exact 4.5 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(4 * GIB + 100), Some(8)); // 4.0 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(3200 << 20), Some(6)); // 3.0 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(1200 << 20), Some(2)); // 1.0 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(600 << 20), Some(1)); // 0.5 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(400 << 20), None); // below floor -> stand down
+
+        // Explicit max hint goes up to 8 GiB/rank
+        assert_eq!(PrefixTreeRam::largest_fitting_tier(10 * GIB), Some(16));
+        assert_eq!(PrefixTreeRam::largest_fitting_tier(7 * GIB), Some(12));
+        assert_eq!(PrefixTreeRam::largest_fitting_tier(400 << 20), None);
     }
 
     /// FN125: `--fn-image-cache` -- absent = the default (`on` since hold h1); `off` = FN55b's

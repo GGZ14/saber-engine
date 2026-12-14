@@ -29,7 +29,8 @@
 # by reservation over the pinned RAM slab (one max-context request + one 10,240 beside it, or many short ones;
 # a request past the max context is REFUSED by name). MAX_CTX=262144 = the smaller boot.
 # Agent-load defaults (Flash-Next's LR-F/G/K/N set, FN_AGENT_DEFAULTS=0 for none): --fn-kv-lazy 1024,
-# --fn-prefix-tree-ram-gib 4.5, --fn-prefill-yield 1, --fn-ring-idle, --spec-couple on. Flash-Next's
+# --fn-prefill-yield 1, --fn-ring-idle, --spec-couple on (the prefix tree RAM tier auto-sizes safely
+# from host RAM up to 4.5 GiB/rank). Flash-Next's
 # `--fn-kv-admit-slab-tokens 338592` is NOT carried: it is Flash-Next's host-RAM number; the Qwen4 slab is the
 # FN51e law at MAX_CTX. A flag you pass wins.
 set -uo pipefail
@@ -101,7 +102,7 @@ if [ "$TP" = 1 ]; then
 fi
 ARGS=("$@")
 if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
-  for d in "--fn-kv-lazy 1024" "--fn-prefix-tree-ram-gib 4.5" "--fn-prefill-yield 1" "--fn-ring-idle" "--spec-couple on"; do
+  for d in "--fn-kv-lazy 1024" "--fn-prefill-yield 1" "--fn-ring-idle" "--spec-couple on"; do
     set -- $d
     case " ${ARGS[*]:-} " in *" --fn-kv-ram-gib "*) case "$1" in --fn-kv-lazy) continue ;; esac ;; esac
     case " ${ARGS[*]:-} " in *" $1 "*|*" $1="*) ;; *) ARGS+=("$@") ;; esac
