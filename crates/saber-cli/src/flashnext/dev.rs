@@ -267,6 +267,25 @@ pub fn sdma_sp_enabled() -> bool {
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
 }
+/// Track A1 (`SABER_PF_SLICE_OUT_PROJ`): row-slice peer-first `out_proj` / `o_proj` (`i8r_gemm_q`)
+/// in TP=2 SP prefill so each peer slice's WHT6 pack + SDMA push overlaps the remaining producer
+/// GEMM slices (100% bit-exact; default on; `SABER_PF_SLICE_OUT_PROJ=0` disables).
+#[must_use]
+pub fn sdma_slice_out_proj_enabled() -> bool {
+    std::env::var("SABER_PF_SLICE_OUT_PROJ")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+/// Track A2 (`SABER_PF_SDMA_PULL`): pull-based zero-CU `ar_stream` for TP=2 SP prefill WHT6 RS
+/// (packs directly into fine-grained `s.scratch`, consumer `ar_stream` pulls into local `s.loc`
+/// with purely local CP `StreamWriteValue32` completion — zero CU `qw4_ar_sdma_signal` launches on
+/// `ar_stream`; default on; `SABER_PF_SDMA_PULL=0` reverts to push).
+#[must_use]
+pub fn sdma_pull_enabled() -> bool {
+    std::env::var("SABER_PF_SDMA_PULL")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
 /// Split `m >= 512` rows between rank 0 and rank 1 for SP-HC:
 /// rank 0 owns `[0, m0)` with `m0 = (m / 2) & !63` (multiple of 64),
 /// rank 1 owns `[m0, m)` (`m1 = m - m0`). Returns `(my_row0, my_m, peer_row0, peer_m)`.
@@ -496,6 +515,7 @@ impl ArPair {
         if !self.sdma_dirty {
             return;
         }
+        let pull = sdma_pull_enabled();
         for em in ems.iter_mut() {
             let r = em.dims.rank as usize;
             let s = self.st[r];
@@ -506,12 +526,20 @@ impl ArPair {
             });
             for &(pseq, pslices, psp) in &self.sdma_slot_active {
                 if pseq > 0 {
-                    for pk in 0..u64::from(pslices) {
+                    if pull && psp {
                         em.push_aux(RecAux::WaitValGte {
                             on_ar: false,
-                            word: s.flags + (SDMA_FLAG0 + 8 + pk) * 4,
+                            word: s.flags + (SDMA_FLAG0 + 8) * 4,
                             value: pseq,
                         });
+                    } else {
+                        for pk in 0..u64::from(pslices) {
+                            em.push_aux(RecAux::WaitValGte {
+                                on_ar: false,
+                                word: s.flags + (SDMA_FLAG0 + 8 + pk) * 4,
+                                value: pseq,
+                            });
+                        }
                     }
                     if psp {
                         em.push_aux(RecAux::WaitValGte {
@@ -960,6 +988,7 @@ impl Reduce for ArPair {
             self.sdma_dirty = true;
             self.calls_sdma += 1;
             self.calls_wht6 += 1;
+            let pull = sdma_pull_enabled();
             let slot_off = (slot as u64) * self.mb;
             let mut pends = Vec::with_capacity(ems.len());
             for (i, em) in ems.iter_mut().enumerate() {
@@ -975,92 +1004,180 @@ impl Reduce for ArPair {
                 } else {
                     em.arena.take(nbytes_my, super::kern::Seed::None)?
                 };
-                // Ensure our own ar_stream finished reading s.loc[0..rs_bytes_max] from the previous SDMA AR.
-                if seq > 1 {
-                    em.push_aux(RecAux::WaitValGte {
-                        on_ar: false,
-                        word: s.flags + (SDMA_FLAG0 + 24) * 4,
-                        value: seq - 1,
-                    });
-                }
-                // Phase A: pack PEER's `peer_m` rows into s.loc[0..rs_bytes_max] and push via ar_stream.
-                for k in 0..k_slices {
-                    let row0 = k * sm_peer;
-                    let sm_k = if k + 1 == k_slices {
-                        peer_m - row0
-                    } else {
-                        sm_peer
-                    };
-                    let sym_bytes_k = sm_k * 1536;
-                    let slice_bytes_k = sm_k * 1600;
-                    let byte_off_k = row0 * 1600;
-                    let in_k = ins[i] + (peer_row0 + row0) * geo_h() * 2;
-                    let loc_k = s.loc + byte_off_k;
-                    let dst_k = p.scratch + slot_off + byte_off_k;
-                    let nb = sm_k.min(64);
-                    em.run_pub(
-                        "qw4_ar_sdma_wht6_pack",
-                        [nb, 1, 1],
-                        256,
-                        vec![
-                            Arg::P(in_k),
-                            Arg::P(loc_k),
-                            Arg::I((sm_k * 32) as i32),
-                            Arg::I(sm_k as i32),
-                            Arg::L(sym_bytes_k as i64),
-                        ],
-                        Group::Ar,
-                    )?;
-                    let pack_word = s.flags + (SDMA_FLAG0 + 16 + k) * 4;
-                    em.push_aux(RecAux::WriteVal32 {
-                        on_ar: false,
-                        word: pack_word,
-                        value: seq,
-                    });
-                    em.push_aux(RecAux::WaitValGte {
-                        on_ar: true,
-                        word: pack_word,
-                        value: seq,
-                    });
-                    if k == 0 && prev_seq > 0 {
-                        for pk in 0..u64::from(prev_slices) {
-                            em.push_aux(RecAux::WaitValGte {
-                                on_ar: true,
-                                word: s.flags + (SDMA_FLAG0 + 8 + pk) * 4,
-                                value: prev_seq,
-                            });
-                        }
-                        if prev_sp {
-                            em.push_aux(RecAux::WaitValGte {
-                                on_ar: true,
-                                word: s.flags + (SP_FLAG0 + 8) * 4,
-                                value: prev_seq,
-                            });
-                        }
+                if pull {
+                    // Track A2 (Pull): wait for peer to finish pulling our previous send slot,
+                    // then pack PEER's rows directly into fine-grained s.scratch + slot_off.
+                    if prev_seq > 0 {
+                        em.push_aux(RecAux::WaitValGte {
+                            on_ar: false,
+                            word: s.flags + (SDMA_FLAG0 + 8) * 4,
+                            value: prev_seq,
+                        });
                     }
-                    em.push_aux(RecAux::SdmaCopy {
-                        dst: dst_k,
-                        src: loc_k,
-                        bytes: slice_bytes_k,
+                    for k in 0..k_slices {
+                        let row0 = k * sm_peer;
+                        let sm_k = if k + 1 == k_slices {
+                            peer_m - row0
+                        } else {
+                            sm_peer
+                        };
+                        let sym_bytes_k = sm_k * 1536;
+                        let byte_off_k = row0 * 1600;
+                        let in_k = ins[i] + (peer_row0 + row0) * geo_h() * 2;
+                        let send_k = s.scratch + slot_off + byte_off_k;
+                        let nb = sm_k.min(64);
+                        em.run_pub(
+                            "qw4_ar_sdma_wht6_pack",
+                            [nb, 1, 1],
+                            256,
+                            vec![
+                                Arg::P(in_k),
+                                Arg::P(send_k),
+                                Arg::I((sm_k * 32) as i32),
+                                Arg::I(sm_k as i32),
+                                Arg::L(sym_bytes_k as i64),
+                            ],
+                            Group::Ar,
+                        )?;
+                        em.push_aux(RecAux::WriteVal32 {
+                            on_ar: false,
+                            word: p.flags + (SDMA_FLAG0 + k) * 4,
+                            value: seq,
+                        });
+                    }
+                    // Consumer ar_stream: zero-CU pull of MY slices from p.scratch -> local s.loc.
+                    if seq > 1 {
+                        em.push_aux(RecAux::WaitValGte {
+                            on_ar: true,
+                            word: s.flags + (SDMA_FLAG0 + 24) * 4,
+                            value: seq - 1,
+                        });
+                    }
+                    for k in 0..k_slices {
+                        let row0 = k * sm_my;
+                        let sm_k = if k + 1 == k_slices {
+                            my_m - row0
+                        } else {
+                            sm_my
+                        };
+                        let byte_off_k = row0 * 1600;
+                        let slice_bytes_k = sm_k * 1600;
+                        em.push_aux(RecAux::WaitValGte {
+                            on_ar: true,
+                            word: s.flags + (SDMA_FLAG0 + k) * 4,
+                            value: seq,
+                        });
+                        em.push_aux(RecAux::SdmaCopy {
+                            dst: s.loc + byte_off_k,
+                            src: p.scratch + slot_off + byte_off_k,
+                            bytes: slice_bytes_k,
+                        });
+                        em.push_aux(RecAux::WriteVal32 {
+                            on_ar: true,
+                            word: s.flags + (SDMA_FLAG0 + 16 + k) * 4,
+                            value: seq,
+                        });
+                    }
+                    em.push_aux(RecAux::WriteVal32 {
+                        on_ar: true,
+                        word: p.flags + (SDMA_FLAG0 + 8) * 4,
+                        value: seq,
                     });
-                    em.run_pub_ar(
-                        "qw4_ar_sdma_signal",
-                        [1, 1, 1],
-                        64,
-                        vec![
-                            Arg::P(p.flags + (SDMA_FLAG0 + k) * 4),
-                            Arg::I(seq as i32),
-                        ],
-                        Group::Ar,
-                    )?;
+                    if prev_seq > 0 && prev_sp {
+                        em.push_aux(RecAux::WaitValGte {
+                            on_ar: true,
+                            word: s.flags + (SP_FLAG0 + 8) * 4,
+                            value: prev_seq,
+                        });
+                    }
+                } else {
+                    // Ensure our own ar_stream finished reading s.loc[0..rs_bytes_max] from the previous SDMA AR.
+                    if seq > 1 {
+                        em.push_aux(RecAux::WaitValGte {
+                            on_ar: false,
+                            word: s.flags + (SDMA_FLAG0 + 24) * 4,
+                            value: seq - 1,
+                        });
+                    }
+                    // Phase A: pack PEER's `peer_m` rows into s.loc[0..rs_bytes_max] and push via ar_stream.
+                    for k in 0..k_slices {
+                        let row0 = k * sm_peer;
+                        let sm_k = if k + 1 == k_slices {
+                            peer_m - row0
+                        } else {
+                            sm_peer
+                        };
+                        let sym_bytes_k = sm_k * 1536;
+                        let slice_bytes_k = sm_k * 1600;
+                        let byte_off_k = row0 * 1600;
+                        let in_k = ins[i] + (peer_row0 + row0) * geo_h() * 2;
+                        let loc_k = s.loc + byte_off_k;
+                        let dst_k = p.scratch + slot_off + byte_off_k;
+                        let nb = sm_k.min(64);
+                        em.run_pub(
+                            "qw4_ar_sdma_wht6_pack",
+                            [nb, 1, 1],
+                            256,
+                            vec![
+                                Arg::P(in_k),
+                                Arg::P(loc_k),
+                                Arg::I((sm_k * 32) as i32),
+                                Arg::I(sm_k as i32),
+                                Arg::L(sym_bytes_k as i64),
+                            ],
+                            Group::Ar,
+                        )?;
+                        let pack_word = s.flags + (SDMA_FLAG0 + 16 + k) * 4;
+                        em.push_aux(RecAux::WriteVal32 {
+                            on_ar: false,
+                            word: pack_word,
+                            value: seq,
+                        });
+                        em.push_aux(RecAux::WaitValGte {
+                            on_ar: true,
+                            word: pack_word,
+                            value: seq,
+                        });
+                        if k == 0 && prev_seq > 0 {
+                            for pk in 0..u64::from(prev_slices) {
+                                em.push_aux(RecAux::WaitValGte {
+                                    on_ar: true,
+                                    word: s.flags + (SDMA_FLAG0 + 8 + pk) * 4,
+                                    value: prev_seq,
+                                });
+                            }
+                            if prev_sp {
+                                em.push_aux(RecAux::WaitValGte {
+                                    on_ar: true,
+                                    word: s.flags + (SP_FLAG0 + 8) * 4,
+                                    value: prev_seq,
+                                });
+                            }
+                        }
+                        em.push_aux(RecAux::SdmaCopy {
+                            dst: dst_k,
+                            src: loc_k,
+                            bytes: slice_bytes_k,
+                        });
+                        em.run_pub_ar(
+                            "qw4_ar_sdma_signal",
+                            [1, 1, 1],
+                            64,
+                            vec![
+                                Arg::P(p.flags + (SDMA_FLAG0 + k) * 4),
+                                Arg::I(seq as i32),
+                            ],
+                            Group::Ar,
+                        )?;
+                    }
+                    em.push_aux(RecAux::WriteVal32 {
+                        on_ar: true,
+                        word: s.flags + (SDMA_FLAG0 + 24) * 4,
+                        value: seq,
+                    });
                 }
-                em.push_aux(RecAux::WriteVal32 {
-                    on_ar: true,
-                    word: s.flags + (SDMA_FLAG0 + 24) * 4,
-                    value: seq,
-                });
                 // Phase B: pack LOCAL `my_m` rows into disjoint s.loc[rs_bytes_max..2*rs_bytes_max]
-                // on compute stream -- completely overlapped behind ar_stream's RS push!
+                // on compute stream -- completely overlapped behind ar_stream's RS transfer!
                 let loc_self = s.loc + rs_bytes_max;
                 for k in 0..k_slices {
                     let row0 = k * sm_my;
@@ -1087,18 +1204,32 @@ impl Reduce for ArPair {
                         Group::Ar,
                     )?;
                 }
-                em.sdma_added += 3 * k_slices as i32 - 1;
+                em.sdma_added += if pull {
+                    2 * k_slices as i32 - 1
+                } else {
+                    3 * k_slices as i32 - 1
+                };
                 pends.push(SdmaPend {
                     seq,
                     slices: k_slices as u32,
                     sm: sm_my,
-                    my_scr_slot: s.scratch + slot_off,
+                    my_scr_slot: if pull { s.loc } else { s.scratch + slot_off },
                     loc_base: loc_self,
-                    my_ready: s.flags + SDMA_FLAG0 * 4,
-                    peer_ack: p.flags + (SDMA_FLAG0 + 8) * 4,
+                    my_ready: if pull {
+                        s.flags + (SDMA_FLAG0 + 16) * 4
+                    } else {
+                        s.flags + SDMA_FLAG0 * 4
+                    },
+                    peer_ack: if pull {
+                        s.flags + (SDMA_FLAG0 + 25) * 4
+                    } else {
+                        p.flags + (SDMA_FLAG0 + 8) * 4
+                    },
                     arr_cnt: s.seq + SDMA_FLAG0 * 4,
                     out_base,
                     sp: true,
+                    pull,
+                    my_rx_ack: s.flags + (SDMA_FLAG0 + 24) * 4,
                     mh: my_m,
                     peer_m,
                     sm_peer,
@@ -1244,6 +1375,8 @@ impl Reduce for ArPair {
                 arr_cnt: s.seq + SDMA_FLAG0 * 4,
                 out_base,
                 sp: false,
+                pull: false,
+                my_rx_ack: 0,
                 mh: m,
                 peer_m: 0,
                 sm_peer: 0,
@@ -1257,6 +1390,118 @@ impl Reduce for ArPair {
             });
         }
         Ok(Some(pends))
+    }
+
+    fn sdma_prepare_sp_out(
+        &mut self,
+        ems: &mut [Emitter<'_>],
+        m: u64,
+    ) -> Option<Vec<super::exec::SdmaOutPlan>> {
+        let m0 = (m / 2) & !63;
+        let m1 = m - m0;
+        let m_max = m0.max(m1);
+        let k_slices = sdma_sp_slices(m);
+        let sm0 = (m0 / k_slices) / 64 * 64;
+        let sm1 = (m1 / k_slices) / 64 * 64;
+        let rs_bytes_max = m_max * 1600;
+        let ag_off = rs_bytes_max.next_multiple_of(4096);
+        let ag_bytes_max = m_max * geo_h() * 2;
+        if geo_h() != 2048
+            || m < 512
+            || m0 < 256
+            || m1 < 256
+            || sm0 < 64
+            || sm1 < 64
+            || !sdma_sp_enabled()
+            || !sdma_slice_out_proj_enabled()
+            || !ems
+                .iter()
+                .all(|e| e.pf_ar_pipe && !e.ar_decode && e.tap_layer < 0)
+            || !self.lossy(ems, m * geo_h())
+            || !ems.iter().all(|e| {
+                e.d.get("qw4_ar_sdma_wht6_pack").is_ok() && e.d.get("fn119b_copy").is_ok()
+            })
+            || 2 * rs_bytes_max > ar_loc_bytes(self.mb)
+            || ag_off + ag_bytes_max > hcrr_scratch_off(self.mb)
+        {
+            return None;
+        }
+        self.sdma_seq = self.sdma_seq.wrapping_add(1);
+        if self.sdma_seq == 0 {
+            self.sdma_seq = 1;
+        }
+        let seq = self.sdma_seq;
+        let slot = (seq & 1) as usize;
+        let (prev_seq, prev_slices, prev_sp) = self.sdma_slot_active[slot];
+        self.sdma_slot_active[slot] = (seq, k_slices as u32, true);
+        self.sdma_dirty = true;
+        self.calls_sdma += 1;
+        self.calls_wht6 += 1;
+        let pull = sdma_pull_enabled();
+        let slot_off = (slot as u64) * self.mb;
+        let mut plans = Vec::with_capacity(ems.len());
+        for em in ems.iter() {
+            let r = em.dims.rank as usize;
+            let (s, p) = (self.st[r], self.st[1 - r]);
+            let (my_row0, my_m, peer_row0, peer_m) = sdma_sp_split(m, em.dims.rank);
+            let sm_my = if r == 0 { sm0 } else { sm1 };
+            let sm_peer = if r == 0 { sm1 } else { sm0 };
+            let loc_self = s.loc + rs_bytes_max;
+            let pend = SdmaPend {
+                seq,
+                slices: k_slices as u32,
+                sm: sm_my,
+                my_scr_slot: if pull { s.loc } else { s.scratch + slot_off },
+                loc_base: loc_self,
+                my_ready: if pull {
+                    s.flags + (SDMA_FLAG0 + 16) * 4
+                } else {
+                    s.flags + SDMA_FLAG0 * 4
+                },
+                peer_ack: if pull {
+                    s.flags + (SDMA_FLAG0 + 25) * 4
+                } else {
+                    p.flags + (SDMA_FLAG0 + 8) * 4
+                },
+                arr_cnt: s.seq + SDMA_FLAG0 * 4,
+                out_base: 0,
+                sp: true,
+                pull,
+                my_rx_ack: s.flags + (SDMA_FLAG0 + 24) * 4,
+                mh: my_m,
+                peer_m,
+                sm_peer,
+                peer_scr_ag: p.scratch + slot_off + ag_off,
+                my_scr_ag: s.scratch + slot_off + ag_off,
+                peer_ag_ready: p.flags + SP_FLAG0 * 4,
+                my_ag_ready: s.flags + SP_FLAG0 * 4,
+                peer_ag_ack: p.flags + (SP_FLAG0 + 8) * 4,
+                my_bi_up_done: s.flags + (SP_FLAG0 + 9) * 4,
+                my_ag_push_done: s.flags + (SP_FLAG0 + 17) * 4,
+            };
+            plans.push(super::exec::SdmaOutPlan {
+                seq,
+                prev_seq,
+                prev_slices,
+                prev_sp,
+                pull,
+                k_slices,
+                my_row0,
+                my_m,
+                peer_row0,
+                peer_m,
+                sm_my,
+                sm_peer,
+                rs_bytes_max,
+                s_flags: s.flags,
+                p_flags: p.flags,
+                s_loc: s.loc,
+                s_scr_slot: s.scratch + slot_off,
+                p_scr_slot: p.scratch + slot_off,
+                pend,
+            });
+        }
+        Some(plans)
     }
 
     fn sdma_sp_unshard_peer_half(

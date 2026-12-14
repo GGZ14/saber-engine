@@ -188,6 +188,9 @@ pub struct PrefillChunking {
     /// `pair_tail` is the smallest B the pair carries (its reduces must take the wire: 512).
     /// The busy cap (P while something decodes) keeps the default's cut beside decode.
     pub pair_tail: u32,
+    /// Item 1 (Batched Ragged Prefill): max dense-band prompts (`done_before + chunk <= 2051`)
+    /// packed into one prefill step (1 = off, default; FlashNext/Qwen4 sets 8).
+    pub batch_max: u32,
 }
 
 impl PrefillChunking {
@@ -201,7 +204,15 @@ impl PrefillChunking {
             busy_max: 0,
             yield_steps: 0,
             pair_tail: 0,
+            batch_max: 1,
         }
+    }
+
+    /// Item 1: max dense-band prompts packed into one prefill step (`1` = off).
+    #[must_use]
+    pub fn with_batch_max(mut self, max_seqs: u32) -> Self {
+        self.batch_max = max_seqs.max(1);
+        self
     }
 
     /// Q27-AR: the pair's partial B (see [`PrefillChunking::pair_tail`]); 0 = off.

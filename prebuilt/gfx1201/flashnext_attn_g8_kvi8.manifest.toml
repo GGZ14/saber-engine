@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_attn_g8_kvi8"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_attn_g8_kvi8.hip"
-source_sha256 = "8dbbf3261a2979a85fd937f800ce2940a5381d55e36e560d9b78edc07a50f544"
+source_sha256 = "17d1fcde08b8c8cf071fa31667f9d91a2a5ed60cd994eaa0d8adf6efd96e8745"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "29d0988eaa8f414cce1e35d6440b8338c48008d2bcca2789aafcce482700a4cc"
+build_hash = "e7e1d739d75df22efd5208b3cc87ec88fb9637083ed2370ff5e96a6e99b26ef1"
 hsaco = "flashnext_attn_g8_kvi8.hsaco"
-hsaco_sha256 = "f056a2ceeba7f237ad35840d9879b30f7fff96fdf0fe23a50b8a9b8d9825b97d"
+hsaco_sha256 = "66d59aeaf16da1f9c58f818a37df347812198c10699715c11ad8fd0d447cf8e5"
 
 [[kernel]]
 name = "fn124_qsa_attn_prefill_h256_gqa8_i8kv_skip"
@@ -14,9 +14,9 @@ symbol = "fn124_qsa_attn_prefill_h256_gqa8_i8kv_skip.kd"
 kernarg_segment_size = 424
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 16
+private_segment_fixed_size = 0
 vgpr_count = 240
-sgpr_count = 36
+sgpr_count = 38
 wavefront_size = 32
 max_flat_workgroup_size = 768
 
@@ -38,9 +38,9 @@ symbol = "fn124_qsa_attn_prefill_h256_gqa8_i8kv_skipctl.kd"
 kernarg_segment_size = 424
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 52
+private_segment_fixed_size = 0
 vgpr_count = 240
-sgpr_count = 34
+sgpr_count = 38
 wavefront_size = 32
 max_flat_workgroup_size = 768
 
@@ -158,9 +158,9 @@ symbol = "fn_attn_prefill_h256_gqa8_i8kv.kd"
 kernarg_segment_size = 136
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 32
+private_segment_fixed_size = 0
 vgpr_count = 240
-sgpr_count = 31
+sgpr_count = 33
 wavefront_size = 32
 max_flat_workgroup_size = 768
 
@@ -169,6 +169,96 @@ offset = 0
 size = 136
 value_kind = "by_value"
 name = "args"
+
+[[kernel]]
+name = "fn_attn_prefill_ragged_h256_gqa8_bf16kv"
+symbol = "fn_attn_prefill_ragged_h256_gqa8_bf16kv.kd"
+kernarg_segment_size = 152
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 0
+vgpr_count = 230
+sgpr_count = 32
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "seq_slots"
+
+[[kernel]]
+name = "fn_attn_prefill_ragged_h256_gqa8_fp8kv"
+symbol = "fn_attn_prefill_ragged_h256_gqa8_fp8kv.kd"
+kernarg_segment_size = 152
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 0
+vgpr_count = 228
+sgpr_count = 33
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "seq_slots"
+
+[[kernel]]
+name = "fn_attn_prefill_ragged_h256_gqa8_i8kv"
+symbol = "fn_attn_prefill_ragged_h256_gqa8_i8kv.kd"
+kernarg_segment_size = 152
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 0
+vgpr_count = 240
+sgpr_count = 33
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "seq_slots"
 
 [[kernel]]
 name = "fn_qsa_attn_decode_h256_gqa8_i8kv_nw4"
@@ -206,9 +296,9 @@ symbol = "fn_qsa_attn_prefill_h256_gqa8_i8kv.kd"
 kernarg_segment_size = 424
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 60
+private_segment_fixed_size = 0
 vgpr_count = 240
-sgpr_count = 33
+sgpr_count = 34
 wavefront_size = 32
 max_flat_workgroup_size = 768
 

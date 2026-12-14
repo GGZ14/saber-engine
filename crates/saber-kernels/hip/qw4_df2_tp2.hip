@@ -2972,6 +2972,410 @@ extern "C" __global__ __launch_bounds__(256) void qw4_df2_attn_wmma_reduce_rot12
   }
 }
 
+// ========================================================================= Track C1: GPU presence_penalty walk
+// Bit-exact device draw + walk for pure DFlash2 w<=8 with positive presence_penalty (freq==0, rep==1, min_p==0).
+// Compiled with -ffp-contract=off (same as flashnext_dstep / flashnext_ahead); reuses exact glibc expf,
+// splitmix64/ocml noise with guard, sequential softmax, and exact post-penalty kth-largest top_k threshold.
+#define DF2P_K 64
+#define DF2P_WMAX 8
+#define DF2P_SQ 16
+#define DF2P_VOCAB 248320u
+#define DF2P_PEN_WORDS 7760u
+#define DF2P_GUARD 64.0
+#define DF2P_NAN 1u
+#define DF2P_HOST 2u
+#define DF2P_TAIL 4u
+#define DF2P_CEIL 8u
+#define DF2P_GUARDF 16u
+#define DF2P_TIMEOUT 32u
+#define DF2P_SPIN_MAX 1000000000ull
+
+__constant__ uint64_t df2p_exp_tab[32] = {
+    0x3ff0000000000000ull, 0x3fefd9b0d3158574ull, 0x3fefb5586cf9890full, 0x3fef9301d0125b51ull,
+    0x3fef72b83c7d517bull, 0x3fef54873168b9aaull, 0x3fef387a6e756238ull, 0x3fef1e9df51fdee1ull,
+    0x3fef06fe0a31b715ull, 0x3feef1a7373aa9cbull, 0x3feedea64c123422ull, 0x3feece086061892dull,
+    0x3feebfdad5362a27ull, 0x3feeb42b569d4f82ull, 0x3feeab07dd485429ull, 0x3feea47eb03a5585ull,
+    0x3feea09e667f3bcdull, 0x3fee9f75e8ec5f74ull, 0x3feea11473eb0187ull, 0x3feea589994cce13ull,
+    0x3feeace5422aa0dbull, 0x3feeb737b0cdc5e5ull, 0x3feec49182a3f090ull, 0x3feed503b23e255dull,
+    0x3feee89f995ad3adull, 0x3feeff76f2fb5e47ull, 0x3fef199bdd85529cull, 0x3fef3720dcef9069ull,
+    0x3fef5818dcfba487ull, 0x3fef7c97337b9b5full, 0x3fefa4afa2a490daull, 0x3fefd0765b6e4540ull,
+};
+
+__device__ __noinline__ float df2p_expf(float x) {
+  const uint32_t ux = __float_as_uint(x);
+  const uint32_t abstop = (ux >> 20) & 0x7ffu;
+  if (abstop >= (0x42b00000u >> 20)) {
+    if (ux == 0xff800000u) return 0.0f;
+    if (abstop >= (0x7f800000u >> 20)) return x + x;
+    if (x > __uint_as_float(0x42b17217u)) return __uint_as_float(0x7f800000u);
+    if (x < __uint_as_float(0xc2cff1b4u)) return 0.0f;
+  }
+  const double n = 32.0;
+  const double inv = __longlong_as_double(0x3ff71547652b82fell) * n;
+  const double c0 = __longlong_as_double(0x3fac6af84b912394ll) / n / n / n;
+  const double c1 = __longlong_as_double(0x3fcebfce50fac4f3ll) / n / n;
+  const double c2 = __longlong_as_double(0x3fe62e42ff0c52d6ll) / n;
+  const double shift = __longlong_as_double(0x4338000000000000ll);
+  const double xd = (double)x;
+  const double z = inv * xd;
+  double kd = z + shift;
+  const uint64_t ki = (uint64_t)__double_as_longlong(kd);
+  kd = kd - shift;
+  const double r = __builtin_fma(inv, xd, -kd);
+  const uint64_t t = df2p_exp_tab[ki & 31u] + (ki << 47);
+  const double s = __longlong_as_double((long long)t);
+  const double zz = __builtin_fma(c0, r, c1);
+  const double r2 = r * r;
+  const double y0 = __builtin_fma(c2, r, 1.0);
+  const double y = __builtin_fma(zz, r2, y0);
+  return (float)(y * s);
+}
+
+__device__ __forceinline__ uint64_t df2p_mix(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ull;
+  uint64_t z = x;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+
+__device__ float df2p_noise(uint64_t key, uint32_t id, uint32_t* guard) {
+  const uint64_t bits = df2p_mix(key ^ df2p_mix((uint64_t)id));
+  const double u = (double)((bits >> 11) + 1ull) * __longlong_as_double(0x3ca0000000000000ll);
+  const double L = -log(u);
+  const float f = (float)L;
+  if (L != 0.0) {
+    const double fd = (double)f;
+    const double up = (double)__uint_as_float(__float_as_uint(f) + 1u);
+    const double dn = f > 0.0f ? (double)__uint_as_float(__float_as_uint(f) - 1u) : 0.0;
+    const double m_hi = 0.5 * (fd + up), m_lo = 0.5 * (fd + dn);
+    const double ulp64 = fabs(L) * 2.220446049250313e-16;
+    if (fabs(L - m_hi) <= DF2P_GUARD * ulp64 || fabs(L - m_lo) <= DF2P_GUARD * ulp64) *guard = 1u;
+  }
+  return f;
+}
+
+__device__ __forceinline__ uint32_t df2p_key(uint32_t fbits) {
+  const uint32_t b = fbits >> 16;
+  return (b & 0x8000u) ? (~b & 0xffffu) : (b | 0x8000u);
+}
+
+__device__ __forceinline__ uint32_t df2p_wave_or(uint32_t v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v |= __shfl_xor(v, o, 32);
+  return v;
+}
+
+#define DF2P_WSYNC()                                       \
+  do {                                                     \
+    __builtin_amdgcn_wave_barrier();                       \
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront"); \
+  } while (0)
+
+__device__ void df2p_softmax(const float* v, float* e, float* p, float* s_sum, int lane) {
+  float m = -INFINITY;
+  for (int i = 0; i < DF2P_K; ++i) m = fmaxf(m, v[i]);
+  if (!(m - m == 0.0f)) {
+    p[lane] = 0.0f;
+    p[lane + 32] = 0.0f;
+    __builtin_amdgcn_wave_barrier();
+    return;
+  }
+  e[lane] = df2p_expf(v[lane] - m);
+  e[lane + 32] = df2p_expf(v[lane + 32] - m);
+  DF2P_WSYNC();
+  if (lane == 0) {
+    float s = -0.0f;
+    for (int i = 0; i < DF2P_K; ++i) s = s + e[i];
+    *s_sum = s;
+  }
+  DF2P_WSYNC();
+  const float s = *s_sum;
+  p[lane] = __fdiv_rn(e[lane], s);
+  p[lane + 32] = __fdiv_rn(e[lane + 32], s);
+  DF2P_WSYNC();
+}
+
+template <bool TP2>
+__device__ __forceinline__ void df2p_walk_body(
+    const uint32_t* __restrict__ seam_a, const uint32_t* __restrict__ seam_b_or_win,
+    const uint32_t* __restrict__ ctr, const uint32_t* __restrict__ rp,
+    const uint32_t* __restrict__ sq, const uint32_t* __restrict__ pen_bits,
+    uint32_t* __restrict__ out, uint32_t* __restrict__ rowout, int nseq, int rows_max) {
+  __shared__ uint32_t s_id[DF2P_WMAX][DF2P_K];
+  __shared__ float s_v[DF2P_WMAX][DF2P_K];
+  __shared__ float s_e[DF2P_WMAX][DF2P_K];
+  __shared__ float s_p[DF2P_WMAX][DF2P_K];
+  __shared__ uint32_t s_ck[DF2P_WMAX][2 * DF2P_K];
+  __shared__ uint32_t s_ci[DF2P_WMAX][2 * DF2P_K];
+  __shared__ float s_sum[DF2P_WMAX];
+  __shared__ float s_thr[DF2P_WMAX];
+  __shared__ uint32_t s_tok[DF2P_WMAX], s_fl[DF2P_WMAX], s_to;
+  if (threadIdx.x == 0) s_to = 0u;
+  __syncthreads();
+  const int b = blockIdx.x;
+  if (b >= nseq) return;
+  const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const uint32_t* q = sq + (size_t)b * DF2P_SQ;
+  const int w = (int)q[1];
+  const int nd = (int)q[2];
+  const float pres = __uint_as_float(q[10]);
+  if (j < w) {
+    const int row = (int)q[0] + j;
+    const uint32_t* prm = rp + (size_t)row * 8;
+    uint32_t* ids = s_id[j];
+    float* v = s_v[j];
+    float* e = s_e[j];
+    float* p = s_p[j];
+    uint32_t* ck = s_ck[j];
+    uint32_t* ci = s_ci[j];
+    const size_t srow = (size_t)prm[5];
+    const uint32_t* ha = seam_a + srow * 2 * DF2P_K;
+    if constexpr (TP2) {
+      uint32_t* hb = const_cast<uint32_t*>(seam_b_or_win) +
+                     (size_t)(ctr[0] & 1u) * (size_t)rows_max * 2 * DF2P_K + srow * 2 * DF2P_K;
+      for (int c = lane; c < DF2P_K; c += 32) {
+        ci[c] = ha[2 * c];
+        ck[c] = ha[2 * c + 1];
+        uint32_t wi = 0, wk = 0;
+        unsigned long long spins = 0;
+        while ((wi == 0u || wk == 0u) && spins < DF2P_SPIN_MAX) {
+          wi = __hip_atomic_load(&hb[2 * c], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          wk = __hip_atomic_load(&hb[2 * c + 1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+          ++spins;
+        }
+        if (wi == 0u || wk == 0u) atomicOr(&s_to, 1u);
+        ci[DF2P_K + c] = ~wi;
+        ck[DF2P_K + c] = ~wk;
+        __hip_atomic_store(&hb[2 * c], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(&hb[2 * c + 1], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      }
+    } else {
+      const uint32_t* hb = seam_b_or_win + srow * 2 * DF2P_K;
+      for (int c = lane; c < 2 * DF2P_K; c += 32) {
+        const uint32_t* h = c < DF2P_K ? ha + 2 * c : hb + 2 * (c - DF2P_K);
+        ci[c] = h[0];
+        ck[c] = h[1];
+      }
+    }
+    DF2P_WSYNC();
+    for (int c = lane; c < 2 * DF2P_K; c += 32) {
+      const uint32_t kc = df2p_key(ck[c]), ic = ci[c];
+      uint32_t rank = 0;
+      for (int d = 0; d < 2 * DF2P_K; ++d) {
+        const uint32_t kd = df2p_key(ck[d]), id = ci[d];
+        rank += (kd > kc || (kd == kc && id < ic)) ? 1u : 0u;
+      }
+      if (rank < DF2P_K) {
+        ids[rank] = ic;
+        v[rank] = __uint_as_float(ck[c]);
+      }
+    }
+    DF2P_WSYNC();
+    uint32_t fl = (prm[4] & 2u) ? DF2P_HOST : 0u;
+    {
+      const float a = v[lane], c = v[lane + 32];
+      const bool bad = !(a - a == 0.0f) || !(c - c == 0.0f);
+      fl |= df2p_wave_or(bad ? DF2P_NAN : 0u);
+    }
+    const float floor_v = v[DF2P_K - 1];
+    DF2P_WSYNC();
+    if (pres > 0.0f && fl == 0u) {
+      const uint32_t* pbits = pen_bits + (size_t)b * DF2P_PEN_WORDS;
+      for (int c = lane; c < DF2P_K; c += 32) {
+        const uint32_t id = ids[c];
+        bool seen = (id < DF2P_VOCAB) && (((pbits[id >> 5]) >> (id & 31u)) & 1u);
+        for (int d = 0; d < j && d < nd; ++d) {
+          if (q[3 + d] == id) seen = true;
+        }
+        if (seen) v[c] = v[c] - pres;
+      }
+      DF2P_WSYNC();
+    }
+    uint32_t tok = ids[0];
+    if ((prm[4] & 1u) && fl == 0u && pres > 0.0f) {
+      if (lane == 0) {
+        int best = 0;
+        float bv = v[0];
+        for (int i = 1; i < DF2P_K; ++i) {
+          if (v[i] > bv) {
+            bv = v[i];
+            best = i;
+          }
+        }
+        if (bv <= floor_v) s_fl[j] = DF2P_CEIL; else s_fl[j] = 0u;
+        s_tok[j] = ids[best];
+      }
+      DF2P_WSYNC();
+      fl |= s_fl[j];
+      tok = s_tok[j];
+    } else if (!(prm[4] & 1u) && fl == 0u) {
+      const float T = __uint_as_float(prm[0]);
+      const float top_p = __uint_as_float(prm[1]);
+      const float min_p = __uint_as_float(prm[2]);
+      const uint32_t top_k = prm[3];
+      v[lane] = __fdiv_rn(v[lane], T);
+      v[lane + 32] = __fdiv_rn(v[lane + 32], T);
+      DF2P_WSYNC();
+      const float ceiling = __fdiv_rn(floor_v, T);
+      int tail = 0;
+      if (min_p > 0.0f) {
+        if (pres > 0.0f) {
+          fl |= DF2P_HOST;
+        } else {
+          float mx = -INFINITY;
+          for (int i = 0; i < DF2P_K; ++i) mx = fmaxf(mx, v[i]);
+          tail = df2p_expf(ceiling - mx) < min_p ? 2 : (tail == 2 ? 2 : 1);
+          df2p_softmax(v, e, p, &s_sum[j], lane);
+          float pm = 0.0f;
+          for (int i = 0; i < DF2P_K; ++i) pm = fmaxf(pm, p[i]);
+          const float thr = pm * min_p;
+          if (p[lane] < thr) v[lane] = -INFINITY;
+          if (p[lane + 32] < thr) v[lane + 32] = -INFINITY;
+          DF2P_WSYNC();
+        }
+      }
+      if (fl == 0u && (prm[4] & 4u)) {
+        float thr;
+        if (top_k == 0u || top_k >= (uint32_t)DF2P_K) {
+          thr = INFINITY;
+          for (int i = 0; i < DF2P_K; ++i) thr = fminf(thr, v[i]);
+        } else if (pres > 0.0f) {
+          // Post-penalty v[0..64] is unsorted: find exact kth-largest without reordering v[]/ids[].
+          for (int c = lane; c < DF2P_K; c += 32) {
+            const float vc = v[c];
+            uint32_t rk_desc = 0;
+            for (int d = 0; d < DF2P_K; ++d)
+              rk_desc += (v[d] > vc || (v[d] == vc && d < c)) ? 1u : 0u;
+            if (rk_desc == top_k - 1u) s_thr[j] = vc;
+          }
+          DF2P_WSYNC();
+          thr = s_thr[j];
+        } else {
+          thr = v[top_k - 1];
+        }
+        tail = thr > ceiling ? 2 : (tail == 2 ? 2 : 1);
+        if (top_k != 0u && top_k < (uint32_t)DF2P_K) {
+          DF2P_WSYNC();
+          if (v[lane] < thr) v[lane] = -INFINITY;
+          if (v[lane + 32] < thr) v[lane + 32] = -INFINITY;
+          DF2P_WSYNC();
+        }
+      }
+      if (fl == 0u && top_p < 1.0f) {
+        if (tail != 2) {
+          fl |= DF2P_TAIL;
+        } else {
+          uint32_t* rk = ci;
+          for (int c = lane; c < DF2P_K; c += 32) {
+            const float vc = v[c];
+            uint32_t r = 0;
+            for (int d = 0; d < DF2P_K; ++d) r += (v[d] < vc || (v[d] == vc && d < c)) ? 1u : 0u;
+            rk[c] = r;
+          }
+          DF2P_WSYNC();
+          uint32_t* ord = ck;
+          for (int c = lane; c < DF2P_K; c += 32) ord[rk[c]] = (uint32_t)c;
+          DF2P_WSYNC();
+          const float mx = v[ord[DF2P_K - 1]];
+          e[lane] = df2p_expf(v[lane] - mx);
+          e[lane + 32] = df2p_expf(v[lane + 32] - mx);
+          DF2P_WSYNC();
+          if (lane == 0) {
+            float s = 0.0f;
+            for (int r = 0; r < DF2P_K; ++r) s += e[ord[r]];
+            for (int i = 0; i < DF2P_K; ++i) p[i] = __fdiv_rn(e[i], s);
+            const float cut = 1.0f - top_p;
+            float cum = 0.0f;
+            for (int r = 0; r < DF2P_K; ++r) {
+              const uint32_t i = ord[r];
+              cum += p[i];
+              if (r + 1 != DF2P_K && cum <= cut) v[i] = -INFINITY;
+            }
+          }
+          DF2P_WSYNC();
+        }
+      }
+      if (fl == 0u && !(fl & DF2P_TAIL)) {
+        const bool under = (v[lane] - v[lane] == 0.0f && v[lane] <= ceiling) ||
+                           (v[lane + 32] - v[lane + 32] == 0.0f && v[lane + 32] <= ceiling);
+        fl |= df2p_wave_or(under ? DF2P_CEIL : 0u);
+      }
+      if (fl == 0u) {
+        df2p_softmax(v, e, p, &s_sum[j], lane);
+        const uint64_t key = (uint64_t)prm[6] | ((uint64_t)prm[7] << 32);
+        uint32_t g = 0;
+        const float p0 = p[lane], p1 = p[lane + 32];
+        const float e0 = df2p_noise(key, ids[lane], &g);
+        uint32_t g0 = p0 > 0.0f ? g : 0u;
+        g = 0;
+        const float e1 = df2p_noise(key, ids[lane + 32], &g);
+        uint32_t g1 = p1 > 0.0f ? g : 0u;
+        fl |= df2p_wave_or((g0 | g1) ? DF2P_GUARDF : 0u);
+        e[lane] = __fdiv_rn(p0, e0);
+        e[lane + 32] = __fdiv_rn(p1, e1);
+        DF2P_WSYNC();
+        if (lane == 0) {
+          int best = 0;
+          float bs = -INFINITY;
+          for (int i = 0; i < DF2P_K; ++i) {
+            const float sc = e[i];
+            if (sc > bs) {
+              bs = sc;
+              best = i;
+            }
+          }
+          s_tok[j] = ids[best];
+        }
+        DF2P_WSYNC();
+        tok = s_tok[j];
+      }
+    }
+    if (lane == 0) {
+      s_tok[j] = tok;
+      s_fl[j] = fl;
+      rowout[(size_t)row * 4] = tok;
+      rowout[(size_t)row * 4 + 1] = fl;
+      rowout[(size_t)row * 4 + 2] = ids[0];
+      rowout[(size_t)row * 4 + 3] = 0u;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    uint32_t* o = out + (size_t)b * 16;
+    uint32_t sf = 0, n = 0;
+    for (int r = 0; r < w; ++r) {
+      sf |= s_fl[r];
+      o[3 + r] = s_tok[r];
+      ++n;
+      if (r == nd || s_tok[r] != q[3 + r]) break;
+    }
+    o[11] = o[12] = 0u;
+    for (int r = 0; r < w; ++r) o[11 + (r >> 2)] |= s_fl[r] << (8 * (r & 3));
+    for (int r = (int)n; r < DF2P_WMAX; ++r) o[3 + r] = 0u;
+    o[0] = sf | (s_to ? DF2P_TIMEOUT : 0u);
+    o[1] = n - 1u;
+    o[2] = n;
+    o[13] = o[14] = o[15] = 0u;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(32 * DF2P_WMAX) void qw4_df2_walk_w8_pen(
+    const uint32_t* __restrict__ seam_a, uint32_t* __restrict__ win,
+    const uint32_t* __restrict__ ctr, const uint32_t* __restrict__ rp,
+    const uint32_t* __restrict__ sq, const uint32_t* __restrict__ pen_bits,
+    uint32_t* __restrict__ out, uint32_t* __restrict__ rowout, int nseq, int rows_max) {
+  df2p_walk_body<true>(seam_a, win, ctr, rp, sq, pen_bits, out, rowout, nseq, rows_max);
+}
+
+extern "C" __global__ __launch_bounds__(32 * DF2P_WMAX) void qw4_df2_draw_walk_w8_pen(
+    const uint32_t* __restrict__ seam_a, const uint32_t* __restrict__ seam_b,
+    const uint32_t* __restrict__ rp, const uint32_t* __restrict__ sq,
+    const uint32_t* __restrict__ pen_bits, uint32_t* __restrict__ out,
+    uint32_t* __restrict__ rowout, int nseq) {
+  df2p_walk_body<false>(seam_a, seam_b, nullptr, rp, sq, pen_bits, out, rowout, nseq, 0);
+}
+
 
 
 

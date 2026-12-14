@@ -1035,22 +1035,23 @@ impl TreeBufs {
     const SM_RSLOT_SEQ: u64 = 2304;
     const SM_BYTES: u64 = 4096;
 
-    // Offsets inside `step_tab` (4 KiB): verify region [0..1280), commit region [1280..4096).
-    const ST_ANC: usize = 0;
-    const ST_HSRC: usize = 256;
-    const ST_TSRC: usize = 512;
-    const ST_PLE_SRC: usize = 768;
-    const ST_SLOT_IN: usize = 1024;
-    const ST_VERIFY_BYTES: usize = 1280;
+    // Offsets inside `step_tab` (8 KiB): verify region [0..1792), commit region [1792..8192).
+    // Item 2: sized for up to `TREE_MAX_B = 2` concurrent sequences (`2 * 16 = 32` verify rows).
+    const ST_ANC: usize = 0; // 32 * 2 B = 64 B
+    const ST_HSRC: usize = 256; // 2 * 4 * 4 B = 32 B
+    const ST_TSRC: usize = 512; // 32 * 4 * 4 B = 512 B
+    const ST_PLE_SRC: usize = 1024; // 32 * 4 * 4 B = 512 B
+    const ST_SLOT_IN: usize = 1536; // 2 * 4 B = 8 B
+    const ST_VERIFY_BYTES: usize = 1792;
 
-    const ST_KV_MOVES: usize = 1280; // up to 10 QSA layers * 8 moves * 8 B = 640 B
-    const ST_CONV_MOVES: usize = 2304; // up to 4 moves * 8 B = 32 B
-    const ST_PLE_COMMIT: usize = 2560; // up to 32 * 4 B = 128 B
-    const ST_PATH_ROWS: usize = 2816; // up to 16 * 4 B = 64 B
-    const ST_SLOT_OUT: usize = 3072; // 4 B
-    const ST_ACC_ROW: usize = 3328; // 4 B
-    const ST_IX_BT: usize = 3584; // 128 * 4 B = 512 B (ctx <= 2048)
-    const ST_BYTES: u64 = 4096;
+    const ST_KV_MOVES: usize = 1792; // up to 10 QSA layers * 16 moves * 8 B = 1,280 B
+    const ST_CONV_MOVES: usize = 3328; // 2 seqs * 4 moves * 8 B = 64 B (32 B stride/seq)
+    const ST_PLE_COMMIT: usize = 3584; // 2 seqs * 32 * 4 B = 256 B (128 B stride/seq)
+    const ST_PATH_ROWS: usize = 3840; // 2 seqs * 16 * 4 B = 128 B (64 B stride/seq)
+    const ST_SLOT_OUT: usize = 4096; // 2 * 4 B = 8 B
+    const ST_ACC_ROW: usize = 4352; // 2 * 4 B = 8 B
+    const ST_IX_BT: usize = 4608; // 2 seqs * 4 * 4 B = 32 B (16 B stride/seq)
+    const ST_BYTES: u64 = 8192;
 
     fn alloc(
         hip: &HipThread,
@@ -1074,13 +1075,14 @@ impl TreeBufs {
             n_gdn <= 32 && n_qsa <= 16,
             "TreeBufs: unsupported layer counts gdn={n_gdn} qsa={n_qsa}"
         );
-        let gdn_ts_stride = dm.hv * saber_engine::spec_tree::tree_record_bytes(16);
-        let qsa_ikey_stride = 16u64 * 128 * 2;
-        let qsa_ikey_pos_stride = 512u64; // 16 * 3 * 8 = 384 B, 512-aligned
+        let max_b = super::df2::TREE_MAX_B as u64;
+        let gdn_ts_stride = max_b * dm.hv * saber_engine::spec_tree::tree_record_bytes(16);
+        let qsa_ikey_stride = (max_b * 16) * 128 * 2;
+        let qsa_ikey_pos_stride = 1024u64; // 32 * 3 * 8 = 768 B, 1024-aligned
         let gdn_ts_bytes = u64::from(n_gdn) * gdn_ts_stride;
         let qsa_ikey_bytes = u64::from(n_qsa) * qsa_ikey_stride;
         let qsa_ikey_pos_bytes = u64::from(n_qsa) * qsa_ikey_pos_stride;
-        let tree_xc_bytes = 16u64 * geo_w() * 2;
+        let tree_xc_bytes = (max_b * 16) * geo_w() * 2;
 
         let gdn_ts = hip.malloc(gdn_ts_bytes)?;
         let qsa_ikey = hip.malloc(qsa_ikey_bytes)?;
@@ -1121,7 +1123,7 @@ impl TreeBufs {
                 _ => unreachable!("QSA layer without QSA MixerW"),
             })
             .collect();
-        let rslot_seq: Vec<u64> = (0..16u64).collect();
+        let rslot_seq: Vec<u64> = (0..(max_b * 16)).collect();
 
         put_u64s(Self::SM_GDN_STATE, &gdn_state_ptrs);
         put_u64s(Self::SM_GDN_TS, &gdn_ts_ptrs);
@@ -1183,79 +1185,96 @@ impl TreeBufs {
         &mut self,
         hip: &HipThread,
         stream: &saber_hip::Stream,
-        plan: &saber_engine::spec_tree::TreePlan,
+        plans: &[saber_engine::spec_tree::TreePlan],
         w: usize,
-        naccept: u32,
-        drop: u32,
-        slot_in: i32,
+        naccepts: &[u32],
+        drops: &[u32],
+        slots_in: &[i32],
     ) -> anyhow::Result<()> {
         use saber_engine::spec_tree::ConvSrc;
         use saber_engine::spec_tree_step::{chain_window, CONV_TAPS, CONV_WINDOW};
+        let n = plans.len();
+        ensure!(
+            (1..=super::df2::TREE_MAX_B).contains(&n)
+                && naccepts.len() == n
+                && drops.len() == n
+                && slots_in.len() == n,
+            "tree upload_verify: n={n}"
+        );
         let buf = self.host_verify.as_mut_slice();
         buf.fill(0);
-        let live = plan.rows();
-        let win = chain_window(naccept);
         let hist = super::exec::ple_hist() as i32;
-        let dr = drop as i32;
-        // anc[r] u16
-        for r in 0..w {
-            let aw = if r < live {
-                plan.words()[r]
-            } else {
-                1u16 | (1u16 << r)
-            };
-            let o = Self::ST_ANC + 2 * r;
-            buf[o..o + 2].copy_from_slice(&aw.to_le_bytes());
-        }
-        // hsrc[4] i32
-        for (j, &e) in [win[0], win[1], win[2], 0].iter().enumerate() {
-            let o = Self::ST_HSRC + 4 * j;
-            buf[o..o + 4].copy_from_slice(&e.to_le_bytes());
-        }
-        // tsrc[r][4] i32
-        for r in 0..w {
-            let t = if r < live {
-                let mut arr = [0i32; 4];
-                for (j, s) in plan.conv_sources(r, CONV_TAPS)[..CONV_WINDOW]
-                    .iter()
-                    .enumerate()
-                {
-                    arr[j] = match *s {
-                        ConvSrc::Tail(e) => e as i32,
-                        ConvSrc::Row(x) => CONV_WINDOW as i32 + x as i32,
-                    };
-                }
-                arr
-            } else {
-                [1, 2, CONV_WINDOW as i32, 0]
-            };
-            for (j, &v) in t.iter().enumerate() {
-                let o = Self::ST_TSRC + (r * 4 + j) * 4;
-                buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        // ple_src[r][4] i32 (dilated conv k = 9, 6, 3, 0 along ancestor path)
-        for r in 0..w {
-            let path: Vec<usize> = if r < live {
-                plan.path_rows(r)
-            } else {
-                vec![0, r]
-            };
-            let d = (path.len() - 1) as i32;
-            for j in 0..4i32 {
-                let k = 3 * (3 - j);
-                let id = if d >= k {
-                    path[(d - k) as usize] as i32
+        for s in 0..n {
+            let plan = &plans[s];
+            let live = plan.rows();
+            let win = chain_window(naccepts[s]);
+            let dr = drops[s] as i32;
+            let row_base = s * w;
+            // anc[s*w + r] u16
+            for r in 0..w {
+                let aw = if r < live {
+                    plan.words()[r]
                 } else {
-                    let idx = hist - dr - (k - d);
-                    if idx >= 0 { -1 - idx } else { -1000 }
+                    1u16 | (1u16 << r)
                 };
-                let o = Self::ST_PLE_SRC + (r * 4 + j as usize) * 4;
-                buf[o..o + 4].copy_from_slice(&id.to_le_bytes());
+                let o = Self::ST_ANC + 2 * (row_base + r);
+                buf[o..o + 2].copy_from_slice(&aw.to_le_bytes());
             }
+            // hsrc[s*4 + j] i32
+            for (j, &e) in [win[0], win[1], win[2], 0].iter().enumerate() {
+                let o = Self::ST_HSRC + (s * 4 + j) * 4;
+                buf[o..o + 4].copy_from_slice(&e.to_le_bytes());
+            }
+            // tsrc[(s*w + r)*4 + j] i32
+            for r in 0..w {
+                let t = if r < live {
+                    let mut arr = [0i32; 4];
+                    for (j, src) in plan.conv_sources(r, CONV_TAPS)[..CONV_WINDOW]
+                        .iter()
+                        .enumerate()
+                    {
+                        arr[j] = match *src {
+                            ConvSrc::Tail(e) => e as i32,
+                            ConvSrc::Row(x) => CONV_WINDOW as i32 + x as i32,
+                        };
+                    }
+                    arr
+                } else {
+                    [1, 2, CONV_WINDOW as i32, 0]
+                };
+                for (j, &v) in t.iter().enumerate() {
+                    let o = Self::ST_TSRC + ((row_base + r) * 4 + j) * 4;
+                    buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            // ple_src[(s*w + r)*4 + j] i32 (global row id for id >= 0; slot-offset `-1 - (s*hist + idx)` for history)
+            for r in 0..w {
+                let path: Vec<usize> = if r < live {
+                    plan.path_rows(r)
+                } else {
+                    vec![0, r]
+                };
+                let d = (path.len() - 1) as i32;
+                for j in 0..4i32 {
+                    let k = 3 * (3 - j);
+                    let id = if d >= k {
+                        (row_base + path[(d - k) as usize]) as i32
+                    } else {
+                        let idx = hist - dr - (k - d);
+                        if idx >= 0 {
+                            -1 - (s as i32 * hist + idx)
+                        } else {
+                            -1000
+                        }
+                    };
+                    let o = Self::ST_PLE_SRC + ((row_base + r) * 4 + j as usize) * 4;
+                    buf[o..o + 4].copy_from_slice(&id.to_le_bytes());
+                }
+            }
+            // slot_in[s] i32
+            let so = Self::ST_SLOT_IN + s * 4;
+            buf[so..so + 4].copy_from_slice(&slots_in[s].to_le_bytes());
         }
-        // slot_in[1] i32
-        buf[Self::ST_SLOT_IN..Self::ST_SLOT_IN + 4].copy_from_slice(&slot_in.to_le_bytes());
         hip.memcpy_h2d_at(
             &self.step_tab,
             0,
@@ -1268,65 +1287,83 @@ impl TreeBufs {
     }
 }
 
-/// QW4-W4: sequence 0's GDN recurrent state slot index for committed `naccept` (`1..=pool_w`).
+/// QW4-W4 + Item 2: sequence `slot`'s GDN recurrent state slot index for committed `naccept` (`1..=pool_w`).
 #[inline]
-fn gdn_slot_idx(pools: &Pools, naccept: u32) -> i32 {
+fn gdn_slot_idx(pools: &Pools, slot: usize, naccept: u32) -> i32 {
+    let gk = pools.idx_law().map_or(pools.pool_w as i32, |(_, g)| g as i32);
+    let q = slot as i32 * gk;
     let t = naccept.saturating_sub(1);
     if pools.tail {
-        if t == pools.rows {
-            1
+        if t >= pools.rows {
+            1 + q
         } else {
-            2 + t as i32
+            2 + q + t as i32
         }
     } else {
-        1 + t as i32
+        1 + q + t as i32
     }
 }
 
-/// QW4-W4: eager canonical state commit for a b1 tree verify step on `rk.dev.stream`.
-/// Runs asynchronously IN PARALLEL with DFlash2 append + draft on `c.st` (~70 us total, 0 ms
-/// visible latency) and leaves KV, GDN conv, GDN state, PLE conv history, and QSA indexer ring +
-/// compressed keys in 100% canonical chain state (`drop = 0`, `naccept = depth + 1`).
+/// QW4-W4 + Item 2: eager canonical state commit for a `b=1` or `b=2` tree verify step on
+/// `rk.dev.stream`. Runs asynchronously IN PARALLEL with DFlash2 append + draft on `c.st` and
+/// leaves KV, GDN conv, GDN state, PLE conv history, and QSA indexer ring + compressed keys in
+/// 100% canonical chain state (`drop = 0`, `naccept = depth + 1`) for every slot `0..n`.
 #[allow(clippy::too_many_arguments)]
 fn tree_commit_gpu(
     rk: &mut Rank<'_, '_>,
     em: &mut Emitter<'_>,
     f: &FnFlags,
-    pos0: u32,
-    path_rows: &[usize],
-    old_drop: u32,
+    pos0: &[u32],
+    path_rows: &[Vec<usize>],
+    old_drops: &[u32],
     old_dp: usize,
+    w: usize,
 ) -> anyhow::Result<()> {
     use super::kern::Arg;
     use saber_model::qwen4_exp::layer_graph::Group;
-    let n_acc = path_rows.len();
-    let depth = n_acc.saturating_sub(1);
-    let new_naccept = n_acc as u32;
-    let slot_out = gdn_slot_idx(&rk.pools, new_naccept);
-    let acc_row = *path_rows.last().unwrap_or(&0) as i32;
-    let kv_v_moves: Vec<(usize, usize)> = path_rows
-        .iter()
-        .enumerate()
-        .filter(|&(d, &r)| d != r)
-        .map(|(d, &r)| (r, d))
-        .collect();
-    let mut conv_moves: Vec<[i32; 2]> = Vec::new();
-    for k in depth.saturating_sub(2)..=depth {
-        if path_rows[k] != k {
-            conv_moves.push([2 + path_rows[k] as i32, 2 + k as i32]);
-        }
-    }
+    let n = path_rows.len();
+    ensure!(
+        (1..=super::df2::TREE_MAX_B).contains(&n) && pos0.len() == n && old_drops.len() == n,
+        "tree_commit_gpu: n={n}"
+    );
     let hist = super::exec::ple_hist() as i32;
-    let dr = old_drop as i32;
-    let mut ple_commit = vec![0i32; hist as usize];
-    for ro in 0..hist {
-        ple_commit[ro as usize] = if ro >= hist - n_acc as i32 {
-            path_rows[(ro - (hist - n_acc as i32)) as usize] as i32
-        } else {
-            let k = hist - n_acc as i32 - ro;
-            let src = hist - dr - k;
-            if src >= 0 { -1 - src } else { -1000 }
-        };
+    let mut slot_out = Vec::with_capacity(n);
+    let mut acc_row = Vec::with_capacity(n);
+    // Combined per-seq KV virtual moves `(seq_idx, from_local_r, to_local_d)` across all `n` slots.
+    let mut kv_v_moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut conv_moves_per_seq: Vec<Vec<[i32; 2]>> = Vec::with_capacity(n);
+    let mut ple_commits: Vec<Vec<i32>> = Vec::with_capacity(n);
+    for s in 0..n {
+        let pr = &path_rows[s];
+        let n_acc = pr.len();
+        let depth = n_acc.saturating_sub(1);
+        slot_out.push(gdn_slot_idx(&rk.pools, s, n_acc as u32));
+        acc_row.push(*pr.last().unwrap_or(&0) as i32);
+        for (d, &r) in pr.iter().enumerate() {
+            if d != r {
+                kv_v_moves.push((s, r, d));
+            }
+        }
+        let mut cm = Vec::new();
+        for k in depth.saturating_sub(2)..=depth {
+            if pr[k] != k {
+                cm.push([2 + pr[k] as i32, 2 + k as i32]);
+            }
+        }
+        conv_moves_per_seq.push(cm);
+        let dr = old_drops[s] as i32;
+        let row_base = s * w;
+        let mut pc = vec![0i32; hist as usize];
+        for ro in 0..hist {
+            pc[ro as usize] = if ro >= hist - n_acc as i32 {
+                (row_base + pr[(ro - (hist - n_acc as i32)) as usize]) as i32
+            } else {
+                let k = hist - n_acc as i32 - ro;
+                let src = hist - dr - k;
+                if src >= 0 { -1 - src } else { -1000 }
+            };
+        }
+        ple_commits.push(pc);
     }
 
     let (n_gdn, n_qsa, sm_base, st_base, tree_xc_addr) = {
@@ -1334,16 +1371,16 @@ fn tree_commit_gpu(
         let base_off = TreeBufs::ST_VERIFY_BYTES;
         let cbuf = tb.host_commit.as_mut_slice();
         cbuf.fill(0);
-        // 1. Per-QSA-layer KV moves `[n_qsa][n_moves][2]` i32
+        // 1. Per-QSA-layer KV moves `[n_qsa][kv_v_moves.len()][2]` i32 (concatenated across slots)
         if !kv_v_moves.is_empty() {
             if let Some(kvt) = rk.pools.kvt.as_ref() {
                 let k = kvt.borrow();
                 let tabs = k.tables();
                 let t0 = tabs[0];
                 for ql in 0..tb.n_qsa {
-                    for (m, &(fr, to)) in kv_v_moves.iter().enumerate() {
-                        let fs = t0.append_slot(ql, 0, pos0 + fr as u32) as i32;
-                        let ts = t0.append_slot(ql, 0, pos0 + to as u32) as i32;
+                    for (m, &(s, fr, to)) in kv_v_moves.iter().enumerate() {
+                        let fs = t0.append_slot(ql, s as u32, pos0[s] + fr as u32) as i32;
+                        let ts = t0.append_slot(ql, s as u32, pos0[s] + to as u32) as i32;
                         let o = (TreeBufs::ST_KV_MOVES - base_off)
                             + ((ql as usize * kv_v_moves.len() + m) * 2) * 4;
                         cbuf[o..o + 4].copy_from_slice(&fs.to_le_bytes());
@@ -1351,10 +1388,12 @@ fn tree_commit_gpu(
                     }
                 }
             } else {
+                let nbs = rk.pools.nbs;
                 for ql in 0..tb.n_qsa {
-                    for (m, &(fr, to)) in kv_v_moves.iter().enumerate() {
-                        let fs = (pos0 + fr as u32) as i32;
-                        let ts = (pos0 + to as u32) as i32;
+                    for (m, &(s, fr, to)) in kv_v_moves.iter().enumerate() {
+                        let slot_base = s as u32 * nbs * 16;
+                        let fs = (slot_base + pos0[s] + fr as u32) as i32;
+                        let ts = (slot_base + pos0[s] + to as u32) as i32;
                         let o = (TreeBufs::ST_KV_MOVES - base_off)
                             + ((ql as usize * kv_v_moves.len() + m) * 2) * 4;
                         cbuf[o..o + 4].copy_from_slice(&fs.to_le_bytes());
@@ -1363,48 +1402,54 @@ fn tree_commit_gpu(
                 }
             }
         }
-        // 2. Conv moves
-        for (m, &[s, d]) in conv_moves.iter().enumerate() {
-            let o = (TreeBufs::ST_CONV_MOVES - base_off) + m * 8;
-            cbuf[o..o + 4].copy_from_slice(&s.to_le_bytes());
-            cbuf[o + 4..o + 8].copy_from_slice(&d.to_le_bytes());
-        }
-        // 3. PLE commit sources
-        for (ro, &id) in ple_commit.iter().enumerate() {
-            let o = (TreeBufs::ST_PLE_COMMIT - base_off) + ro * 4;
-            cbuf[o..o + 4].copy_from_slice(&id.to_le_bytes());
-        }
-        // 4. Accepted path rows
-        for (j, &r) in path_rows.iter().enumerate() {
-            let o = (TreeBufs::ST_PATH_ROWS - base_off) + j * 4;
-            cbuf[o..o + 4].copy_from_slice(&(r as i32).to_le_bytes());
-        }
-        // 5. slot_out & acc_row
-        let so_o = TreeBufs::ST_SLOT_OUT - base_off;
-        cbuf[so_o..so_o + 4].copy_from_slice(&slot_out.to_le_bytes());
-        let ar_o = TreeBufs::ST_ACC_ROW - base_off;
-        cbuf[ar_o..ar_o + 4].copy_from_slice(&acc_row.to_le_bytes());
-        // 6. QSA indexer block table window `[4]` i32 starting at `pos0 >> 4` (covers any ctx up to 1M)
-        let ix_o = TreeBufs::ST_IX_BT - base_off;
-        let p0_page = (pos0 >> 4) as usize;
-        if let Some(kvt) = rk.pools.kvt.as_ref() {
-            let k = kvt.borrow();
-            if let Some(ix) = k.ix.as_ref() {
-                let row = ix.row(0);
-                for j in 0..4usize {
-                    let pg = row.get(p0_page + j).copied().unwrap_or((p0_page + j) as i32);
-                    cbuf[ix_o + j * 4..ix_o + j * 4 + 4].copy_from_slice(&pg.to_le_bytes());
+        // 2..6 per sequence `s`
+        for s in 0..n {
+            // 2. Conv moves (32 B stride per seq)
+            for (m, &[src, dst]) in conv_moves_per_seq[s].iter().enumerate() {
+                let o = (TreeBufs::ST_CONV_MOVES - base_off) + s * 32 + m * 8;
+                cbuf[o..o + 4].copy_from_slice(&src.to_le_bytes());
+                cbuf[o + 4..o + 8].copy_from_slice(&dst.to_le_bytes());
+            }
+            // 3. PLE commit sources (128 B stride per seq)
+            for (ro, &id) in ple_commits[s].iter().enumerate() {
+                let o = (TreeBufs::ST_PLE_COMMIT - base_off) + s * 128 + ro * 4;
+                cbuf[o..o + 4].copy_from_slice(&id.to_le_bytes());
+            }
+            // 4. Accepted path rows (global row `s*w + local_r`, 64 B stride per seq)
+            let row_base = s * w;
+            for (j, &r) in path_rows[s].iter().enumerate() {
+                let o = (TreeBufs::ST_PATH_ROWS - base_off) + s * 64 + j * 4;
+                cbuf[o..o + 4].copy_from_slice(&((row_base + r) as i32).to_le_bytes());
+            }
+            // 5. slot_out[s] & acc_row[s]
+            let so_o = (TreeBufs::ST_SLOT_OUT - base_off) + s * 4;
+            cbuf[so_o..so_o + 4].copy_from_slice(&slot_out[s].to_le_bytes());
+            let ar_o = (TreeBufs::ST_ACC_ROW - base_off) + s * 4;
+            cbuf[ar_o..ar_o + 4].copy_from_slice(&acc_row[s].to_le_bytes());
+            // 6. QSA indexer block table window `[4]` i32 (16 B stride per seq)
+            let ix_o = (TreeBufs::ST_IX_BT - base_off) + s * 16;
+            let p0_page = (pos0[s] >> 4) as usize;
+            if let Some(kvt) = rk.pools.kvt.as_ref() {
+                let k = kvt.borrow();
+                if let Some(ix) = k.ix.as_ref() {
+                    let row = ix.row(s as u32);
+                    for j in 0..4usize {
+                        let pg = row.get(p0_page + j).copied().unwrap_or((p0_page + j) as i32);
+                        cbuf[ix_o + j * 4..ix_o + j * 4 + 4].copy_from_slice(&pg.to_le_bytes());
+                    }
+                } else {
+                    let base_pg = s as i32 * rk.pools.nbs as i32;
+                    for j in 0..4usize {
+                        cbuf[ix_o + j * 4..ix_o + j * 4 + 4]
+                            .copy_from_slice(&(base_pg + (p0_page + j) as i32).to_le_bytes());
+                    }
                 }
             } else {
+                let base_pg = s as i32 * rk.pools.nbs as i32;
                 for j in 0..4usize {
                     cbuf[ix_o + j * 4..ix_o + j * 4 + 4]
-                        .copy_from_slice(&((p0_page + j) as i32).to_le_bytes());
+                        .copy_from_slice(&(base_pg + (p0_page + j) as i32).to_le_bytes());
                 }
-            }
-        } else {
-            for j in 0..4usize {
-                cbuf[ix_o + j * 4..ix_o + j * 4 + 4]
-                    .copy_from_slice(&((p0_page + j) as i32).to_le_bytes());
             }
         }
         rk.hip.memcpy_h2d_at(
@@ -1427,7 +1472,7 @@ fn tree_commit_gpu(
     let dm = em.dims;
     let prev_layer = em.layer;
     em.layer = -1;
-    // 1. KV + inline INT8 scale compaction
+    // 1. KV + inline INT8 scale compaction (1 launch across all slots)
     if !kv_v_moves.is_empty() {
         let dt = f.kv_dtype();
         let head_stride = super::kvwire::page_bytes(dt);
@@ -1455,30 +1500,34 @@ fn tree_commit_gpu(
             Group::Core,
         )?;
     }
-    // 2. GDN conv cache compaction
-    if !conv_moves.is_empty() {
-        em.run(
-            "p27_tree_conv_commit",
-            [u64::from(n_gdn), dm.conv.div_ceil(256), 1],
-            256,
-            vec![
-                Arg::P(sm_base + TreeBufs::SM_GDN_CONV),
-                Arg::P(st_base + TreeBufs::ST_CONV_MOVES as u64),
-                Arg::I(conv_moves.len() as i32),
-                Arg::L((em.conv_slot * dm.conv) as i64),
-                Arg::L(em.conv_l as i64),
-                Arg::L(1),
-                Arg::I(dm.conv as i32),
-            ],
-            Group::Core,
-        )?;
+    // 2. GDN conv cache compaction (per seq with moves, respecting FN96 SeqMajor `ck` stride)
+    let ck = rk.pools.idx_law().map_or(1u64, |(c, _)| u64::from(c));
+    for s in 0..n {
+        if !conv_moves_per_seq[s].is_empty() {
+            let conv_slot_idx = 1 + (s as u64) * ck;
+            em.run(
+                "p27_tree_conv_commit",
+                [u64::from(n_gdn), dm.conv.div_ceil(256), 1],
+                256,
+                vec![
+                    Arg::P(sm_base + TreeBufs::SM_GDN_CONV),
+                    Arg::P(st_base + TreeBufs::ST_CONV_MOVES as u64 + (s as u64) * 32),
+                    Arg::I(conv_moves_per_seq[s].len() as i32),
+                    Arg::L((conv_slot_idx * em.conv_slot * dm.conv) as i64),
+                    Arg::L(em.conv_l as i64),
+                    Arg::L(1),
+                    Arg::I(dm.conv as i32),
+                ],
+                Group::Core,
+            )?;
+        }
     }
-    // 3. Multi-layer GDN tree16 state advance (all 30 layers in 1 launch)
+    // 3. Multi-layer GDN tree16 state advance (all 30 layers x n seqs in 1 launch)
     let ts_head = saber_engine::spec_tree::tree_record_bytes(16) / 4;
     let ts_seq = dm.hv * ts_head;
     em.run(
         "qw4_gdn_tree16_advance_layers_f16s_k128_v128",
-        [u64::from(n_gdn), dm.hv, 1],
+        [u64::from(n_gdn), dm.hv, n as u64],
         256,
         vec![
             Arg::P(sm_base + TreeBufs::SM_GDN_STATE),
@@ -1493,45 +1542,49 @@ fn tree_commit_gpu(
         ],
         Group::Core,
     )?;
-    // 4. Layer-1 PLE conv history compaction (`ple[old_dp]` -> `ple[1 - old_dp]`, canonical drop=0)
-    em.run(
-        "qw4_ple_conv_tree_commit_h2048",
-        [super::exec::ple_hist(), geo_w() / 2048, 1],
-        256,
-        vec![
-            Arg::P(tree_xc_addr),
-            Arg::P(rk.pools.ple[old_dp]),
-            Arg::P(rk.pools.ple[1 - old_dp]),
-            Arg::P(st_base + TreeBufs::ST_PLE_COMMIT as u64),
-            Arg::I(0),
-            Arg::I(hist),
-        ],
-        Group::Ple,
-    )?;
-    // 5. QSA indexer ring + compressed-key update along accepted path
-    em.run(
-        "qw4_tree_qsa_commit",
-        [u64::from(n_qsa), 1, 1],
-        32,
-        vec![
-            Arg::P(sm_base + TreeBufs::SM_QSA_TIKEY),
-            Arg::P(sm_base + TreeBufs::SM_QSA_RING),
-            Arg::P(sm_base + TreeBufs::SM_QSA_RINGP),
-            Arg::P(sm_base + TreeBufs::SM_QSA_COMP),
-            Arg::P(sm_base + TreeBufs::SM_QSA_KW),
-            Arg::P(rk.dev.cs.addr().as_u64()),
-            Arg::P(st_base + TreeBufs::ST_IX_BT as u64),
-            Arg::I(0),
-            Arg::I(0),
-            Arg::I(super::exec::ring() as i32),
-            Arg::L(i64::from(pos0)),
-            Arg::P(st_base + TreeBufs::ST_PATH_ROWS as u64),
-            Arg::I(n_acc as i32),
-            Arg::I(11),
-            Arg::I(10),
-        ],
-        Group::Core,
-    )?;
+    // 4. Layer-1 PLE conv history compaction (`ple[old_dp]` -> `ple[1 - old_dp]`, per seq)
+    for s in 0..n {
+        em.run(
+            "qw4_ple_conv_tree_commit_h2048",
+            [super::exec::ple_hist(), geo_w() / 2048, 1],
+            256,
+            vec![
+                Arg::P(tree_xc_addr),
+                Arg::P(rk.pools.ple[old_dp]),
+                Arg::P(rk.pools.ple[1 - old_dp]),
+                Arg::P(st_base + TreeBufs::ST_PLE_COMMIT as u64 + (s as u64) * 128),
+                Arg::I(s as i32),
+                Arg::I(hist),
+            ],
+            Group::Ple,
+        )?;
+    }
+    // 5. QSA indexer ring + compressed-key update along accepted path (per seq)
+    for s in 0..n {
+        em.run(
+            "qw4_tree_qsa_commit",
+            [u64::from(n_qsa), 1, 1],
+            32,
+            vec![
+                Arg::P(sm_base + TreeBufs::SM_QSA_TIKEY),
+                Arg::P(sm_base + TreeBufs::SM_QSA_RING),
+                Arg::P(sm_base + TreeBufs::SM_QSA_RINGP),
+                Arg::P(sm_base + TreeBufs::SM_QSA_COMP),
+                Arg::P(sm_base + TreeBufs::SM_QSA_KW),
+                Arg::P(rk.dev.cs.addr().as_u64()),
+                Arg::P(st_base + TreeBufs::ST_IX_BT as u64 + (s as u64) * 16),
+                Arg::I(0),
+                Arg::I(s as i32),
+                Arg::I(super::exec::ring() as i32),
+                Arg::L(i64::from(pos0[s])),
+                Arg::P(st_base + TreeBufs::ST_PATH_ROWS as u64 + (s as u64) * 64),
+                Arg::I(path_rows[s].len() as i32),
+                Arg::I(11),
+                Arg::I(10),
+            ],
+            Group::Core,
+        )?;
+    }
     rk.dev.exec(&rk.table, em)?;
     em.layer = prev_layer;
     Ok(())
@@ -4661,7 +4714,7 @@ fn run_rank(
     } else {
         None
     };
-    let bar = hip.malloc(256)?;
+    let bar = hip.malloc(512)?;
     hip.memset(&bar, 0, &dev.stream)?;
     // FN30: the fused MoE train's sync region, zeroed ONCE (outside the arena and its poison; the
     // ledger class `fn.moe.sync`)
@@ -5213,6 +5266,26 @@ fn run_rank(
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
         d.adaptive_tree = f.spec_tree_adaptive();
+        if !f.no_fn_capture {
+            if let Ok(dlaw) = verify::MtpLaw::df2(f) {
+                let mut pairs = Vec::new();
+                for n in 1..=super::df2::MB as usize {
+                    let b = bucket_for(n);
+                    let w = dlaw.table_width(b);
+                    if w >= 2 {
+                        pairs.push((n, (w - 1) as usize));
+                    }
+                }
+                let tpc = Instant::now();
+                let (na, nb) = d.precapture(&pairs)?;
+                if rank == 0 {
+                    println!(
+                        "fndf2 rank0: pre-captured {na} append + {nb} batched round graphs in {:.1} ms",
+                        tpc.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
+        }
         rk.df2 = Some(d);
     } else if super::df2spec::drafter(f) && rank == 0 {
         let pack_df2 = f.fn_draft_pack.as_deref().context("--fn-draft-pack")?;
@@ -5228,6 +5301,26 @@ fn run_rank(
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
         d.adaptive_tree = f.spec_tree_adaptive();
+        if !f.no_fn_capture {
+            if let Ok(dlaw) = verify::MtpLaw::df2(f) {
+                let mut pairs = Vec::new();
+                for n in 1..=super::df2::MB as usize {
+                    let b = bucket_for(n);
+                    let w = dlaw.table_width(b);
+                    if w >= 2 {
+                        pairs.push((n, (w - 1) as usize));
+                    }
+                }
+                let tpc = Instant::now();
+                let (na, nb) = d.precapture(&pairs)?;
+                if rank == 0 {
+                    println!(
+                        "fndf2 rank0: pre-captured {na} append + {nb} batched round graphs in {:.1} ms",
+                        tpc.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
+        }
         rk.df2 = Some(d);
     }
     if f.spec_tree_rows() > 0 {
@@ -7131,7 +7224,9 @@ fn elastic_boot(
     }
     let need = k.tier.hot_floor().max(k.tier.hot_want());
     let n = Elastic::boot_lent(&geom, need);
-    let ctl = Elastic::new(geom, n);
+    // Item 5: 256-tick calm window (~2.5-6.5s), 4-segment deadband, 32-tick post-lend cooldown
+    // (eliminates bursty 1-lend-per-step churn between c=4/c=8 waves while keeping reclaim immediate).
+    let ctl = Elastic::with_hysteresis(geom, n, 256, 4, 32);
     let evicted = k
         .tier
         .shrink_hot(geom.cap(n))
@@ -7235,14 +7330,14 @@ fn elastic_boot(
 /// their RAM shadows, the KV's cap grows. A lend: the KV gives up its top segment (out-of-window
 /// blocks evicted with no copy), the alias check, the tier takes the slots EMPTY (the insert law
 /// fills them after a tier end's fence). Both moves rebuild the expert tables.
-fn elastic_tick(rk: &mut Rank<'_, '_>, admit: Option<(u32, u32)>) -> anyhow::Result<()> {
+fn elastic_tick(rk: &mut Rank<'_, '_>, admit: &[(u32, u32)]) -> anyhow::Result<()> {
     use saber_mem::elastic::Move;
     let (Some(el), Some(kc)) = (rk.elastic.as_mut(), rk.pools.kvt.as_ref()) else {
         return Ok(());
     };
     let (m, need) = {
         let mut k = kc.borrow_mut();
-        if let Some((s, pend)) = admit {
+        for &(s, pend) in admit {
             if !k.tier.is_live(s) {
                 let t = k.geom.first_tokens(pend);
                 k.tier
@@ -7252,8 +7347,12 @@ fn elastic_tick(rk: &mut Rank<'_, '_>, admit: Option<(u32, u32)>) -> anyhow::Res
         }
         let need = el.ctl.need(k.tier.hot_floor(), k.tier.hot_want());
         let (lent, segs, geom) = (el.ctl.lent, el.ctl.geom.segs, el.ctl.geom);
+        // Item 5: skip lending KV pages to the expert tier when 100% of experts are already in
+        // VRAM (`all_vram()`), since lent slots sit empty and only force immediate reclaims on the
+        // next concurrency wave.
+        let all_vram = rk.tier.tier.all_vram();
         let m = el.ctl.tick(need, || {
-            lent < segs && k.tier.can_shrink_hot(geom.cap(lent + 1))
+            !all_vram && lent < segs && k.tier.can_shrink_hot(geom.cap(lent + 1))
         });
         (m, need)
     };
@@ -9731,7 +9830,7 @@ fn prefill_with(
         let l_stage = lap(&mut lt_run);
         // FN51f-b: the elastic law before the chunk's step law (a long request's borrow lands
         // here, before its first chunk: the gather fills the reclaimed slots)
-        elastic_tick(rk, Some((lv.slot, lv.len + a + m)))?;
+        elastic_tick(rk, &[(lv.slot, lv.len + a + m)])?;
         let l_tick = lap(&mut lt_run);
         // FN130: the chunk's exact opens against the cap the tick left (the demand law)
         elastic_demand(
@@ -12071,10 +12170,21 @@ fn lazy_precapture(
     let (free0, _) = rk.hip.mem_info()?;
     let rss0 = rss_mib();
     let law = f.mtp_law()?;
+    let df2_law = if super::df2spec::drafter(f) {
+        verify::MtpLaw::df2(f).ok()
+    } else {
+        None
+    };
     let ple = (rk.ple_ov.is_some() && !(rk.ple_resident && rk.mtp.is_none()))
         .then_some(super::plan::PLE_LAYER);
     let plans: Vec<Vec<(u32, u32)>> = if gr.one.is_some() {
-        vec![one_segs(ple)]
+        let mut p = vec![one_segs(ple)];
+        // Item 5: when `rk.ple_ov` is active under DFlash2 (`ple == None`), `next_ok` early steps
+        // (`b >= 3`) still cut at `PLE_LAYER` (`at_l1 == true`), so pre-capture both segmentations.
+        if rk.ple_ov.is_some() && ple.is_none() {
+            p.push(one_segs(Some(super::plan::PLE_LAYER)));
+        }
+        p
     } else {
         super::plan::lazy_cover(q, ple)
             .into_iter()
@@ -12085,7 +12195,7 @@ fn lazy_precapture(
             .collect()
     };
     let per_form = if gr.one.is_some() {
-        plans[0].len()
+        plans.iter().map(Vec::len).sum()
     } else {
         super::plan::lazy_reachable(q, ple).len() + 1
     };
@@ -12124,13 +12234,33 @@ fn lazy_precapture(
                 let mut forms: Vec<(u32, u32)> = Vec::new();
                 if tree_rows >= 2 {
                     forms.push((1, tree_rows));
+                    if super::df2::tree_b2_enabled()
+                        && !(fallback_first_band && bi > 0)
+                        && active_buckets().contains(&2)
+                    {
+                        forms.push((2, tree_rows));
+                    }
                 }
                 forms.push((1, 1));
                 for &b in active_buckets() {
                     if fallback_first_band && bi > 0 && b > 1 {
                         continue;
                     }
-                    let ws = law.as_ref().map_or(vec![1], |l| l.widths_at(b));
+                    let mut ws = if let Some(dl) = df2_law.as_ref() {
+                        let mut v = dl.widths_at(b);
+                        if let Some(l) = law.as_ref() {
+                            for w in l.widths_at(b) {
+                                if !v.contains(&w) {
+                                    v.push(w);
+                                }
+                            }
+                        }
+                        v
+                    } else {
+                        law.as_ref().map_or(vec![1], |l| l.widths_at(b))
+                    };
+                    ws.sort_unstable();
+                    ws.dedup();
                     for w in ws {
                         let w = w.max(1);
                         if !forms.contains(&(b, w)) {
@@ -12139,7 +12269,7 @@ fn lazy_precapture(
                     }
                 }
                 for (bucket, w) in forms {
-                    let is_tree = bucket == 1 && tree_rows >= 2 && w == tree_rows;
+                    let is_tree = (bucket == 1 || bucket == 2) && tree_rows >= 2 && w == tree_rows;
                     if !is_tree && w > rk.pools.pool_w {
                         continue;
                     }
@@ -12305,7 +12435,11 @@ fn lazy_precapture_recorded(
                 .min(rk.max_ctx.saturating_sub(w + 1))
         };
         let pos = vec![p; bucket as usize];
-        if w > rk.pools.pool_w
+        let is_tree = (bucket == 1 || bucket == 2)
+            && rk.tree.is_some()
+            && w > rk.pools.pool_w
+            && w <= saber_engine::spec_tree::TREE_MAX_ROWS;
+        if (!is_tree && w > rk.pools.pool_w)
             || !active_buckets().contains(&bucket)
             || saber_kernels::fn19::short_rows(&pos, w) != short
         {
@@ -12317,7 +12451,10 @@ fn lazy_precapture_recorded(
         let dr = vec![0u32; bucket as usize];
         let (mut tb, mut offs) = band_tables(rk, &pos, w, &na, &dr, rk.pools.pool_w, 0, band);
         kv_extend_at(rk, &mut tb, &mut offs, &pos, w, 0, band.1, false)?;
-        let cc = step_consts(rk, &offs, bucket, w, band, &pos);
+        let mut cc = step_consts(rk, &offs, bucket, w, band, &pos);
+        if is_tree {
+            cc.tree = rk.tree.as_ref().map(|t| t.exec_bindings(w));
+        }
         if (bucket, w, dp, cc.qsa_short, cc.max_ctx) != key {
             unmatched += 1;
             continue;
@@ -12843,6 +12980,134 @@ fn kv_consts(
     if let Some((off, ref b)) = ix_b {
         dst_s[cur..cur + b.len()].copy_from_slice(b);
         segs.push((off, cur as u64, b.len() as u64));
+    }
+    let jobs: Vec<saber_hip::Job<'_>> = segs
+        .iter()
+        .map(|&(dev_offset, host_offset, bytes)| saber_hip::Job::MemcpyPinned {
+            dev: &rk.dev.consts,
+            dev_offset,
+            host: &pin,
+            host_offset,
+            bytes,
+            kind: saber_hip::MemcpyKind::HostToDevice,
+            stream: &rk.dev.stream,
+        })
+        .collect();
+    let res = rk.hip.run_batch(&jobs);
+    rk.pf_const_pin = Some(pin);
+    res?;
+    Ok(cc)
+}
+
+/// Item 1 (Batched Ragged Prefill): upload constant tables & tiered KV append slots for `K`
+/// dense-band prefill sequences `(slot, p0, len, has_init)` packed into one forward pass.
+fn kv_consts_batch(
+    rk: &mut Rank<'_, '_>,
+    slots: &[u32],
+    p0s: &[u32],
+    lens: &[u32],
+    has_init: &[bool],
+) -> anyhow::Result<ChunkConsts> {
+    let k_n = slots.len();
+    let m: u32 = lens.iter().sum();
+    let gdn_chunks: u32 = lens.iter().map(|&l| l.div_ceil(64)).sum();
+    let max_qlen: u32 = lens.iter().copied().max().unwrap_or(0);
+    let max_ctx: u32 = p0s
+        .iter()
+        .zip(lens.iter())
+        .map(|(&p0, &l)| p0 + l)
+        .max()
+        .unwrap_or(0);
+    let bt_nb = max_ctx.div_ceil(16) + 1;
+    let tiered = rk.pools.kvt.is_some();
+    let flat_nb = if tiered { rk.pools.nbs } else { rk.pools.nbs };
+    let (base_b, offs) = super::exec::ChunkConsts::host_prefill_batch(
+        slots,
+        p0s,
+        lens,
+        has_init,
+        flat_nb,
+        bt_nb,
+        rk.pools.rows,
+        rk.pools.idx_law(),
+        rk.pools.tail,
+    );
+    let base = rk.dev.consts.addr().as_u64();
+    // Under tiered KV, `kv_bt` is `self.kv_table + tl * self.kv_ls` with row stride `rk.pools.nbs`
+    // (`cc.kv_row0 = 0`), while `cc.bt` (indexer) has row stride `bt_nb`. Under flat pools, `kv_bt`
+    // IS `cc.bt`, so its row stride is `bt_nb`.
+    let attn_nb = if tiered { rk.pools.nbs } else { bt_nb };
+    let mut cc = super::exec::ChunkConsts::at_prefill_batch(
+        base,
+        &offs,
+        m,
+        k_n as u32,
+        gdn_chunks,
+        max_qlen,
+        max_ctx,
+        attn_nb,
+        bt_nb,
+        rk.dev.cs.addr().as_u64(),
+    );
+    let (ks_b, ix_patches): (Option<Vec<u8>>, Vec<(u64, Vec<u8>)>) =
+        if let Some(k) = rk.pools.kvt.as_ref() {
+            let mut k = k.borrow_mut();
+            let seqs: Vec<(u32, u32, u32)> = (0..k_n)
+                .map(|i| (slots[i], p0s[i], p0s[i] + lens[i]))
+                .collect();
+            k.begin(rk.hip, &rk.dev.stream, &seqs, true)?;
+            let mut rows: Vec<(u32, u32)> = Vec::with_capacity(m as usize);
+            for i in 0..k_n {
+                for r in 0..lens[i] {
+                    rows.push((slots[i], p0s[i] + r));
+                }
+            }
+            let (ks, _) = super::kvwire::step_tables_of(&k.tables(), &rows, false);
+            ensure!(
+                KV_PREFILL_OFF + ks.len() as u64 <= rk.dev.consts.len(),
+                "batched prefill per-layer slots past constants"
+            );
+            let mut patches = Vec::new();
+            if let Some(ix) = k.ix.as_ref() {
+                let bt_off = cc.bt - base;
+                for &sl in slots {
+                    let row: Vec<u8> = ix.row(sl)[..bt_nb as usize]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    let off = bt_off + u64::from(sl) * u64::from(bt_nb) * 4;
+                    patches.push((off, row));
+                }
+            }
+            cc.kslot = base + KV_PREFILL_OFF;
+            cc.kv_row0 = 0;
+            (Some(ks), patches)
+        } else {
+            (None, Vec::new())
+        };
+    let align8 = |n: usize| (n + 7) & !7;
+    let total = align8(base_b.len())
+        + ks_b.as_ref().map_or(0, |b| align8(b.len()))
+        + ix_patches.iter().map(|(_, b)| align8(b.len())).sum::<usize>();
+    let mut pin = match rk.pf_const_pin.take() {
+        Some(buf) if buf.len() >= total => buf,
+        _ => rk.hip.host_malloc(total.max(4 << 20) as u64)?,
+    };
+    let dst_s = pin.as_mut_slice();
+    let mut cur = 0usize;
+    let mut segs: Vec<(u64, u64, u64)> = Vec::with_capacity(2 + ix_patches.len());
+    dst_s[cur..cur + base_b.len()].copy_from_slice(&base_b);
+    segs.push((0, cur as u64, base_b.len() as u64));
+    cur += align8(base_b.len());
+    if let Some(ref b) = ks_b {
+        dst_s[cur..cur + b.len()].copy_from_slice(b);
+        segs.push((KV_PREFILL_OFF, cur as u64, b.len() as u64));
+        cur += align8(b.len());
+    }
+    for (off, ref b) in &ix_patches {
+        dst_s[cur..cur + b.len()].copy_from_slice(b);
+        segs.push((*off, cur as u64, b.len() as u64));
+        cur += align8(b.len());
     }
     let jobs: Vec<saber_hip::Job<'_>> = segs
         .iter()
@@ -16133,7 +16398,7 @@ pub(super) fn decode_step_with(
     under: &mut dyn FnMut(&Rank<'_, '_>) -> anyhow::Result<()>,
     ah: Option<&super::dstep::AheadCmd>,
     early: Option<EarlyIds<'_>>,
-    tree: Option<&saber_engine::spec_tree::TreePlan>,
+    tree: Option<&[saber_engine::spec_tree::TreePlan]>,
     df2_cp: &[super::couple::CoupleRow],
 ) -> anyhow::Result<(Vec<RowOut>, StepStat)> {
     let t0 = Instant::now();
@@ -16205,16 +16470,23 @@ pub(super) fn decode_step_with(
             dloc[i][t - 1]
         }
     };
-    let toks: Vec<u32> = if let Some(plan) = tree {
-        (0..wu)
-            .map(|r| {
-                if r < plan.rows() {
-                    plan.tokens()[r] as u32
-                } else {
-                    lives[0].next
+    let toks: Vec<u32> = if let Some(plans) = tree {
+        let mut v = Vec::with_capacity(b * wu);
+        for s in 0..b {
+            if let Some(plan) = plans.get(s) {
+                let live = plan.rows();
+                for r in 0..wu {
+                    v.push(if r < live {
+                        plan.tokens()[r] as u32
+                    } else {
+                        lives[s].next
+                    });
                 }
-            })
-            .collect()
+            } else {
+                v.extend(std::iter::repeat_n(0u32, wu));
+            }
+        }
+        v
     } else {
         (0..b * wu).map(|r| tok_of(r / wu, r % wu)).collect()
     };
@@ -16241,29 +16513,34 @@ pub(super) fn decode_step_with(
     };
     lap(&mut stat, "embed");
     // FN51f-b: the elastic law before the step's KV step law
-    elastic_tick(rk, None)?;
+    elastic_tick(rk, &[])?;
     let band = step_band(rk, &pos);
     let (mut tb, mut offs) = band_tables(rk, &pos, w, &na, &dr, rk.pools.pool_w, n, band);
-    if let Some(plan) = tree {
-        // QW4-W4 + W9: RoPE uses DEPTH positions (`anchor + depth[r]`), KV slots stay ROW slots
-        // (`anchor + r`), and `pos` carries the committed-group score bound `((pos0 & !3) - 1)` so
-        // sparse QSA score/topk only reads committed compressed groups `< (pos0 >> 2)`.
+    if let Some(plans) = tree {
+        // QW4-W4 + W9 + Item 2: RoPE uses DEPTH positions (`anchor + depth[r]`), KV slots stay ROW
+        // slots (`anchor + r`), and `pos` carries each seq's committed-group bound `((pos[s] & !3) - 1)`.
+        let m_tot = b * wu;
         if let Some(&(_, o)) = offs.iter().find(|x| x.0 == "pos3") {
-            let live = plan.rows();
-            for r in 0..wu {
-                let d = if r < live { plan.depth(r) } else { 1 };
-                let p = i64::from(pos[0] + d);
-                for ax in 0..3usize {
-                    let at = o + (ax * wu + r) * 8;
-                    tb[at..at + 8].copy_from_slice(&p.to_le_bytes());
+            for (s, plan) in plans.iter().enumerate() {
+                let live = plan.rows();
+                for r in 0..wu {
+                    let d = if r < live { plan.depth(r) } else { 1 };
+                    let p = i64::from(pos[s] + d);
+                    let row = s * wu + r;
+                    for ax in 0..3usize {
+                        let at = o + (ax * m_tot + row) * 8;
+                        tb[at..at + 8].copy_from_slice(&p.to_le_bytes());
+                    }
                 }
             }
         }
         if let Some(&(_, o)) = offs.iter().find(|x| x.0 == "pos") {
-            let p_score = (i64::from(pos[0] & !3) - 1).max(0);
-            for r in 0..wu {
-                let at = o + r * 8;
-                tb[at..at + 8].copy_from_slice(&p_score.to_le_bytes());
+            for s in 0..plans.len() {
+                let p_score = (i64::from(pos[s] & !3) - 1).max(0);
+                for r in 0..wu {
+                    let at = o + (s * wu + r) * 8;
+                    tb[at..at + 8].copy_from_slice(&p_score.to_le_bytes());
+                }
             }
         }
     }
@@ -16340,8 +16617,12 @@ pub(super) fn decode_step_with(
             .memcpy_h2d_at_blocking(&rk.dev.consts, 0, &tb, &rk.dev.stream)?;
     }
     let mut cc = step_consts(rk, &offs, bucket, w, band, &pos);
-    if let Some(plan) = tree {
-        let slot_in = gdn_slot_idx(&rk.pools, lives[0].naccept);
+    if let Some(plans) = tree {
+        let slots_in: Vec<i32> = (0..plans.len())
+            .map(|s| gdn_slot_idx(&rk.pools, s, lives[s].naccept))
+            .collect();
+        let naccepts: Vec<u32> = (0..plans.len()).map(|s| lives[s].naccept).collect();
+        let drops: Vec<u32> = (0..plans.len()).map(|s| lives[s].drop).collect();
         let tbuf = rk
             .tree
             .as_mut()
@@ -16349,11 +16630,11 @@ pub(super) fn decode_step_with(
         tbuf.upload_verify(
             rk.hip,
             &rk.dev.stream,
-            plan,
+            plans,
             wu,
-            lives[0].naccept,
-            lives[0].drop,
-            slot_in,
+            &naccepts,
+            &drops,
+            &slots_in,
         )?;
         cc.tree = Some(tbuf.exec_bindings(w));
     }
@@ -16380,7 +16661,8 @@ pub(super) fn decode_step_with(
         let mut stash = 0u64;
         for (i, lv) in lives.iter_mut().enumerate() {
             let pre = lv.pre.take();
-            if let Some(plan) = tree {
+            if let Some(plans) = tree {
+                let plan = &plans[i];
                 let mut ctxs = vec![lv.ctx; wu];
                 let live_r = plan.rows();
                 for r in 0..wu {
@@ -16393,7 +16675,8 @@ pub(super) fn decode_step_with(
                     };
                     let mut c = if r == 0 { lv.ctx } else { ctxs[parent] };
                     let c0 = c;
-                    let tok = toks[r];
+                    let gr_row = i * wu + r;
+                    let tok = toks[gr_row];
                     let pids = ph.ids_step(&mut c, &[tok]);
                     if let Some(tw) = rk.trace.as_mut() {
                         tw.ple(true, &pids)?;
@@ -16401,10 +16684,10 @@ pub(super) fn decode_step_with(
                     ctxs[r] = c;
                     match &pre {
                         Some((pt, pc, row)) if r == 0 && *pt == tok && *pc == c0 => {
-                            stg[r * rb..(r + 1) * rb].copy_from_slice(row);
+                            stg[gr_row * rb..(gr_row + 1) * rb].copy_from_slice(row);
                             stash += 1;
                         }
-                        _ => late.push((r, pids)),
+                        _ => late.push((gr_row, pids)),
                     }
                     if r == 0 {
                         lv.ctx = c;
@@ -16448,7 +16731,8 @@ pub(super) fn decode_step_with(
         // bytes are the per-row gathers' (a row's bytes are its ids' records, wherever read)
         let mut all: Vec<u64> = Vec::new();
         for (i, lv) in lives.iter_mut().enumerate() {
-            if let Some(plan) = tree {
+            if let Some(plans) = tree {
+                let plan = &plans[i];
                 let mut ctxs = vec![lv.ctx; wu];
                 let live_r = plan.rows();
                 for r in 0..wu {
@@ -16460,7 +16744,7 @@ pub(super) fn decode_step_with(
                         0
                     };
                     let mut c = if r == 0 { lv.ctx } else { ctxs[parent] };
-                    let pids = ph.ids_step(&mut c, &[toks[r]]);
+                    let pids = ph.ids_step(&mut c, &[toks[i * wu + r]]);
                     ensure!(
                         all.is_empty() || all.len() % pids.len() == 0,
                         "a PLE row of {} ids",
@@ -16505,6 +16789,40 @@ pub(super) fn decode_step_with(
         stat.ple_nvme += g.nvme_reads;
     } else {
         for (i, lv) in lives.iter_mut().enumerate() {
+            if let Some(plans) = tree {
+                let plan = &plans[i];
+                let mut ctxs = vec![lv.ctx; wu];
+                let live_r = plan.rows();
+                for r in 0..wu {
+                    let parent = if r == 0 {
+                        0
+                    } else if r < live_r {
+                        plan.parent_row(r).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let mut c = if r == 0 { lv.ctx } else { ctxs[parent] };
+                    let gr_row = i * wu + r;
+                    let pids = ph.ids_step(&mut c, &[toks[gr_row]]);
+                    let g = ple
+                        .gather(
+                            &pids,
+                            &mut staged[gr_row * super::run::geo_ple_token_bytes() as usize
+                                ..(gr_row + 1) * super::run::geo_ple_token_bytes() as usize],
+                        )
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if let Some(tw) = rk.trace.as_mut() {
+                        tw.ple(true, &pids)?;
+                    }
+                    stat.ple_hits += g.cache_hits;
+                    stat.ple_nvme += g.nvme_reads;
+                    ctxs[r] = c;
+                    if r == 0 {
+                        lv.ctx = c;
+                    }
+                }
+                continue;
+            }
             let mut c = lv.ctx;
             for t in 0..wu {
                 let pids = ph.ids_step(&mut c, &[tok_of_row(lv.next, &dloc, i, t)]);
@@ -16987,7 +17305,13 @@ pub(super) fn decode_step_with(
         ensure!(ov, "FN119: the issue-ahead needs FN112's queued pick");
         let t = Instant::now();
         if rk.ahead.as_ref().is_some_and(|a| a.df2_mode) {
-            df2_ahead_issue(rk, f, ah, &pos[..n], &dloc, w, df2_cp)?;
+            let max_tree_n = if super::df2::tree_b2_enabled() {
+                super::df2::TREE_MAX_B
+            } else {
+                1
+            };
+            let tree_rows: u32 = if n <= max_tree_n { f.spec_tree_rows() } else { 0 };
+            df2_ahead_issue(rk, ah, &pos[..n], &dloc, w, tree_rows, df2_cp)?;
         } else {
             ahead_issue(
                 rk,
@@ -17616,9 +17940,14 @@ struct Pend {
     drafts: Vec<Vec<u32>>,
     /// FN119d: this step was issued early (its drafts read back under it).
     early: bool,
-    /// QW4-W4: b1 tree verify state `(plan, old_naccept, old_drop, old_dp)` consumed by eager
-    /// commit (`None` on every chain step).
-    tree: Option<(saber_engine::spec_tree::TreePlan, u32, u32, usize)>,
+    /// QW4-W4 + Item 2: tree verify state `(plans, old_naccepts, old_drops, old_dp)` consumed by
+    /// eager commit (`None` on every chain step).
+    tree: Option<(
+        Vec<saber_engine::spec_tree::TreePlan>,
+        Vec<u32>,
+        Vec<u32>,
+        usize,
+    )>,
 }
 
 /// FN16: the serve plane's MTP counters (`saber_fn_mtp_*` on `/metrics`).
@@ -18770,6 +19099,601 @@ fn run_chunk_as(
     o.context("the pick")
 }
 
+/// Item 1 (Batched Ragged Prefill): run `K >= 2` dense-band prefill sequences in a single
+/// 48-layer ragged forward pass (handling prefix-tree/pcache hits first so shared system prompts
+/// reload cleanly and all remaining suffixes batch together).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn prefill_batch(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    ple: &mut PleTier,
+    ph: &PleHash,
+    recs: &PackRecs,
+    f: &FnFlags,
+    st: &mut SrvState,
+    items: &[serve::PrefillItem],
+) -> anyhow::Result<Vec<RowOut>> {
+    use saber_mem::prefix_tree::{CutKind, CutLaw};
+    let n_items = items.len();
+    let mut outs = vec![RowOut::default(); n_items];
+    if n_items == 0 {
+        return Ok(outs);
+    }
+    // Check if the runtime supports ragged batched prefill; otherwise run each item sequentially.
+    let can_ragged = n_items >= 2 && rk.mtp.is_none() && em.dims.gqa() == 8;
+    if !can_ragged {
+        for (i, it) in items.iter().enumerate() {
+            let mut lv = st.slots[it.slot as usize]
+                .take()
+                .context("prefill_batch into an empty slot")?;
+            lookup_extend(&lv, &it.ids);
+            let r = prefill_cached(rk, em, ple, ph, recs, f, st, &mut lv, &it.ids, &it.req, it.last);
+            st.slots[it.slot as usize] = Some(lv);
+            outs[i] = r?;
+        }
+        return Ok(outs);
+    }
+
+    struct ReadyItem {
+        orig: usize,
+        slot: u32,
+        ids: Vec<u32>,
+        req: RowReq,
+        last: bool,
+        tree_end: Option<(u32, u32)>,       // (end_pos, computed_rows)
+        store_key: Option<(u32, [u8; 32])>, // (p0, key) for non-last pcache store
+    }
+
+    let mut ready: Vec<ReadyItem> = Vec::with_capacity(n_items);
+    let mut fallback: Vec<usize> = Vec::new();
+    let mut total_rows = 0u32;
+    let wide = f.max_chunk();
+    let dense_lim = saber_kernels::fn19::DENSE_MAX_POS + 1;
+
+    for (i, it) in items.iter().enumerate() {
+        let mut lv = st.slots[it.slot as usize]
+            .take()
+            .context("prefill_batch into an empty slot")?;
+        lookup_extend(&lv, &it.ids);
+        if lv.img.is_some()
+            || it.ids.is_empty()
+            || lv.len + it.ids.len() as u32 > dense_lim
+            || st.pc.as_ref().is_some_and(|pc| pc.verify)
+        {
+            st.slots[it.slot as usize] = Some(lv);
+            fallback.push(i);
+            continue;
+        }
+        if st.pc.as_ref().is_some_and(|pc| pc.tree.is_some()) {
+            let p0 = lv.len;
+            let end = p0 + it.ids.len() as u32;
+            let cuts = {
+                let tr = st
+                    .pc
+                    .as_mut()
+                    .and_then(|pc| pc.tree.as_mut())
+                    .context("tree")?;
+                if p0 == 0 {
+                    tr.ram.tick();
+                    tr.c.prompts += 1;
+                    lv.law = saber_mem::prefix_tree::LawState::default();
+                    lv.pt_hit = None;
+                    lv.pt_partial = false;
+                    lv.pt_req = pcache::PtReq::default();
+                }
+                let c = tr.law.feed(&mut lv.law, &it.ids);
+                tr.c.law_cuts += c.iter().filter(|x| x.0 < end).count() as u64;
+                c
+            };
+            let end_node =
+                it.last && f.fn_prefix_tree_end != "off" && CutLaw::end_node(&cuts, &lv.law);
+            if !it.last {
+                CutLaw::chunk_end(&mut lv.law);
+            }
+            let mut bounds: Vec<(u32, CutKind)> =
+                cuts.iter().copied().filter(|c| c.0 < end).collect();
+            bounds.push((
+                end,
+                cuts.last()
+                    .filter(|c| c.0 == end)
+                    .map_or(CutKind::Chunk, |c| c.1),
+            ));
+            let mut a = p0;
+            let mut deferred: Option<ReadyItem> = None;
+            for (b, kind) in bounds {
+                let pids = &it.ids[(a - p0) as usize..(b - p0) as usize];
+                let fin = it.last && b == end;
+                let pc = st.pc.as_mut().context("pc")?;
+                let key = pc.key(&lv, pids);
+                if kind == CutKind::Sys && !fin {
+                    lv.pt_req.sys = Some((b, key));
+                }
+                if !fin {
+                    if pcache::probe_piece(rk, pc, &lv, pids.len() as u32, &key)?
+                        && pcache::tree_reload(rk, pc, &mut lv, pids, key, st.fn_chunk)?
+                    {
+                        let want = (lv.chunks % 2) as usize;
+                        if lv.gdn_at != want || lv.ple_at != want {
+                            rk.pools
+                                .to_side(rk.hip, &rk.dev, lv.slot, lv.gdn_at, lv.ple_at, want)?;
+                            lv.gdn_at = want;
+                            lv.ple_at = want;
+                        }
+                        lv.pt_hit = Some(kind);
+                        lv.pt_req.hit += b - a;
+                        a = b;
+                        continue;
+                    }
+                    if lv.pt_hit.is_some() {
+                        lv.pt_partial = true;
+                    }
+                    lv.pt_req.rows += b - a;
+                    if lv.pt_req.first_miss.is_none() {
+                        lv.pt_req.first_miss = Some((a, b - a, kind));
+                    }
+                    if let Some(t) = st.pc.as_mut().and_then(|pc| pc.tree.as_mut()) {
+                        t.c.pieces_run += 1;
+                    }
+                    // If this is the last piece of a non-last chunk, defer to the batch; otherwise
+                    // compute & store this interior piece now so siblings in this batch can hit it.
+                    if b == end {
+                        deferred = Some(ReadyItem {
+                            orig: i,
+                            slot: it.slot,
+                            ids: pids.to_vec(),
+                            req: it.req.clone(),
+                            last: false,
+                            tree_end: None,
+                            store_key: Some((a, key)),
+                        });
+                    } else {
+                        run_chunk_as(rk, em, ple, ph, recs, f, st, &mut lv, pids, &it.req, false, true)?;
+                    }
+                } else {
+                    if end_node {
+                        lv.pt_end = Some((a, key));
+                    }
+                    if let Some(t) = st.pc.as_mut().and_then(|pc| pc.tree.as_mut()) {
+                        t.c.pieces_run += 1;
+                        match (lv.pt_hit, lv.pt_partial) {
+                            (None, _) => t.c.cls_miss += 1,
+                            (Some(_), true) => t.c.cls_partial += 1,
+                            (Some(CutKind::Turn), false) => t.c.cls_turn += 1,
+                            (Some(CutKind::Sys), false) => t.c.cls_sys += 1,
+                            (Some(CutKind::Chunk), false) => t.c.cls_chunk += 1,
+                        }
+                    }
+                    deferred = Some(ReadyItem {
+                        orig: i,
+                        slot: it.slot,
+                        ids: pids.to_vec(),
+                        req: it.req.clone(),
+                        last: true,
+                        tree_end: Some((end, b - a)),
+                        store_key: None,
+                    });
+                }
+                a = b;
+            }
+            st.slots[it.slot as usize] = Some(lv);
+            if let Some(d) = deferred {
+                if !d.ids.is_empty() && total_rows + d.ids.len() as u32 <= wide {
+                    total_rows += d.ids.len() as u32;
+                    ready.push(d);
+                } else if !d.ids.is_empty() {
+                    // Overflowed `max_chunk`: run this item singly now.
+                    let mut lv = st.slots[d.slot as usize].take().context("slot")?;
+                    let r = run_chunk(rk, em, ple, ph, recs, f, st, &mut lv, &d.ids, &d.req, d.last)?;
+                    if let Some((end_pos, rows)) = d.tree_end {
+                        lv.pt_req.rows += rows;
+                        pt_req_end(rk, st, &lv, end_pos);
+                        end_store(rk, st, &mut lv)?;
+                    } else if let (Some((kp0, key)), Some(pc)) = (d.store_key, st.pc.as_mut()) {
+                        pcache::store(rk, pc, &lv, kp0, key)?;
+                        lv.key = key;
+                    }
+                    st.slots[d.slot as usize] = Some(lv);
+                    outs[d.orig] = r;
+                }
+            }
+        } else if st.pc.is_some() {
+            let mut ids_s: &[u32] = &it.ids;
+            loop {
+                let pc = st.pc.as_mut().context("pc")?;
+                let Some((t, k)) = pcache::probe(rk, pc, &lv, ids_s, it.last)? else {
+                    break;
+                };
+                let n = (t - lv.len) as usize;
+                if pcache::reload(rk, pc, &mut lv, &ids_s[..n], k, st.fn_chunk)? {
+                    ids_s = &ids_s[n..];
+                    if ids_s.is_empty() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if !ids_s.is_empty() && it.last {
+                if let Some(c) = st.pc.as_ref().and_then(|pc| pc.turn_cut(lv.len, ids_s)) {
+                    run_chunk(rk, em, ple, ph, recs, f, st, &mut lv, &ids_s[..c], &it.req, false)?;
+                    st.pc.as_mut().context("pc")?.turn_cuts += 1;
+                    ids_s = &ids_s[c..];
+                } else if let Some(c) = st.pc.as_ref().and_then(|pc| pc.warm_cut(ids_s)) {
+                    st.pc.as_mut().context("pc")?.force_store = true;
+                    run_chunk(rk, em, ple, ph, recs, f, st, &mut lv, &ids_s[..c], &it.req, false)?;
+                    let pc = st.pc.as_mut().context("pc")?;
+                    pc.warm_cuts += 1;
+                    pc.force_store = false;
+                    ids_s = &ids_s[c..];
+                }
+            }
+            let store_key = if !ids_s.is_empty() && !it.last {
+                st.pc.as_ref().map(|pc| (lv.len, pc.key(&lv, ids_s)))
+            } else {
+                None
+            };
+            st.slots[it.slot as usize] = Some(lv);
+            if !ids_s.is_empty() {
+                if total_rows + ids_s.len() as u32 <= wide {
+                    total_rows += ids_s.len() as u32;
+                    ready.push(ReadyItem {
+                        orig: i,
+                        slot: it.slot,
+                        ids: ids_s.to_vec(),
+                        req: it.req.clone(),
+                        last: it.last,
+                        tree_end: None,
+                        store_key,
+                    });
+                } else {
+                    let mut lv = st.slots[it.slot as usize].take().context("slot")?;
+                    let r = run_chunk(rk, em, ple, ph, recs, f, st, &mut lv, ids_s, &it.req, it.last)?;
+                    if let (Some((kp0, key)), Some(pc)) = (store_key, st.pc.as_mut()) {
+                        pcache::store(rk, pc, &lv, kp0, key)?;
+                        lv.key = key;
+                    }
+                    st.slots[it.slot as usize] = Some(lv);
+                    outs[i] = r;
+                }
+            }
+        } else {
+            st.slots[it.slot as usize] = Some(lv);
+            if total_rows + it.ids.len() as u32 <= wide {
+                total_rows += it.ids.len() as u32;
+                ready.push(ReadyItem {
+                    orig: i,
+                    slot: it.slot,
+                    ids: it.ids.clone(),
+                    req: it.req.clone(),
+                    last: it.last,
+                    tree_end: None,
+                    store_key: None,
+                });
+            } else {
+                fallback.push(i);
+            }
+        }
+    }
+
+    // Run any fallback items first so the batched pass's logits stay in `rk.last_lg` at the end.
+    for i in fallback {
+        let it = &items[i];
+        let mut lv = st.slots[it.slot as usize]
+            .take()
+            .context("prefill_batch fallback slot")?;
+        let r = prefill_cached(rk, em, ple, ph, recs, f, st, &mut lv, &it.ids, &it.req, it.last);
+        st.slots[it.slot as usize] = Some(lv);
+        outs[i] = r?;
+    }
+
+    if ready.is_empty() {
+        return Ok(outs);
+    }
+    if ready.len() == 1 {
+        let d = ready.pop().unwrap();
+        let mut lv = st.slots[d.slot as usize].take().context("slot")?;
+        let r = run_chunk(rk, em, ple, ph, recs, f, st, &mut lv, &d.ids, &d.req, d.last)?;
+        if let Some((end_pos, rows)) = d.tree_end {
+            lv.pt_req.rows += rows;
+            pt_req_end(rk, st, &lv, end_pos);
+            end_store(rk, st, &mut lv)?;
+        } else if let (Some((kp0, key)), Some(pc)) = (d.store_key, st.pc.as_mut()) {
+            pcache::store(rk, pc, &lv, kp0, key)?;
+            lv.key = key;
+        }
+        st.slots[d.slot as usize] = Some(lv);
+        outs[d.orig] = r;
+        return Ok(outs);
+    }
+
+    // Execute the K >= 2 ready items in ONE batched ragged prefill forward pass!
+    let t75 = Instant::now();
+    let k_n = ready.len();
+    let m: u32 = ready.iter().map(|d| d.ids.len() as u32).sum();
+    let mut slots = Vec::with_capacity(k_n);
+    let mut p0s = Vec::with_capacity(k_n);
+    let mut lens = Vec::with_capacity(k_n);
+    let mut has_init = Vec::with_capacity(k_n);
+    let mut cu = Vec::with_capacity(k_n);
+    let mut ids_cat = Vec::with_capacity(m as usize);
+    let mut pids_cat: Vec<u64> = Vec::new();
+    let mut admits = Vec::with_capacity(k_n);
+    let mut demands = Vec::with_capacity(k_n);
+    let mut gather_rows: Vec<u32> = Vec::new();
+    let mut last_reqs: Vec<RowReq> = Vec::new();
+    let mut last_origs: Vec<usize> = Vec::new();
+
+    let mut row_cur = 0u32;
+    for d in &ready {
+        let lv = st.slots[d.slot as usize]
+            .as_mut()
+            .context("prefill_batch live slot")?;
+        ensure!(
+            lv.len + d.ids.len() as u32 <= rk.max_ctx,
+            "context over the pools' {}",
+            rk.max_ctx
+        );
+        // Normalize warm state to side 0 before entering the batched pass (`Pools::batch(l, 0)`).
+        if lv.gdn_at != 0 || lv.ple_at != 0 {
+            rk.pools
+                .to_side(rk.hip, &rk.dev, lv.slot, lv.gdn_at, lv.ple_at, 0)?;
+            lv.gdn_at = 0;
+            lv.ple_at = 0;
+        }
+        let len = d.ids.len() as u32;
+        slots.push(d.slot);
+        p0s.push(lv.len);
+        lens.push(len);
+        has_init.push(lv.chunks > 0);
+        cu.push(row_cur);
+        admits.push((d.slot, lv.len + len));
+        demands.push((d.slot, lv.len, lv.len + len));
+        if d.last {
+            gather_rows.push(row_cur + len - 1);
+            last_reqs.push(d.req.clone());
+            last_origs.push(d.orig);
+        }
+        ids_cat.extend_from_slice(&d.ids);
+        // PLE n-gram hash MUST advance per sequence independently (never across seq boundaries).
+        let seq_pids = ph.ids_step(&mut lv.ctx, &d.ids);
+        pids_cat.extend_from_slice(&seq_pids);
+        row_cur += len;
+    }
+
+    // Stage embeddings and PLE rows for all `m` concatenated tokens.
+    let n_rows = m as usize;
+    let ple_rb = super::run::geo_ple_token_bytes() as usize;
+    let emb_rb = super::store::embed_row_bytes() as usize;
+    let use_pin = n_rows >= 256;
+    let use_shared = match rk.shared_stage.as_ref() {
+        Some(sh) if n_rows >= 256 => sh.agree(rk.rank, use_pin),
+        _ => false,
+    };
+    let mut stat = StepStat::default();
+    let g0 = Instant::now();
+    if use_pin {
+        let ple_len = n_rows * ple_rb;
+        let emb_len = n_rows * emb_rb;
+        let cap_rows = n_rows.max(f.max_chunk() as usize);
+        let mut pp = match rk.pf_ple_pin.take() {
+            Some(buf) if buf.len() >= ple_len => buf,
+            _ => rk.hip.host_malloc((cap_rows * ple_rb) as u64)?,
+        };
+        let mut ep = match rk.pf_emb_pin.take() {
+            Some(buf) if buf.len() >= emb_len => buf,
+            _ => rk.hip.host_malloc((cap_rows * emb_rb) as u64)?,
+        };
+        let mut shared_r0_hold = false;
+        let counts = if use_shared {
+            let sh = rk.shared_stage.as_ref().expect("shared_stage");
+            if rk.rank == 0 {
+                super::store::embed_rows_into_pool(
+                    recs,
+                    &ids_cat,
+                    &mut ep.as_mut_slice()[..emb_len],
+                    Some(&rk.cpu_pool),
+                )?;
+                let counts = ple
+                    .gather(&pids_cat, &mut pp.as_mut_slice()[..ple_len])
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                *sh.meta.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                    ep.as_slice().as_ptr() as usize,
+                    emb_len,
+                    pp.as_slice().as_ptr() as usize,
+                    ple_len,
+                    counts,
+                ));
+                sh.ready.wait();
+                shared_r0_hold = true;
+                counts
+            } else {
+                sh.ready.wait();
+                let (src_emb, elen, src_ple, plen, counts) = sh
+                    .meta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("rank0 shared_stage meta");
+                let emb_src = unsafe { std::slice::from_raw_parts(src_emb as *const u8, elen) };
+                let ple_src = unsafe { std::slice::from_raw_parts(src_ple as *const u8, plen) };
+                let chunk_e = elen.div_ceil(rk.cpu_pool.threads()).max(65536);
+                rk.cpu_pool.parallel_chunks_mut(
+                    &mut ep.as_mut_slice()[..elen],
+                    chunk_e,
+                    |ci, dst| {
+                        let off = ci * chunk_e;
+                        dst.copy_from_slice(&emb_src[off..off + dst.len()]);
+                    },
+                );
+                let chunk_p = plen.div_ceil(rk.cpu_pool.threads()).max(65536);
+                rk.cpu_pool.parallel_chunks_mut(
+                    &mut pp.as_mut_slice()[..plen],
+                    chunk_p,
+                    |ci, dst| {
+                        let off = ci * chunk_p;
+                        dst.copy_from_slice(&ple_src[off..off + dst.len()]);
+                    },
+                );
+                sh.done.wait();
+                counts
+            }
+        } else {
+            super::store::embed_rows_into_pool(
+                recs,
+                &ids_cat,
+                &mut ep.as_mut_slice()[..emb_len],
+                Some(&rk.cpu_pool),
+            )?;
+            ple.gather(&pids_cat, &mut pp.as_mut_slice()[..ple_len])
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        };
+        stat.ple_ms += g0.elapsed().as_secs_f64() * 1e3;
+        stat.ple_hits += counts.cache_hits;
+        stat.ple_nvme += counts.nvme_reads;
+        buf_need(rk, m, "the token embeddings")?;
+        buf_need(rk, m, "the PLE rows")?;
+        let res = rk.hip.run_batch(&[
+            saber_hip::Job::MemcpyPinned {
+                dev: &rk.emb.own,
+                dev_offset: rk.emb.off,
+                host: &ep,
+                host_offset: 0,
+                bytes: emb_len as u64,
+                kind: saber_hip::MemcpyKind::HostToDevice,
+                stream: &rk.dev.stream,
+            },
+            saber_hip::Job::MemcpyPinned {
+                dev: &rk.rows.own,
+                dev_offset: rk.rows.off,
+                host: &pp,
+                host_offset: 0,
+                bytes: ple_len as u64,
+                kind: saber_hip::MemcpyKind::HostToDevice,
+                stream: &rk.dev.stream,
+            },
+        ]);
+        if shared_r0_hold {
+            if let Some(sh) = rk.shared_stage.as_ref() {
+                sh.done.wait();
+            }
+        }
+        rk.pf_ple_pin = Some(pp);
+        rk.pf_emb_pin = Some(ep);
+        res?;
+    } else {
+        let mut staged = vec![0u8; n_rows * ple_rb];
+        let counts = ple
+            .gather(&pids_cat, &mut staged)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let emb_bytes = embed_rows(recs, &ids_cat)?;
+        stat.ple_ms += g0.elapsed().as_secs_f64() * 1e3;
+        stat.ple_hits += counts.cache_hits;
+        stat.ple_nvme += counts.nvme_reads;
+        buf_h2d(rk, BufK::Emb, &emb_bytes)?;
+        buf_h2d(rk, BufK::Rows, &staged)?;
+    }
+
+    elastic_tick(rk, &admits)?;
+    elastic_demand(rk, &demands, "prefill batch")?;
+    let cc = kv_consts_batch(rk, &slots, &p0s, &lens, &has_init)?;
+    let complete = tier_begin(rk, em, m, true)?;
+    let ev = match rk.pf_ev.take() {
+        Some(pair) => pair,
+        None => (
+            rk.hip.create_event(EventFlags::Default)?,
+            rk.hip.create_event(EventFlags::Default)?,
+        ),
+    };
+    let launches0 = rk.dev.launches;
+    rk.hip.record_event(&ev.0, &rk.dev.stream)?;
+    let mut input = LayerIn::Embed(rk.emb.addr().as_u64());
+    let rows_ptr = rk.rows.addr().as_u64();
+    em.pf_ar_pipe = rk.tp == 2 && std::env::var("SABER_PF_SDMA_AR").as_deref() != Ok("0");
+    for l in 0..geo_layers() {
+        em.taps.clear();
+        em.qsa_sel = None;
+        let st_l = rk.pools.batch(l as usize, 0);
+        let o = layer(rk, em, l, complete, st_l, input, rows_ptr, cc, &mut stat, true)?;
+        input = LayerIn::Pending(o.pend);
+    }
+    em.pf_ar_pipe = false;
+    let LayerIn::Pending(pend) = input else {
+        unreachable!()
+    };
+    let (_, lg, _) =
+        super::exec::emit_post3_rows(em, &rk.fm, rk.head, &pend, u64::from(m), &gather_rows)?;
+    rk.dev.exec(&rk.table, em)?;
+    rk.hip.record_event(&ev.1, &rk.dev.stream)?;
+    tier_refill(rk)?;
+    rk.dev.wait_event(&ev.1, (1u64 << 62) | u64::from(m))?;
+    stat.dev_ms += f64::from(rk.hip.elapsed_ms(&ev.0, &ev.1)?);
+    stat.launches = rk.dev.launches - launches0;
+    rk.tier.mover.set_hold(false);
+    tier_end(rk, complete, m, &mut stat)?;
+    times(rk, &mut stat)?;
+    rk.pf_ev = Some(ev);
+
+    // Seed DF2 drafter context rings per sequence from the shared tap buffer.
+    if let Some(d) = rk.df2.as_mut() {
+        for idx in 0..k_n {
+            d.select(slots[idx] as usize)?;
+            d.append_after(
+                u64::from(p0s[idx]),
+                u64::from(cu[idx]),
+                u64::from(lens[idx]),
+                Some(&rk.dev.stream),
+            )?;
+        }
+    }
+
+    // Update per-sequence live state (`gdn_at = 1, ple_at = 1`, odd `chunks` preserves parity invariant).
+    for idx in 0..k_n {
+        let lv = st.slots[slots[idx] as usize]
+            .as_mut()
+            .context("prefill_batch update slot")?;
+        lv.len += lens[idx];
+        lv.chunks = if lv.chunks % 2 == 0 {
+            lv.chunks + 1
+        } else {
+            lv.chunks + 2
+        };
+        lv.gdn_at = 1;
+        lv.ple_at = 1;
+        st.i125.rows += u64::from(lens[idx]);
+    }
+    st.f75.pf_dev_ms += stat.dev_ms;
+    st.f75.pf_wall_ms += t75.elapsed().as_secs_f64() * 1e3;
+
+    if !gather_rows.is_empty() {
+        rk.last_lg = lg;
+        st.last_lg = lg;
+        st.last_rows = gather_rows.len();
+        rk.f116_chunk_end = Some(Instant::now());
+        let picks = pick2(rk, lg, gather_rows.len(), &last_reqs)?;
+        for (orig, out) in last_origs.into_iter().zip(picks.into_iter()) {
+            outs[orig] = out;
+        }
+    }
+
+    // Finalize prefix-tree END nodes and non-last pcache stores.
+    for d in ready {
+        if let Some((end_pos, rows)) = d.tree_end {
+            let mut lv = st.slots[d.slot as usize].take().context("slot")?;
+            lv.pt_req.rows += rows;
+            pt_req_end(rk, st, &lv, end_pos);
+            end_store(rk, st, &mut lv)?;
+            st.slots[d.slot as usize] = Some(lv);
+        } else if let Some((kp0, key)) = d.store_key {
+            let mut lv = st.slots[d.slot as usize].take().context("slot")?;
+            if let Some(pc) = st.pc.as_mut() {
+                pcache::store(rk, pc, &lv, kp0, key)?;
+            }
+            lv.key = key;
+            st.slots[d.slot as usize] = Some(lv);
+        }
+    }
+    Ok(outs)
+}
+
 /// Apply one command on this rank. Returns the picks it made (prefill: 1, decode: one per ready
 /// slot) or the dense rows.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -18826,6 +19750,9 @@ fn apply(
             }
             rk.ropes[*slot as usize] = lv.img.clone();
             st.slots[*slot as usize] = Some(lv);
+            if let Some(a) = rk.ahead.as_mut() {
+                a.pen_zero(*slot as usize);
+            }
         }
         Cmd::Encode { grids } => {
             // both ranks run the tower over the same pixels (rank 0's rows cross as `fn.pix`)
@@ -18934,6 +19861,10 @@ fn apply(
             st.slots[*slot as usize] = Some(lv);
             return Ok((vec![r?], Vec::new()));
         }
+        Cmd::PrefillBatch { items } => {
+            let outs = prefill_batch(rk, em, ple, ph, recs, f, st, items)?;
+            return Ok((outs, Vec::new()));
+        }
         Cmd::Ready { slot, to } => {
             let (s, t) = (*slot, *to);
             // QW4-DFP-B4: no hole crosses a slot move
@@ -18967,12 +19898,18 @@ fn apply(
                     if let Some(d) = rk.df2.as_mut() {
                         d.swap(s as usize, t as usize);
                     }
+                    if let Some(a) = rk.ahead.as_mut() {
+                        a.pen_swap(s as usize, t as usize);
+                    }
                     st.moves += 3;
                 } else {
                     rk.pools.move_slot(rk.hip, &rk.dev, s, t)?;
                     st.slots.swap(s as usize, t as usize);
                     if let Some(d) = rk.df2.as_mut() {
                         d.swap(s as usize, t as usize);
+                    }
+                    if let Some(a) = rk.ahead.as_mut() {
+                        a.pen_swap(s as usize, t as usize);
                     }
                     st.moves += 1;
                 }
@@ -18999,6 +19936,9 @@ fn apply(
                 st.slots.swap(k, last);
                 if let Some(d) = rk.df2.as_mut() {
                     d.swap(k, last);
+                }
+                if let Some(a) = rk.ahead.as_mut() {
+                    a.pen_swap(k, last);
                 }
                 if let Some(l) = st.slots[k].as_mut() {
                     l.slot = k as u32;
@@ -19081,10 +20021,21 @@ fn apply(
                 lives.push(l);
             }
             let wu = w as usize;
-            let tree_meta = if let Some(tw) = tree {
-                ensure!(n == 1, "tree decode requires n == 1 (got {n})");
-                let plan = tw.to_plan(lives[0].next)?;
-                Some((plan, lives[0].naccept, lives[0].drop, *dp))
+            let tree_meta = if let Some(tws) = tree {
+                ensure!(
+                    (1..=super::df2::TREE_MAX_B).contains(&n) && tws.len() == n,
+                    "tree decode requires 1..={} slots (got n={n} tws={})",
+                    super::df2::TREE_MAX_B,
+                    tws.len()
+                );
+                let plans: Vec<saber_engine::spec_tree::TreePlan> = tws
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tw)| tw.to_plan(lives[i].next))
+                    .collect::<anyhow::Result<_>>()?;
+                let old_nas: Vec<u32> = lives.iter().map(|l| l.naccept).collect();
+                let old_drs: Vec<u32> = lives.iter().map(|l| l.drop).collect();
+                Some((plans, old_nas, old_drs, *dp))
             } else {
                 None
             };
@@ -19124,7 +20075,7 @@ fn apply(
                         .df2
                         .as_mut()
                         .context("Wave 2B: no df2")?
-                        .sync_and_read_ahead(n, kn as usize, kept, 0, None, 0)?;
+                        .sync_and_read_ahead(n, kn as usize, kept, &[], &[], 0)?;
                     let d: Vec<Vec<u32>> = (0..n).map(|i| dr[i][..wu - 1].to_vec()).collect();
                     got_df2 = Some(dr);
                     return Ok(d);
@@ -19161,7 +20112,7 @@ fn apply(
                 } else {
                     None
                 },
-                tree_meta.as_ref().map(|(p, _, _, _)| p),
+                tree_meta.as_ref().map(|(p, _, _, _)| p.as_slice()),
                 &st.df2_cp,
             )?;
             // FN119d: the round read under the step -- its records, the drafts the step fed
@@ -19299,61 +20250,98 @@ fn apply(
             tree_path,
         } => {
             let pend = st.pend.take().context("a commit without its verify step")?;
-            // QW4-W4: eager canonical tree commit (runs on `rk.dev.stream` in parallel with
-            // `df2.append_b_rows` + `df2_rounds` on `c.st` -> 0 ms visible commit overhead).
-            if let (Some(path_u8), Some((plan, _old_na, old_drop, old_dp))) = (tree_path, pend.tree)
+            // QW4-W4 + Item 2: eager canonical tree commit (`b=1` or `b=2`, runs on `rk.dev.stream`
+            // in parallel with `df2.append_b_rows` + `df2_rounds` on `c.st`).
+            if let (Some(paths_u8), Some((plans, _old_nas, old_drops, old_dp))) =
+                (tree_path, pend.tree)
             {
-                let path_rows: Vec<usize> = path_u8.iter().map(|&r| usize::from(r)).collect();
-                let depth = path_rows.len().saturating_sub(1);
-                let a = acc[0];
+                let n = st.ready;
                 ensure!(
-                    st.ready == 1 && acc.len() == 1 && last.len() == 1 && a as usize == depth,
-                    "tree commit: ready {} acc {acc:?} path {path_rows:?}",
-                    st.ready
+                    (1..=super::df2::TREE_MAX_B).contains(&n)
+                        && paths_u8.len() == n
+                        && plans.len() == n
+                        && acc.len() == n
+                        && last.len() == n,
+                    "tree commit: ready {n} paths {} plans {} acc {acc:?}",
+                    paths_u8.len(),
+                    plans.len()
                 );
-                let lv = st.slots[0].as_mut().context("tree commit: empty slot 0")?;
-                let mut c = lv.ctx;
-                let mut acc_toks = Vec::with_capacity(depth + 1);
-                for &r in &path_rows[1..] {
-                    let t = plan.tokens()[r] as u32;
-                    let _ = ph.ids_step(&mut c, &[t]);
-                    acc_toks.push(t);
+                let path_rows: Vec<Vec<usize>> = paths_u8
+                    .iter()
+                    .map(|pv| pv.iter().map(|&r| usize::from(r)).collect())
+                    .collect();
+                let mut global_paths: Vec<Vec<usize>> = Vec::with_capacity(n);
+                for i in 0..n {
+                    let depth = path_rows[i].len().saturating_sub(1);
+                    let a = acc[i];
+                    ensure!(
+                        a as usize == depth,
+                        "tree commit slot {i}: acc {a} != depth {depth} path {:?}",
+                        path_rows[i]
+                    );
+                    let lv = st.slots[i].as_mut().context("tree commit: empty slot")?;
+                    let mut c = lv.ctx;
+                    let mut acc_toks = Vec::with_capacity(depth + 1);
+                    for &r in &path_rows[i][1..] {
+                        let t = plans[i].tokens()[r] as u32;
+                        let _ = ph.ids_step(&mut c, &[t]);
+                        acc_toks.push(t);
+                    }
+                    acc_toks.push(last[i]);
+                    lv.ctx = c;
+                    lv.len += a + 1;
+                    lv.next = last[i];
+                    if lv.lk.is_some() {
+                        lookup_extend(lv, &acc_toks);
+                    }
+                    lv.naccept = a + 1;
+                    lv.drop = 0;
+                    lv.ema.observe(a, (super::df2spec::BLOCK - 1) as u32);
+                    st.ms.drafted += (super::df2spec::BLOCK - 1) as u64;
+                    st.ms.accepted += u64::from(a);
+                    for p in 0..a as usize {
+                        st.ms.per_pos[p.min(3)] += 1;
+                    }
+                    for p in 0..(a + u32::from(a < (super::df2spec::BLOCK - 1) as u32)) as usize {
+                        st.ms.eval_pos[p.min(3)] += 1;
+                    }
+                    st.ms.seq_steps += 1;
+                    st.ms.committed += u64::from(a + 1);
+                    lv.drafts.clear();
+                    lv.tree_plan = None;
+                    if let Some(ah_rt) = rk.ahead.as_mut() {
+                        for &t in &acc_toks {
+                            ah_rt.pen_set(i, t);
+                        }
+                    }
+                    let row_base = i * pend.w as usize;
+                    global_paths.push(path_rows[i].iter().map(|&r| row_base + r).collect());
                 }
-                acc_toks.push(last[0]);
-                lv.ctx = c;
-                lv.len += a + 1;
-                lv.next = last[0];
-                if lv.lk.is_some() {
-                    lookup_extend(lv, &acc_toks);
-                }
-                lv.naccept = a + 1;
-                lv.drop = 0;
-                lv.ema.observe(a, (super::df2spec::BLOCK - 1) as u32);
-                st.ms.drafted += (super::df2spec::BLOCK - 1) as u64;
-                st.ms.accepted += u64::from(a);
-                for p in 0..a as usize {
-                    st.ms.per_pos[p.min(3)] += 1;
-                }
-                for p in 0..(a + u32::from(a < (super::df2spec::BLOCK - 1) as u32)) as usize {
-                    st.ms.eval_pos[p.min(3)] += 1;
-                }
-                st.ms.seq_steps += 1;
-                st.ms.committed += u64::from(a + 1);
-                lv.drafts.clear();
-                lv.tree_plan = None;
                 // 1. Queue DF2 context append on `c.st` FIRST (behind verify on `rk.dev.stream`).
                 if let Some(d) = rk.df2.as_mut() {
+                    let entries: Vec<(usize, u32, &[usize])> = (0..n)
+                        .map(|i| (i, pend.pos0[i], global_paths[i].as_slice()))
+                        .collect();
                     d.append_b_rows(
-                        u64::from(pend.w),
-                        &[(0, pend.pos0[0], path_rows.as_slice())],
+                        (n as u64) * u64::from(pend.w),
+                        &entries,
                         Some(&rk.dev.stream),
                         None,
                         true,
                     )?;
                 }
                 // 2. Launch canonical state compaction on `rk.dev.stream` IN PARALLEL with DF2.
-                tree_commit_gpu(rk, em, f, pend.pos0[0], &path_rows, old_drop, old_dp)?;
-                // 3. Run next DF2 round on `c.st` (building next `TreePlan` + overlapping PLE).
+                tree_commit_gpu(
+                    rk,
+                    em,
+                    f,
+                    &pend.pos0[..n],
+                    &path_rows,
+                    &old_drops,
+                    old_dp,
+                    pend.w as usize,
+                )?;
+                // 3. Run next DF2 round on `c.st` (building next `TreePlan`s + overlapping PLE).
                 df2_rounds(rk, ple, ph, recs, f, st, &pend.pos0, acc, last)?;
                 return Ok((Vec::new(), Vec::new()));
             }
@@ -19385,6 +20373,12 @@ fn apply(
                 lv.ctx = c;
                 lv.len += a + 1;
                 lv.next = last[i];
+                if let Some(ah_rt) = rk.ahead.as_mut() {
+                    for &d in pend.drafts.get(i).map_or(&[][..], |d| &d[..a as usize]) {
+                        ah_rt.pen_set(i, d);
+                    }
+                    ah_rt.pen_set(i, last[i]);
+                }
                 // FN69: the committed ids into the lookup index, the step's tally by source
                 if lv.lk.is_some() {
                     let mut ids: Vec<u32> = pend
@@ -19438,7 +20432,12 @@ fn apply(
                     df2_append(rk, st, &pend.pos0, w, acc, false)?;
                     return Ok((Vec::new(), Vec::new()));
                 }
-                let tree_rows = if n == 1 { f.spec_tree_rows() } else { 0 };
+                let max_tree_n = if super::df2::tree_b2_enabled() {
+                    super::df2::TREE_MAX_B
+                } else {
+                    1
+                };
+                let tree_rows = if n <= max_tree_n { f.spec_tree_rows() } else { 0 };
                 if let Some(iss) = issued.filter(|i| df2_ahead && i.round) {
                     if !*redo && iss.kn as usize == k_out && iss.tree_rows == tree_rows {
                         let next_ok = st.ds.next()
@@ -19706,6 +20705,9 @@ fn apply(
             st.last_chunk = None;
             let s = *slot as usize;
             ensure!(s < st.ready, "first round: slot {s} is not ready");
+            if let Some(ah_rt) = rk.ahead.as_mut() {
+                ah_rt.pen_set(s, *tok);
+            }
             let pos = st.slots[s]
                 .as_ref()
                 .context("first round: an empty slot")?
@@ -19720,14 +20722,23 @@ fn apply(
                 }
                 st.ms.firsts += 1;
             } else {
-                let tree_rows = if st.ready == 1 { f.spec_tree_rows() } else { 0 };
-                let (d, plan) =
+                let max_tree_n = if super::df2::tree_b2_enabled() {
+                    super::df2::TREE_MAX_B
+                } else {
+                    1
+                };
+                let tree_rows = if st.ready <= max_tree_n {
+                    f.spec_tree_rows()
+                } else {
+                    0
+                };
+                let (d, plans) =
                     df2_slot_rounds_tree_hook(rk, recs, &[(s, *tok, pos)], k_out, &[], tree_rows, || {
                         Ok(())
                     })?;
                 if let Some(lv) = st.slots[s].as_mut() {
                     lv.drafts = d.into_iter().next().unwrap_or_default();
-                    lv.tree_plan = plan;
+                    lv.tree_plan = plans.into_iter().next().flatten();
                     lv.next = *tok;
                     lookup_extend(lv, &[*tok]);
                 }
@@ -19797,14 +20808,23 @@ fn apply(
                 .context("first round: an empty slot")?
                 .len;
             let k_out = df2_next_k(st);
-            let tree_rows = if st.ready == 1 { f.spec_tree_rows() } else { 0 };
-            let (d, plan) =
+            let max_tree_n = if super::df2::tree_b2_enabled() {
+                super::df2::TREE_MAX_B
+            } else {
+                1
+            };
+            let tree_rows = if st.ready <= max_tree_n {
+                f.spec_tree_rows()
+            } else {
+                0
+            };
+            let (d, plans) =
                 df2_slot_rounds_tree_hook(rk, recs, &[(s, *tok, pos)], k_out, &[], tree_rows, || {
                     Ok(())
                 })?;
             if let Some(lv) = st.slots[s].as_mut() {
                 lv.drafts = d.into_iter().next().unwrap_or_default();
-                lv.tree_plan = plan;
+                lv.tree_plan = plans.into_iter().next().flatten();
                 lv.next = *tok;
                 lookup_extend(lv, &[*tok]);
             }
@@ -20359,15 +21379,20 @@ fn df2_slot_rounds_tree_hook<F>(
     couple: &[super::couple::CoupleRow],
     tree_rows: u32,
     on_inflight: F,
-) -> anyhow::Result<(Vec<Vec<u32>>, Option<saber_engine::spec_tree::TreePlan>)>
+) -> anyhow::Result<(Vec<Vec<u32>>, Vec<Option<saber_engine::spec_tree::TreePlan>>)>
 where
     F: FnOnce() -> anyhow::Result<()>,
 {
     let k = k_out.clamp(1, super::df2spec::BLOCK as usize - 1);
     let mut hook = Some(on_inflight);
     let mut mine: Vec<u32> = Vec::with_capacity(rows.len() * k);
-    let mut tree_plan: Option<saber_engine::spec_tree::TreePlan> = None;
+    let mut tree_plans: Vec<Option<saber_engine::spec_tree::TreePlan>> = vec![None; rows.len()];
     let tp2_p2p = rk.df2.as_ref().is_some_and(super::df2::Df2Rank::is_tp2);
+    let max_tree_n = if super::df2::tree_b2_enabled() {
+        super::df2::TREE_MAX_B
+    } else {
+        1
+    };
     if let Some(d) = rk.df2.as_mut() {
         // QW4-DFP-B2 / P1 / WS-5: one batched round for every slot, trimmed to `k` draft positions
         let e: Vec<(usize, u32, u64)> =
@@ -20380,14 +21405,20 @@ where
                 &[]
             };
             let h = hook.take();
-            let tr = if ci == 0 && rows.len() == 1 { tree_rows } else { 0 };
-            let (res, pl) = if let Some(f) = h {
+            let tr = if ci == 0 && rows.len() <= max_tree_n {
+                tree_rows
+            } else {
+                0
+            };
+            let (res, pls) = if let Some(f) = h {
                 d.draft_b_tree_hook(recs, ch, k, cp_ch, tr, f)?
             } else {
-                (d.draft_b(recs, ch, k, cp_ch)?, None)
+                (d.draft_b(recs, ch, k, cp_ch)?, vec![None; ch.len()])
             };
-            if pl.is_some() {
-                tree_plan = pl;
+            for (j, pl) in pls.into_iter().enumerate() {
+                if off + j < tree_plans.len() {
+                    tree_plans[off + j] = pl;
+                }
             }
             for v in res {
                 ensure!(
@@ -20406,10 +21437,10 @@ where
     }
     if tp2_p2p {
         // GPU FineGrained P2P already delivered identical `ptoks` to both ranks (zero socket RTT).
-        return Ok((mine.chunks(k).map(<[u32]>::to_vec).collect(), tree_plan));
+        return Ok((mine.chunks(k).map(<[u32]>::to_vec).collect(), tree_plans));
     }
     let Some(peer) = rk.peer.as_ref() else {
-        return Ok((mine.chunks(k).map(<[u32]>::to_vec).collect(), tree_plan));
+        return Ok((mine.chunks(k).map(<[u32]>::to_vec).collect(), tree_plans));
     };
     let b: Vec<u8> = mine.iter().flat_map(|x| x.to_le_bytes()).collect();
     let theirs = peer.exchange().xchg_bytes("qw4dfp.b1.drafts", &b)?;
@@ -20427,7 +21458,7 @@ where
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     };
-    Ok((ids.chunks(k).map(<[u32]>::to_vec).collect(), tree_plan))
+    Ok((ids.chunks(k).map(<[u32]>::to_vec).collect(), tree_plans))
 }
 
 /// QW4-DFP-B1 / QW4-DF2-P1: after a verify's commit (both ranks): each ready slot's accepted rows'
@@ -20631,9 +21662,14 @@ fn df2_rounds(
         Vec::new()
     };
     let ple_ov = rk.ple_ov.as_ref().is_some_and(|o| o.pre_on);
-    let tree_rows = if n == 1 { f.spec_tree_rows() } else { 0 };
+    let max_tree_n = if super::df2::tree_b2_enabled() {
+        super::df2::TREE_MAX_B
+    } else {
+        1
+    };
+    let tree_rows = if n <= max_tree_n { f.spec_tree_rows() } else { 0 };
     let slots = &mut st.slots[..n];
-    let (dr, next_plan) =
+    let (dr, next_plans) =
         df2_slot_rounds_tree_hook(rk, recs, &rows, k_out, &cp_next, tree_rows, || {
             if ple_ov {
                 let _ = ple_pregather(ple, ph, slots.iter_mut().flatten())?;
@@ -20651,7 +21687,7 @@ fn df2_rounds(
                 rows[i].1
             );
             lv.drafts = d;
-            lv.tree_plan = if i == 0 { next_plan.clone() } else { None };
+            lv.tree_plan = next_plans.get(i).cloned().flatten();
         }
     }
     st.ms.rounds += 1;
@@ -20676,17 +21712,24 @@ fn df2_finish_ahead(
     let tm = Instant::now();
     let n = acc.len();
     let kept_rows: u64 = acc.iter().map(|&a| u64::from(a) + 1).sum();
-    let cp0 = st.df2_cp.first().copied().map(|[lo, hi, pos, invt, tk]| {
-        if invt == 0 {
-            [0; 5]
-        } else {
-            [lo, hi, pos.wrapping_add(acc[0]).wrapping_add(1), invt, tk]
-        }
-    });
+    let cp_next: Vec<super::couple::CoupleRow> = if st.df2_cp.len() >= n {
+        (0..n)
+            .map(|i| {
+                let [lo, hi, pos, invt, tk] = st.df2_cp[i];
+                if invt == 0 {
+                    [0; 5]
+                } else {
+                    [lo, hi, pos.wrapping_add(acc[i]).wrapping_add(1), invt, tk]
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let ple_ov = rk.ple_ov.as_ref().is_some_and(|o| o.pre_on);
     let d = rk.df2.as_mut().context("df2 ahead: no drafter")?;
     let slots = &mut st.slots[..n];
-    let (dr, next_plan) = d.finish_ahead(n, k_out, kept_rows, last[0], cp0, tree_rows, || {
+    let (dr, next_plans) = d.finish_ahead(n, k_out, kept_rows, &last[..n], &cp_next, tree_rows, || {
         if ple_ov {
             let _ = ple_pregather(ple, ph, slots.iter_mut().flatten())?;
         }
@@ -20710,7 +21753,7 @@ fn df2_finish_ahead(
                 last[i]
             );
             lv.drafts = dv;
-            lv.tree_plan = if i == 0 { next_plan.clone() } else { None };
+            lv.tree_plan = next_plans.get(i).cloned().flatten();
         }
     }
     st.ms.rounds += 1;
@@ -20805,30 +21848,53 @@ fn mtp_step(
     } else {
         st.ms.it = None;
     }
-    // QW4-W4 + W9: b1 tree verification across BOTH dense (`<= 2048`) and sparse QSA (`> 2048`)
-    // contexts when eligible (`n == 1`, text, rank-0 `TreePlan` matches anchor `toks[0]`).
+    // QW4-W4 + W9 + Item 2: b=1 and b=2 adaptive tree verification across dense (`<= 2048`) and
+    // sparse QSA (`> 2048`) contexts when every ready slot is eligible and has a matching `TreePlan`.
     let tree_rows = f.spec_tree_rows();
-    let tree_plan_opt: Option<saber_engine::spec_tree::TreePlan> = if n == 1
+    let max_tree_n = if super::df2::tree_b2_enabled() {
+        super::df2::TREE_MAX_B
+    } else {
+        1
+    };
+    let tree_plans_opt: Option<Vec<saber_engine::spec_tree::TreePlan>> = if (1..=max_tree_n)
+        .contains(&n)
         && tree_rows >= 2
-        && per[0].1
+        && per.iter().all(|p| p.1)
         && !adaptive
     {
-        st.slots[0].as_ref().and_then(|lv| {
-            let pl = lv.tree_plan.as_ref()?;
-            if lv.img.is_none()
-                && lv.len + tree_rows <= rk.max_ctx
-                && pl.tokens()[0] == i64::from(toks[0])
-            {
-                Some(pl.clone())
+        let mut pls = Vec::with_capacity(n);
+        let mut all_ok = true;
+        for s in 0..n {
+            if let Some(pl) = st.slots[s].as_ref().and_then(|lv| {
+                let pl = lv.tree_plan.as_ref()?;
+                if lv.img.is_none()
+                    && lv.len + tree_rows <= rk.max_ctx
+                    && pl.tokens()[0] == i64::from(toks[s])
+                {
+                    Some(pl.clone())
+                } else {
+                    None
+                }
+            }) {
+                pls.push(pl);
             } else {
-                None
+                all_ok = false;
+                break;
             }
-        })
+        }
+        if all_ok { Some(pls) } else { None }
     } else {
         None
     };
-    let (w, tree_wire) = match tree_plan_opt.as_ref() {
-        Some(pl) => (tree_rows, Some(serve::TreeWire::from_plan(pl, tree_rows))),
+    let (w, tree_wire) = match tree_plans_opt.as_ref() {
+        Some(pls) => (
+            tree_rows,
+            Some(
+                pls.iter()
+                    .map(|pl| serve::TreeWire::from_plan(pl, tree_rows))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
         None => (w, None),
     };
     let wu = w as usize;
@@ -20875,7 +21941,7 @@ fn mtp_step(
         };
         let ok = if df2_mode {
             super::df2spec::on(f)
-                && tree_plan_opt.is_none()
+                && tree_plans_opt.is_none()
                 && n >= 1
                 && w > 1
                 && w <= 8
@@ -20884,7 +21950,7 @@ fn mtp_step(
                 && kn < super::df2::BLOCK as u32
                 && samp.iter().all(|s| {
                     let (p, pen, _) = serve::row_req(s);
-                    super::dstep::ahead_sampling_ok(&p, &pen)
+                    super::dstep::ahead_sampling_ok_df2(&p, &pen)
                 })
         } else {
             let chain_ok = rk
@@ -20915,9 +21981,15 @@ fn mtp_step(
         if ok {
             // the row blocks in pool-slot order (row = slot x w + j)
             let mut blocks = vec![[0u32; 8]; n * wu];
+            let mut pres = vec![0u32; n];
+            let mut any_pres = false;
             for (i, s) in samp.iter_mut().enumerate() {
                 let slot = per[i].0;
                 let params = saber_serve::sampler::RowParams::resolve(&s.params, VOCAB as usize);
+                if params.presence_penalty > 0.0 {
+                    pres[slot] = params.presence_penalty.to_bits();
+                    any_pres = true;
+                }
                 if s.params.seed.is_none() && !params.is_greedy() {
                     s.params.seed = Some(ahead_seed());
                 }
@@ -20928,7 +22000,10 @@ fn mtp_step(
                     blocks[slot * wu + j] = super::dstep::row_block(&params, false, 0, key);
                 }
             }
-            ah = Some(super::dstep::AheadCmd { blocks, kn });
+            if !any_pres {
+                pres.clear();
+            }
+            ah = Some(super::dstep::AheadCmd { blocks, kn, pres });
         }
     }
     let ahead_step = ah.is_some();
@@ -20964,15 +22039,19 @@ fn mtp_step(
         .unwrap_or_default();
     let mut walks = Vec::with_capacity(per.len());
     let mut dense_rows = Vec::new();
-    let mut tree_path_rows: Option<Vec<usize>> = None;
-    if let Some(plan) = tree_plan_opt.as_ref() {
-        let rows = &outs[0..wu];
-        let (wk, path_rows) = verify::walk_tree_slot(sampler, rows, plan, &samp[0]);
-        if let Some(u_row) = wk.dense {
-            dense_rows.push(u_row as u32);
+    let mut tree_path_rows: Option<Vec<Vec<usize>>> = None;
+    if let Some(plans) = tree_plans_opt.as_ref() {
+        let mut paths = vec![Vec::new(); n];
+        for (i, &(slot, _)) in per.iter().enumerate() {
+            let rows = &outs[slot * wu..(slot + 1) * wu];
+            let (wk, path_rows) = verify::walk_tree_slot(sampler, rows, &plans[slot], &samp[i]);
+            if let Some(u_row) = wk.dense {
+                dense_rows.push((slot * wu + u_row) as u32);
+            }
+            paths[slot] = path_rows;
+            walks.push(wk);
         }
-        tree_path_rows = Some(path_rows);
-        walks.push(wk);
+        tree_path_rows = Some(paths);
     } else {
         for (i, &(slot, may)) in per.iter().enumerate() {
             let rows = &outs[slot * wu..(slot + 1) * wu];
@@ -21001,17 +22080,24 @@ fn mtp_step(
                 stage: dense_stage,
             },
         )?;
-        if let (Some(plan), Some(path_rows)) = (tree_plan_opt.as_ref(), tree_path_rows.as_ref()) {
-            if let Some(u_row) = walks[0].dense {
-                verify::dense_decide_tree(
-                    sampler,
-                    &mut walks[0],
-                    path_rows,
-                    &outs[u_row],
-                    dn[0].clone(),
-                    plan,
-                    &samp[0],
-                );
+        if let (Some(plans), Some(paths)) = (tree_plans_opt.as_ref(), tree_path_rows.as_ref()) {
+            for (i, &(slot, _)) in per.iter().enumerate() {
+                if let Some(u_row) = walks[i].dense {
+                    let r = (slot * wu + u_row) as u32;
+                    let k = dense_rows
+                        .iter()
+                        .position(|&x| x == r)
+                        .context("tree dense row")?;
+                    verify::dense_decide_tree(
+                        sampler,
+                        &mut walks[i],
+                        &paths[slot],
+                        &outs[r as usize],
+                        dn[k].clone(),
+                        &plans[slot],
+                        &samp[i],
+                    );
+                }
             }
         } else {
             for (i, &(slot, may)) in per.iter().enumerate() {
@@ -21116,7 +22202,7 @@ fn mtp_step(
         };
         let rep_drafted = if !may {
             0
-        } else if tree_plan_opt.is_some() {
+        } else if tree_plans_opt.is_some() {
             (super::df2spec::BLOCK - 1) as u32
         } else {
             w - 1
@@ -21157,7 +22243,11 @@ fn mtp_step(
         kn,
         redo,
         dchk,
-        tree_path: tree_path_rows.map(|v| v.into_iter().map(|r| r as u8).collect()),
+        tree_path: tree_path_rows.map(|ps| {
+            ps.into_iter()
+                .map(|v| v.into_iter().map(|r| r as u8).collect())
+                .collect()
+        }),
     });
     Ok(())
 }
@@ -21356,6 +22446,13 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, recs: &PackRecs, f: &FnFlags) -> anyhow::R
             emb_buf.len() as f64 / 1_048_576.0,
             super::dstep::WIN_BYTES,
         );
+        // Track C1: MUST be coherent pinned memory (`hipHostMallocCoherent | hipHostMallocMapped`)
+        // so CPU updates (`pen_set`, `pen_swap`, `pen_zero`) are immediately visible to GPU L2 reads
+        // in `qw4_df2_walk_w8_pen` without stale cache lines across steps or slot swaps.
+        let mut pen_bits = rk
+            .hip
+            .host_malloc_coherent(super::dstep::PEN_BITS_BYTES as u64)?;
+        pen_bits.as_mut_slice().fill(0);
         rk.ahead = Some(AheadRt {
             ctr,
             dev,
@@ -21371,6 +22468,7 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, recs: &PackRecs, f: &FnFlags) -> anyhow::R
             early,
             df2_mode: true,
             emb_pin: Some((emb_buf, q_ptr, sc_ptr)),
+            pen_bits: Some(pen_bits),
             c: super::dstep::AheadCounts::default(),
         });
         return Ok(());
@@ -21467,6 +22565,7 @@ fn ahead_alloc(rk: &mut Rank<'_, '_>, recs: &PackRecs, f: &FnFlags) -> anyhow::R
         early,
         df2_mode: false,
         emb_pin: None,
+        pen_bits: None,
         c: super::dstep::AheadCounts::default(),
     });
     Ok(())
@@ -21518,11 +22617,11 @@ fn ahead_walk_kernel_tp(df2_mode: bool, tp: u32) -> anyhow::Result<super::dstep:
 #[allow(clippy::too_many_arguments)]
 fn df2_ahead_issue(
     rk: &mut Rank<'_, '_>,
-    f: &FnFlags,
     ah: &super::dstep::AheadCmd,
     pos0: &[u32],
     drafts: &[Vec<u32>],
     w: u32,
+    tree_rows: u32,
     couple: &[super::couple::CoupleRow],
 ) -> anyhow::Result<()> {
     use super::dstep::{AheadRt, Issued, AHEAD_ROWS};
@@ -21560,7 +22659,10 @@ fn df2_ahead_issue(
             }
         }
         for (i, d) in drafts.iter().enumerate() {
-            let sq = wk.sq_block((i * wu) as u32, w, (wu - 1) as u32, d);
+            let mut sq = wk.sq_block((i * wu) as u32, w, (wu - 1) as u32, d);
+            if sq.len() > 10 {
+                sq[10] = ah.pres.get(i).copied().unwrap_or(0);
+            }
             for (q, x) in sq.iter().enumerate() {
                 let o = AheadRt::SQ + i * (wk.sq_words * 4) + 4 * q;
                 b[o..o + 4].copy_from_slice(&x.to_le_bytes());
@@ -21576,10 +22678,17 @@ fn df2_ahead_issue(
             stream: &rk.dev.stream,
         }])?;
     }
-    let (base, ctr, emb_q_dev, emb_sc_dev) = {
+    let (base, ctr, emb_q_dev, emb_sc_dev, pen_ptr) = {
         let a = rk.ahead.as_ref().context("FN119: the ahead")?;
         let &(_, q_ptr, sc_ptr) = a.emb_pin.as_ref().context("Wave 2B: emb_pin missing")?;
-        (a.dev.addr().as_u64(), a.ctr.addr().as_u64(), q_ptr, sc_ptr)
+        let pp = a.pen_bits.as_ref().map_or(0, |p| p.addr() as u64);
+        (
+            a.dev.addr().as_u64(),
+            a.ctr.addr().as_u64(),
+            q_ptr,
+            sc_ptr,
+            pp,
+        )
     };
     let (rp, sq, out, rowout) = (
         base + AheadRt::RP as u64,
@@ -21587,17 +22696,25 @@ fn df2_ahead_issue(
         base + AheadRt::OUT as u64,
         base + AheadRt::ROWOUT as u64,
     );
+    let has_pres = ah.pres.iter().any(|&x| x != 0) && pen_ptr != 0;
     if rk.tp == 1 {
         let seam_b = seam + (dp_rows_max * SEAM_K * 8) as u64;
-        ahead_launch_in(
-            rk,
-            wk.plugin,
-            wk.symbol,
-            [n as u32, 1, 1],
-            32 * wk.waves,
-            &[seam, seam_b, rp, sq, out, rowout],
-            &[n as i32],
-        )?;
+        if has_pres {
+            rk.df2
+                .as_mut()
+                .context("Wave 2B: no df2")?
+                .launch_walk_pen_tp1(&rk.dev.stream, n, seam, seam_b, rp, sq, pen_ptr, out, rowout)?;
+        } else {
+            ahead_launch_in(
+                rk,
+                wk.plugin,
+                wk.symbol,
+                [n as u32, 1, 1],
+                32 * wk.waves,
+                &[seam, seam_b, rp, sq, out, rowout],
+                &[n as i32],
+            )?;
+        }
     } else {
         let woff = super::dstep::win_off(rk.pair.mb);
         let r = rk.rank as usize;
@@ -21611,15 +22728,34 @@ fn df2_ahead_issue(
             &[seam, win_peer, ctr],
             &[super::dstep::push_rows(n, wu) as i32, AHEAD_ROWS as i32],
         )?;
-        ahead_launch_in(
-            rk,
-            wk.plugin,
-            wk.symbol,
-            [n as u32, 1, 1],
-            32 * wk.waves,
-            &[seam, win_own, ctr, rp, sq, out, rowout],
-            &[n as i32, AHEAD_ROWS as i32],
-        )?;
+        if has_pres {
+            rk.df2
+                .as_mut()
+                .context("Wave 2B: no df2")?
+                .launch_walk_pen_tp2(
+                    &rk.dev.stream,
+                    n,
+                    seam,
+                    win_own,
+                    ctr,
+                    rp,
+                    sq,
+                    pen_ptr,
+                    out,
+                    rowout,
+                    AHEAD_ROWS as i32,
+                )?;
+        } else {
+            ahead_launch_in(
+                rk,
+                wk.plugin,
+                wk.symbol,
+                [n as u32, 1, 1],
+                32 * wk.waves,
+                &[seam, win_own, ctr, rp, sq, out, rowout],
+                &[n as i32, AHEAD_ROWS as i32],
+            )?;
+        }
     }
     {
         let a = rk.ahead.as_ref().context("FN119: the ahead")?;
@@ -21644,7 +22780,6 @@ fn df2_ahead_issue(
             },
         ])?;
     }
-    let tree_rows = if n == 1 { f.spec_tree_rows() } else { 0 };
     let k_out = ah.kn as usize;
     let round_ok = rk.df2.as_mut().context("Wave 2B: no df2")?.issue_ahead(
         &rk.dev.stream,
@@ -22745,7 +23880,7 @@ fn resolve_pending(
             .df2
             .as_mut()
             .context("Wave 2B: no df2")?
-            .sync_and_read_ahead(n, kn as usize, kept, 0, None, 0)?;
+            .sync_and_read_ahead(n, kn as usize, kept, &[], &[], 0)?;
         df2_round_post(rk, st, dr)?;
     } else {
         let raw = resolve_ids(rk, kn, bucket)?;
@@ -23103,7 +24238,120 @@ fn run_batch(
     res: &mut Vec<saber_sched::SeqStep>,
     post: &mut Vec<Cmd>,
 ) -> anyhow::Result<()> {
-    if batch.phase == Phase::Prefill {
+    if batch.phase == Phase::Prefill && batch.slots.len() > 1 {
+        // Item 1 (Batched Ragged Prefill): issue all waiting dense-band prompts in one command.
+        let mut items = Vec::with_capacity(batch.slots.len());
+        let mut meta = Vec::with_capacity(batch.slots.len());
+        let mut lg_idx = 0u32;
+        for s in &batch.slots {
+            let slot = *seq_slot
+                .get(&s.seq)
+                .context("prefill_batch of an unadmitted sequence")?;
+            let (params, pen, rq) = serve::row_req(&s.sampling);
+            let last = s.chunk.is_none_or(|c| c.last);
+            let row_lg = if last {
+                let r = lg_idx;
+                lg_idx += 1;
+                Some(r)
+            } else {
+                None
+            };
+            items.push(serve::PrefillItem {
+                slot,
+                ids: s.input.clone(),
+                req: rq,
+                last,
+            });
+            meta.push((s, params, pen, last, row_lg));
+        }
+        let (outs, _) = lead(
+            rk,
+            em,
+            ple,
+            ph,
+            recs,
+            cfg,
+            f,
+            gr,
+            dp,
+            st,
+            &Cmd::PrefillBatch { items },
+        )?;
+        let mut sampled: Vec<
+            Option<(saber_serve::engine::TokenId, Option<saber_serve::engine::SampledLogprobs>)>,
+        > = vec![None; meta.len()];
+        let mut dense_pos: Vec<(usize, u32)> = Vec::new();
+        for (i, (s, params, pen, last, row_lg)) in meta.iter().enumerate() {
+            if *last {
+                let tok = serve::sample(sampler, &outs[i], None, params, pen, &s.sampling);
+                if tok.is_none() {
+                    dense_pos.push((i, row_lg.expect("last item has lg row")));
+                }
+                sampled[i] = tok;
+            }
+        }
+        if !dense_pos.is_empty() {
+            let rows: Vec<u32> = dense_pos.iter().map(|&(_, r)| r).collect();
+            let (_, dense_lgs) = lead(
+                rk,
+                em,
+                ple,
+                ph,
+                recs,
+                cfg,
+                f,
+                gr,
+                dp,
+                st,
+                &Cmd::Dense { rows, stage: false },
+            )?;
+            for ((i, _), d) in dense_pos.into_iter().zip(dense_lgs.into_iter()) {
+                let (s, params, pen, _, _) = &meta[i];
+                sampled[i] = serve::sample(sampler, &outs[i], Some(d), params, pen, &s.sampling);
+            }
+        }
+        for (i, (s, _, _, last, _)) in meta.into_iter().enumerate() {
+            if last {
+                let (t, lp) = sampled[i].take().context("batched prefill sampled")?;
+                // Re-read slot because earlier `Cmd::Ready` in this loop may have swapped slots!
+                let slot = *seq_slot
+                    .get(&s.seq)
+                    .context("batched prefill ready slot")?;
+                let to = st.ready as u32;
+                lead(
+                    rk,
+                    em,
+                    ple,
+                    ph,
+                    recs,
+                    cfg,
+                    f,
+                    gr,
+                    dp,
+                    st,
+                    &Cmd::Ready { slot, to },
+                )?;
+                if slot != to {
+                    for v in seq_slot.values_mut() {
+                        if *v == to {
+                            *v = slot;
+                        }
+                    }
+                    seq_slot.insert(s.seq, to);
+                }
+                if st.law.is_some() {
+                    post.push(Cmd::First {
+                        slot: to,
+                        tok: t,
+                        redo: false,
+                    });
+                }
+                res.push(serve::seq_step(s.seq, Some(t), lp));
+            } else {
+                res.push(serve::seq_step(s.seq, None, None));
+            }
+        }
+    } else if batch.phase == Phase::Prefill {
         let s = batch.slots.first().context("an empty prefill batch")?;
         let slot = *seq_slot
             .get(&s.seq)
@@ -23138,6 +24386,7 @@ fn run_batch(
             Some(super::dstep::AheadCmd {
                 blocks: vec![super::dstep::row_block(&params, false, 0, key)],
                 kn: next_k(st),
+                pres: Vec::new(),
             })
         } else {
             None
@@ -23482,17 +24731,58 @@ fn serve_job(
             // chunk's prefill overwrites the target stream the pass reads (hold 4: seven packed
             // chunks with their First passes deferred to the end read the last chunk's stream)
             let mut rcs = Vec::with_capacity(chunks.len());
-            for ch in &chunks {
-                let mut r = Vec::with_capacity(1);
+            let batch_on = std::env::var("SABER_PREFILL_BATCH").as_deref() != Ok("0");
+            let dense_lim = saber_kernels::fn19::DENSE_MAX_POS + 1;
+            let can_merge = batch_on
+                && chunks.len() > 1
+                && rk.mtp.is_none()
+                && em.dims.gqa() == 8
+                && chunks.iter().all(|ch| {
+                    ch.phase == Phase::Prefill
+                        && ch.slots.len() == 1
+                        && ch.slots[0].chunk.is_some_and(|c| {
+                            c.tokens_done_before + c.prompt_tokens <= dense_lim
+                        })
+                        && seq_slot
+                            .get(&ch.slots[0].seq)
+                            .and_then(|&sl| rk.ropes.get(sl as usize))
+                            .is_none_or(|r| r.is_none())
+                })
+                && chunks
+                    .iter()
+                    .map(|ch| ch.slots[0].input.len() as u32)
+                    .sum::<u32>()
+                    <= f.max_chunk();
+            if can_merge {
+                let merged = serve::OwnedBatch {
+                    phase: Phase::Prefill,
+                    slots: chunks.iter().map(|ch| ch.slots[0].clone()).collect(),
+                };
+                let mut r = Vec::with_capacity(chunks.len());
                 let mut pc: Vec<Cmd> = Vec::new();
                 run_batch(
-                    rk, em, ple, ph, recs, cfg, f, gr, dp, st, seq_slot, sampler, ch, &mut r,
+                    rk, em, ple, ph, recs, cfg, f, gr, dp, st, seq_slot, sampler, &merged, &mut r,
                     &mut pc,
                 )?;
                 for c in &pc {
                     lead(rk, em, ple, ph, recs, cfg, f, gr, dp, st, c)?;
                 }
-                rcs.push(StepResult::new(r));
+                for step_r in r {
+                    rcs.push(StepResult::new(vec![step_r]));
+                }
+            } else {
+                for ch in &chunks {
+                    let mut r = Vec::with_capacity(1);
+                    let mut pc: Vec<Cmd> = Vec::new();
+                    run_batch(
+                        rk, em, ple, ph, recs, cfg, f, gr, dp, st, seq_slot, sampler, ch, &mut r,
+                        &mut pc,
+                    )?;
+                    for c in &pc {
+                        lead(rk, em, ple, ph, recs, cfg, f, gr, dp, st, c)?;
+                    }
+                    rcs.push(StepResult::new(r));
+                }
             }
             *steps += 1;
             st.mixed_steps += 1;
@@ -24350,8 +25640,9 @@ fn serve_rank(
         f.fn_mixed && !f.no_fn_mixed,
         f.max_chunk(),
         f.busy_chunk(),
-        // LR-B: decode steps between two prefill chunks (0 = off)
-        f.fn_prefill_yield.unwrap_or(0),
+        // LR-B: decode steps between two prefill chunks (0 = off; default 1 when --fn-busy-chunk is set)
+        f.fn_prefill_yield
+            .unwrap_or_else(|| if f.fn_busy_chunk.is_some() { 1 } else { 0 }),
         // LR-G: lazy KV growth's headroom (0 = off; only under admission by reservation)
         f.kv_geom_tp(rk.max_ctx, rk.tp)
             .filter(|g| g.admit && g.lazy)

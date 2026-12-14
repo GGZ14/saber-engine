@@ -12,10 +12,11 @@ namespace sattn {
 
 enum class Skip { None, Wave, HalfVote };
 
-template <int GQA_, bool KV8_, bool QK8_, bool PV8_, bool LIST_, Skip SK_, bool VAHEAD_ = true, bool I8_ = false>
+template <int GQA_, bool KV8_, bool QK8_, bool PV8_, bool LIST_, Skip SK_, bool VAHEAD_ = true, bool I8_ = false,
+          bool RAGGED_ = false>
 struct PrefillSpec {
   static constexpr int GQA = GQA_;
-  static constexpr bool KV8 = KV8_, QK8 = QK8_, PV8 = PV8_, LIST = LIST_, I8 = I8_;
+  static constexpr bool KV8 = KV8_, QK8 = QK8_, PV8 = PV8_, LIST = LIST_, I8 = I8_, RAGGED = RAGGED_;
   static constexpr Skip SK = SK_;
   static constexpr int kWaves = 24, kRows = 384, kBQ = 384 / GQA, kTile = 48;
   // QSA list masks: rows of one CTA in the kbits plane ([cta][k / 8][kBitRows]); 32 holds kBQ <= 32
@@ -38,7 +39,9 @@ struct PrefillShared {
 };
 
 template <class S>
-__device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& uk) {
+__device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& uk,
+                                             const int* __restrict__ cu_q = nullptr,
+                                             const int* __restrict__ seq_slots = nullptr) {
   constexpr int GQA = S::GQA, BQ = S::kBQ, EB = S::kEB, KR = S::kKRow, VR = S::kVRow;
   __shared__ PrefillShared<S> sm;
 
@@ -46,7 +49,11 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
   const int tid = threadIdx.x, lane = tid & 31;
   const int wv = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int c = lane & 15, hh = lane >> 4;
-  const int ql = a.qrows;
+  const int q0_seq = S::RAGGED ? cu_q[seq] : seq * a.qrows;
+  const int ql = S::RAGGED ? (cu_q[seq + 1] - q0_seq) : a.qrows;
+  if constexpr (S::RAGGED) {
+    if (qb * BQ >= ql) return;
+  }
 
   const int nctx = a.ctx_len[seq];
   if (nctx <= 0) return;
@@ -63,19 +70,17 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
     ntiles = (min(nctx - ql + qmax + 1, nctx) + 47) / 48;
   }
   const int last = nkeys - 1;
-  const int* btrow = a.page_map + (long)seq * a.map_width;
+  const int bt_seq = (S::RAGGED && seq_slots) ? seq_slots[seq] : seq;
+  const int* btrow = a.page_map + (long)bt_seq * a.map_width;
 
-  // ---- this lane's row
+  // ---- this lane's row (epilogue-only coords recomputed after the tile loop to stay <= 240 VGPR)
   const int r = wv * 16 + c;
-  const int qil = r / GQA, hi = r - (r / GQA) * GQA;
+  const int qil = r / GQA;
   const int qpos = qb * BQ + qil;
-  const bool live = qpos < ql;
-  const int qrow = live ? qpos : ql - 1;
-  const int qhead = kvh * GQA + hi;
-  const long tok = (long)seq * ql + qrow;
   const int klimit = nctx - ql + qpos;  // unclamped row
-  const uint8_t* bits = nullptr;
-  if constexpr (S::LIST) bits = uk.kbits + (long)cta * uk.kstride * (S::kBitRows / 8) + qil;
+  const uint8_t* bits_base = nullptr;
+  if constexpr (S::LIST)
+    bits_base = uk.kbits + (long)cta * uk.kstride * (S::kBitRows / 8);
 
   const float kd = a.kscale ? a.kscale[seq * a.nkvh + kvh] : 1.0f;
   const float mul = (a.sm_scale * kd) * kLog2e;
@@ -84,6 +89,10 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
   f16x8 qf[S::QK8 ? 1 : 16];
   u32x2 q8[S::QK8 ? 16 : 1];
   {
+    const int hi = r - qil * GQA;
+    const int qrow = qpos < ql ? qpos : ql - 1;
+    const int qhead = kvh * GQA + hi;
+    const long tok = (long)q0_seq + qrow;
     const uint16_t* qp = (const uint16_t*)a.query + (tok * a.nqh + qhead) * kHead + 8 * hh;
 #pragma unroll
     for (int t = 0; t < 16; ++t) {
@@ -263,7 +272,7 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
       const int kb = tile * 48 + 16 * mt + 8 * hh;
       uint32_t mbyte = 0;
       if constexpr (S::LIST) {
-        mbyte = bits[(kb >> 3) * S::kBitRows];
+        mbyte = bits_base[(kb >> 3) * S::kBitRows + qil];
         if constexpr (S::SK == Skip::Wave) {
           if (!wave_any(mbyte != 0u)) continue;
         } else if constexpr (S::SK == Skip::HalfVote) {
@@ -273,9 +282,9 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
       // scores: A = K (row = key 16 mt + c, k = dims), B = Q
       f32x8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
       const SATTN_LDS typename S::KElem* krow = lds_ptr(&sm.k[(16 * mt + c) * KR + 8 * hh]);
+      if constexpr (S::QK8) {
 #pragma unroll
-      for (int t0 = 0; t0 < 16; t0 += 4) {
-        if constexpr (S::QK8) {
+        for (int t0 = 0; t0 < 16; t0 += 4) {
           u32x2 kf[4];
 #pragma unroll
           for (int i = 0; i < 4; ++i) kf[i] = *(const SATTN_LDS u32x2*)(krow + 16 * (t0 + i));
@@ -283,13 +292,16 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
 #pragma unroll
           for (int i = 0; i < 4; ++i) sc = mma8(kf[i], q8[t0 + i], sc);
           sched_fence();
-        } else {
-          f16x8 kf[4];
+        }
+      } else {
+        // Track B3: 2-wide kf staging frees 8 VGPRs to stay under gfx1201's 240-VGPR 768t cliff.
 #pragma unroll
-          for (int i = 0; i < 4; ++i) kf[i] = *(const SATTN_LDS f16x8*)(krow + 16 * (t0 + i));
+        for (int t0 = 0; t0 < 16; t0 += 2) {
+          const f16x8 kf0 = *(const SATTN_LDS f16x8*)(krow + 16 * t0);
+          const f16x8 kf1 = *(const SATTN_LDS f16x8*)(krow + 16 * (t0 + 1));
           sched_fence();
-#pragma unroll
-          for (int i = 0; i < 4; ++i) sc = mma16(kf[i], qf[t0 + i], sc);
+          sc = mma16(kf0, qf[t0], sc);
+          sc = mma16(kf1, qf[t0 + 1], sc);
           sched_fence();
         }
       }
@@ -349,25 +361,30 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
         for (int i = 0; i < 4; ++i) l = dot2_ones(pw[i], l);
         const f16x8 pb = __builtin_bit_cast(f16x8, (u32x4){pw[0], pw[1], pw[2], pw[3]});
 #pragma unroll
-        for (int g0 = 0; g0 < 16; g0 += 4) {
-          f16x8 vf[4];
-#pragma unroll
-          for (int i = 0; i < 4; ++i) vf[i] = *(const SATTN_LDS f16x8*)(vrow + (g0 + i) * 16 * VR);
+        for (int g0 = 0; g0 < 16; g0 += 2) {
+          const f16x8 vf0 = *(const SATTN_LDS f16x8*)(vrow + g0 * 16 * VR);
+          const f16x8 vf1 = *(const SATTN_LDS f16x8*)(vrow + (g0 + 1) * 16 * VR);
           sched_fence();
-#pragma unroll
-          for (int i = 0; i < 4; ++i) acc[g0 + i] = mma16(vf[i], pb, acc[g0 + i]);
+          acc[g0] = mma16(vf0, pb, acc[g0]);
+          acc[g0 + 1] = mma16(vf1, pb, acc[g0 + 1]);
           sched_fence();
         }
       }
     }
   }
 
-  // ---- epilogue: bf16 rows
+  // ---- epilogue: bf16 rows (recompute qpos/qhead/tok after tile loop)
   const float lt = l + other_half(l);
-  if (!live) return;
+  const int ep_r = wv * 16 + c;
+  const int ep_qil = ep_r / GQA;
+  const int ep_qpos = qb * BQ + ep_qil;
+  if (ep_qpos >= ql) return;
+  const int ep_hi = ep_r - ep_qil * GQA;
+  const int ep_qhead = kvh * GQA + ep_hi;
+  const long ep_tok = (long)q0_seq + ep_qpos;
   const float vd = a.vscale ? a.vscale[seq * a.nkvh + kvh] : 1.0f;
   const float inv = lt > 0.0f ? vd / lt : 0.0f;
-  uint16_t* dst = (uint16_t*)a.dst + (tok * a.nqh + qhead) * kHead + 8 * hh;
+  uint16_t* dst = (uint16_t*)a.dst + (ep_tok * a.nqh + ep_qhead) * kHead + 8 * hh;
 #pragma unroll
   for (int g = 0; g < 16; ++g) {
     f32x8 v = acc[g];

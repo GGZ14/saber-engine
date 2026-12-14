@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_attn_kv8.hip"
 source_sha256 = "b4c3a9b6f9ebd25546d6470527133519b61ec44501988d55e0f1211fe60c3da0"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "4c99121c3ef6d402710faeae63cc4de24d03c7f59ab81b53a0bde5aa327fbf5e"
+build_hash = "ab61a7046c95f59ed311ac4b2ff4b19d85d3dd936111d98927c459855979c696"
 hsaco = "flashnext_attn_kv8.hsaco"
-hsaco_sha256 = "60cae774b744d9cb4262e74a958ac5671877e740c4117c2dfb4e2af101203244"
+hsaco_sha256 = "34f593ef9f4feebeae796672c49cbd7c81501321dfd883ff2e10bd1e3464bca1"
 
 [[kernel]]
 name = "fn_attn_decode_h256_gqa12_fp8kv_nw1"
@@ -111,8 +111,8 @@ kernarg_segment_size = 136
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
 private_segment_fixed_size = 0
-vgpr_count = 238
-sgpr_count = 30
+vgpr_count = 228
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 768
 

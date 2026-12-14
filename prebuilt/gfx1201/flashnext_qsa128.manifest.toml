@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_qsa128"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_qsa128.hip"
-source_sha256 = "84114abeba45f699d8dbf620d63c0e6e562f61a8e8d25e63637360d118b1e9c9"
+source_sha256 = "98bbddbf6e161fb39fa879e8fdd369edf4029d9546931142c10fe492653e437a"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "66eeb2d57bd1d54a97592b18c421ce6fa864da243e2578bbd32f4d98b9d57401"
+build_hash = "544c3829861243851a607833c3531c1700ea358e9727b8d5a3f8876d8e40a211"
 hsaco = "flashnext_qsa128.hsaco"
-hsaco_sha256 = "2eca630532269f15cadef9b74f91244d3d8a512a3a80ab2716a2b34bbb5ba717"
+hsaco_sha256 = "353d6405e4a06343d097a244d6e7f6e2d9ad6a0b3da86d680faf4f42cda596e9"
 
 [[kernel]]
 name = "fn128_qsa_score_s1"
@@ -159,8 +159,8 @@ kernarg_segment_size = 68
 kernarg_segment_align = 8
 group_segment_fixed_size = 32768
 private_segment_fixed_size = 0
-vgpr_count = 135
-sgpr_count = 24
+vgpr_count = 140
+sgpr_count = 27
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -232,7 +232,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 32768
 private_segment_fixed_size = 0
 vgpr_count = 174
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

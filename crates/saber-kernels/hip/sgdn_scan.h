@@ -29,12 +29,14 @@ struct ScanLds {
 };
 static_assert(sizeof(ScanLds) == 60928, "the scan's LDS budget");
 
-template <int KIND, int GATE>
+template <int KIND, int GATE, bool IDX = false>
 __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16* __restrict__ k,
                                            const u16* __restrict__ v, const u16* __restrict__ a_mat,
                                            const float* __restrict__ gcs, const float* __restrict__ beta,
                                            const void* __restrict__ h0v, u16* __restrict__ o, void* __restrict__ htv,
-                                           const int* __restrict__ cu, int H, int Hg, float scale) {
+                                           const int* __restrict__ cu, int H, int Hg, float scale,
+                                           const int* __restrict__ h0_idx = nullptr,
+                                           const int* __restrict__ ht_idx = nullptr) {
   typedef typename StateElem<KIND>::type ST;
   __shared__ __attribute__((aligned(16))) ScanLds L;
   const int bv = blockIdx.x, hv = blockIdx.y, nq = blockIdx.z;
@@ -49,7 +51,8 @@ __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16*
   const int tb = cu[nq], te = cu[nq + 1];
 
   // ---- prologue: the state from h0, transposed into registers, and its bf16 copy in LDS
-  const ST* h0 = (const ST*)h0v + ((long)nq * H + hv) * kDim * kDim;
+  const long s0 = IDX ? (long)h0_idx[nq] : (long)nq;
+  const ST* h0 = (const ST*)h0v + (s0 * H + hv) * kDim * kDim;
   f32x8 St[4];
 #pragma unroll
   for (int t = 0; t < 4; ++t) {
@@ -341,7 +344,8 @@ __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16*
   }
 
   // ---- the final state
-  ST* ht = (ST*)htv + ((long)nq * H + hv) * kDim * kDim;
+  const long st_s = IDX ? (long)ht_idx[nq] : (long)nq;
+  ST* ht = (ST*)htv + (st_s * H + hv) * kDim * kDim;
 #pragma unroll
   for (int t = 0; t < 4; ++t) {
     const int KT = kt0 + t / 2, VT = vt0 + t % 2;
@@ -367,12 +371,14 @@ struct ScanLds32 {
   float ge[kChunk], gv[kChunk], rs[kChunk], bt[kChunk];
 };
 
-template <int KIND, int GATE>
+template <int KIND, int GATE, bool IDX = false>
 __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const u16* __restrict__ k,
                                                const u16* __restrict__ v, const u16* __restrict__ a_mat,
                                                const float* __restrict__ gcs, const float* __restrict__ beta,
                                                const void* __restrict__ h0v, u16* __restrict__ o, void* __restrict__ htv,
-                                               const int* __restrict__ cu, int H, int Hg, float scale) {
+                                               const int* __restrict__ cu, int H, int Hg, float scale,
+                                               const int* __restrict__ h0_idx = nullptr,
+                                               const int* __restrict__ ht_idx = nullptr) {
   typedef typename StateElem<KIND>::type ST;
   __shared__ __attribute__((aligned(16))) ScanLds32 L;
   const int bv = blockIdx.x, hv = blockIdx.y, nq = blockIdx.z;
@@ -386,7 +392,8 @@ __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const 
   const int kt0 = 2 * (wave >> 1);     // state tiles: k tiles kt0, kt0+1 x v tile vt
   const int tb = cu[nq], te = cu[nq + 1];
 
-  const ST* h0 = (const ST*)h0v + ((long)nq * H + hv) * kDim * kDim;
+  const long s0 = IDX ? (long)h0_idx[nq] : (long)nq;
+  const ST* h0 = (const ST*)h0v + (s0 * H + hv) * kDim * kDim;
   f32x8 St[2];
 #pragma unroll
   for (int kt = 0; kt < 2; ++kt) {
@@ -641,7 +648,8 @@ __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const 
     lds_sync();
   }
 
-  ST* ht = (ST*)htv + ((long)nq * H + hv) * kDim * kDim;
+  const long st_s = IDX ? (long)ht_idx[nq] : (long)nq;
+  ST* ht = (ST*)htv + (st_s * H + hv) * kDim * kDim;
 #pragma unroll
   for (int kt = 0; kt < 2; ++kt) {
     const int KT = kt0 + kt;
@@ -667,4 +675,22 @@ __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const 
       sgdn::cbf q, sgdn::cbf k, sgdn::cbf v, sgdn::cbf a_mat, sgdn::cf32 gcs, sgdn::cf32 beta, sgdn::cany h0,  \
       sgdn::wbf o, sgdn::wany ht, sgdn::ci32 cu, int h, int hg, float scale) {                                \
     sgdn::chunk_scan_v32<KIND, GATE>(q, k, v, a_mat, gcs, beta, h0, o, ht, cu, h, hg, scale);                  \
+  }
+
+#define SGDN_SCAN_IDX_KERNEL(NAME, KIND, GATE)                                                                 \
+  extern "C" __global__ __launch_bounds__(256) void NAME(                                                     \
+      sgdn::cbf q, sgdn::cbf k, sgdn::cbf v, sgdn::cbf a_mat, sgdn::cf32 gcs, sgdn::cf32 beta, sgdn::cany h0,  \
+      sgdn::wbf o, sgdn::wany ht, sgdn::ci32 cu, int h, int hg, float scale, sgdn::ci32 h0_idx,                \
+      sgdn::ci32 ht_idx) {                                                                                     \
+    sgdn::chunk_scan<KIND, GATE, true>(q, k, v, a_mat, gcs, beta, h0, o, ht, cu, h, hg, scale, h0_idx,         \
+                                       ht_idx);                                                                \
+  }
+
+#define SGDN_SCAN_V32_IDX_KERNEL(NAME, KIND, GATE)                                                             \
+  extern "C" __global__ __launch_bounds__(256) void NAME(                                                     \
+      sgdn::cbf q, sgdn::cbf k, sgdn::cbf v, sgdn::cbf a_mat, sgdn::cf32 gcs, sgdn::cf32 beta, sgdn::cany h0,  \
+      sgdn::wbf o, sgdn::wany ht, sgdn::ci32 cu, int h, int hg, float scale, sgdn::ci32 h0_idx,                \
+      sgdn::ci32 ht_idx) {                                                                                     \
+    sgdn::chunk_scan_v32<KIND, GATE, true>(q, k, v, a_mat, gcs, beta, h0, o, ht, cu, h, hg, scale, h0_idx,     \
+                                           ht_idx);                                                            \
   }

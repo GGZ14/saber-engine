@@ -535,6 +535,31 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
         for (int i = 0; i < 4; ++i) sc = mma16(kf[i], SATTN_QF(4 * g + i), sc);
         sched_fence();
       }
+    } else if constexpr (!S::KV8) {
+      // Track B3: 2-wide K staging for bf16kv frees 16 VGPRs (eliminates 28B/16B spills while
+      // preserving 20,480 B LDS = 3 WGs/CU occupancy and exact mma16 chain order).
+      KRaw kr[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) kr[i] = *(const KRaw*)(kp + 16 * EB * i);
+#ifdef SATTN_OPT_QV_LDS
+      v_ahead_prefetch();
+#endif
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+        sched_fence();
+        f16x8 kf[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) kf[i] = bf16x8_to_f16(kr[i]);
+        sched_fence();
+        if (g + 1 < 8) {
+#pragma unroll
+          for (int i = 0; i < 2; ++i) kr[i] = *(const KRaw*)(kp + 16 * EB * (2 * (g + 1) + i));
+        }
+        sched_fence();
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sc = mma16(kf[i], SATTN_QF(2 * g + i), sc);
+      }
+      sched_fence();
     } else {
       KRaw kr[4];
       k_load(kr, 0);
@@ -603,15 +628,27 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
     const f16x8 pb = __builtin_bit_cast(f16x8, (u32x4){pw[0], pw[1], pw[2], pw[3]});
     // A = V^T (row = dim 16 g + c, k = keys 8 h ..), B = P
     const SATTN_LDS _Float16* vrow = lds_ptr(&sm.vt[c * VR + 8 * hh]);
+    if constexpr (!S::KV8 || NW == 3) {
 #pragma unroll
-    for (int g0 = 0; g0 < 16; g0 += 4) {
-      f16x8 vf[4];
+      for (int g0 = 0; g0 < 16; g0 += 2) {
+        const f16x8 vf0 = *(const SATTN_LDS f16x8*)(vrow + g0 * 16 * VR);
+        const f16x8 vf1 = *(const SATTN_LDS f16x8*)(vrow + (g0 + 1) * 16 * VR);
+        sched_fence();
+        acc[g0] = mma16(vf0, pb, acc[g0]);
+        acc[g0 + 1] = mma16(vf1, pb, acc[g0 + 1]);
+        sched_fence();
+      }
+    } else {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) vf[i] = *(const SATTN_LDS f16x8*)(vrow + (g0 + i) * 16 * VR);
-      sched_fence();
+      for (int g0 = 0; g0 < 16; g0 += 4) {
+        f16x8 vf[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) acc[g0 + i] = mma16(vf[i], pb, acc[g0 + i]);
-      sched_fence();
+        for (int i = 0; i < 4; ++i) vf[i] = *(const SATTN_LDS f16x8*)(vrow + (g0 + i) * 16 * VR);
+        sched_fence();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[g0 + i] = mma16(vf[i], pb, acc[g0 + i]);
+        sched_fence();
+      }
     }
   }
 

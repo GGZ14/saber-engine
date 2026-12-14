@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "qw4_df2_tp2"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/qw4_df2_tp2.hip"
-source_sha256 = "ccbdd73b8c74bca000d7da90791ab6b8371b00815a3cd0731758ca0a115b9116"
+source_sha256 = "1333373940d0bfc4140f5fd61b474a28b5311c04a4cc4aec7c88d014c4c5e803"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "92849f983c5ab79de2717b13d251ff01e49fb1cfe9ff57f04c6eb5413920d719"
+build_hash = "7a0036ed11ef968ea62013173dea4b1d7a97495bb1c39b04c15f145a077a39b1"
 hsaco = "qw4_df2_tp2.hsaco"
-hsaco_sha256 = "5a0c8edecdc307fc53f7756e6436fdc93e425031e865a5d37fadfcf7d908df03"
+hsaco_sha256 = "58ca84a873e7e5f75cf0e0e17f147705f4c45dfefe0004579f4fe234a3d3a72c"
 
 [[kernel]]
 name = "qw4_df2_anch_emb_i8"
@@ -1015,6 +1015,66 @@ offset = 96
 size = 4
 value_kind = "by_value"
 name = "s_bank_stride"
+
+[[kernel]]
+name = "qw4_df2_draw_walk_w8_pen"
+symbol = "qw4_df2_draw_walk_w8_pen.kd"
+kernarg_segment_size = 60
+kernarg_segment_align = 8
+group_segment_fixed_size = 16516
+private_segment_fixed_size = 0
+vgpr_count = 68
+sgpr_count = 47
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "seam_a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "seam_b"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rp"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "sq"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "pen_bits"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "rowout"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "nseq"
 
 [[kernel]]
 name = "qw4_df2_hnr_ring5_bf16"
@@ -2785,3 +2845,75 @@ offset = 72
 size = 8
 value_kind = "global_buffer"
 name = "ctr"
+
+[[kernel]]
+name = "qw4_df2_walk_w8_pen"
+symbol = "qw4_df2_walk_w8_pen.kd"
+kernarg_segment_size = 72
+kernarg_segment_align = 8
+group_segment_fixed_size = 16516
+private_segment_fixed_size = 0
+vgpr_count = 68
+sgpr_count = 47
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "seam_a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "win"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "ctr"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "rp"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sq"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "pen_bits"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "rowout"
+
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "nseq"
+
+[[kernel.arg]]
+offset = 68
+size = 4
+value_kind = "by_value"
+name = "rows_max"

@@ -204,7 +204,8 @@ __device__ __forceinline__ void fn128_qsa_score_wmma_wide_body(
   const int gvis = (int)((pmax + 1) >> 2);
   if (g_block >= gvis) return;
   const int seq = r0 / rows_per_seq;
-  for (int i = tid; i < 32 * QSA_IDX_H * (QSA_IDX_D / 8); i += 256) {
+  const int q_vecs = (nr <= 16 ? 16 : 32) * QSA_IDX_H * (QSA_IDX_D / 8);
+  for (int i = tid; i < q_vecs; i += 256) {
     const int row = i >> 6, h = (i >> 4) & 3, vec = i & 15;
     uint4 v = make_uint4(0u, 0u, 0u, 0u);
     if (row < nr)
@@ -216,6 +217,7 @@ __device__ __forceinline__ void fn128_qsa_score_wmma_wide_body(
   const int l15 = lane & 15;
   const int swiz = l15 & 7;
   const int col_local = wave * 16 + l15;
+  const bool half_rows = (nr <= 16);
   for (int gs = 0; gs < GSTEPS; ++gs) {
     const int g0 = g_block + gs * 128;
     if (g0 >= gvis) break;
@@ -229,44 +231,72 @@ __device__ __forceinline__ void fn128_qsa_score_wmma_wide_body(
       const uint4 kv = kp[k * 2 + kh];
       __builtin_memcpy(&kr[k], &kv, 16);
     }
-    qsa_floatx8 sacc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    qsa_floatx8 sacc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (half_rows) {
+      qsa_floatx8 sacc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
-    for (int h = 0; h < QSA_IDX_H; ++h) {
-      qsa_floatx8 dot0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      qsa_floatx8 dot1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      const uint4 *qbase0 = &sq[(l15 * QSA_IDX_H + h) * 16];
-      const uint4 *qbase1 = &sq[((16 + l15) * QSA_IDX_H + h) * 16];
+      for (int h = 0; h < QSA_IDX_H; ++h) {
+        qsa_floatx8 dot0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const uint4 *qbase0 = &sq[(l15 * QSA_IDX_H + h) * 16];
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        const int idx = (k * 2 + kh) ^ swiz;
-        const uint4 qv0 = qbase0[idx];
-        const uint4 qv1 = qbase1[idx];
-        qsa_bf16x8 qa0, qa1;
-        __builtin_memcpy(&qa0, &qv0, 16);
-        __builtin_memcpy(&qa1, &qv1, 16);
-        dot0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa0, kr[k], dot0);
-        dot1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa1, kr[k], dot1);
+        for (int k = 0; k < 8; ++k) {
+          const int idx = (k * 2 + kh) ^ swiz;
+          const uint4 qv0 = qbase0[idx];
+          qsa_bf16x8 qa0;
+          __builtin_memcpy(&qa0, &qv0, 16);
+          dot0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa0, kr[k], dot0);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sacc0[e] = sacc0[e] + fmaxf(dot0[e], 0.f);
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        sacc0[e] = sacc0[e] + fmaxf(dot0[e], 0.f);
-        sacc1[e] = sacc1[e] + fmaxf(dot1[e], 0.f);
+        const int rr0 = kh * 8 + e;
+        if (rr0 < nr) {
+          const int r = r0 + rr0;
+          const int vis = (int)((pos[r] + 1) >> 2);
+          if (col < vis) scores[(long)r * sstride + col] = __fdiv_rn(sacc0[e], 11.3137083053588867f);
+        }
       }
-    }
+    } else {
+      qsa_floatx8 sacc0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      qsa_floatx8 sacc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+      for (int h = 0; h < QSA_IDX_H; ++h) {
+        qsa_floatx8 dot0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        qsa_floatx8 dot1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const uint4 *qbase0 = &sq[(l15 * QSA_IDX_H + h) * 16];
+        const uint4 *qbase1 = &sq[((16 + l15) * QSA_IDX_H + h) * 16];
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      const int rr0 = kh * 8 + e;
-      if (rr0 < nr) {
-        const int r = r0 + rr0;
-        const int vis = (int)((pos[r] + 1) >> 2);
-        if (col < vis) scores[(long)r * sstride + col] = __fdiv_rn(sacc0[e], 11.3137083053588867f);
+        for (int k = 0; k < 8; ++k) {
+          const int idx = (k * 2 + kh) ^ swiz;
+          const uint4 qv0 = qbase0[idx];
+          const uint4 qv1 = qbase1[idx];
+          qsa_bf16x8 qa0, qa1;
+          __builtin_memcpy(&qa0, &qv0, 16);
+          __builtin_memcpy(&qa1, &qv1, 16);
+          dot0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa0, kr[k], dot0);
+          dot1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa1, kr[k], dot1);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          sacc0[e] = sacc0[e] + fmaxf(dot0[e], 0.f);
+          sacc1[e] = sacc1[e] + fmaxf(dot1[e], 0.f);
+        }
       }
-      const int rr1 = 16 + kh * 8 + e;
-      if (rr1 < nr) {
-        const int r = r0 + rr1;
-        const int vis = (int)((pos[r] + 1) >> 2);
-        if (col < vis) scores[(long)r * sstride + col] = __fdiv_rn(sacc1[e], 11.3137083053588867f);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int rr0 = kh * 8 + e;
+        if (rr0 < nr) {
+          const int r = r0 + rr0;
+          const int vis = (int)((pos[r] + 1) >> 2);
+          if (col < vis) scores[(long)r * sstride + col] = __fdiv_rn(sacc0[e], 11.3137083053588867f);
+        }
+        const int rr1 = 16 + kh * 8 + e;
+        if (rr1 < nr) {
+          const int r = r0 + rr1;
+          const int vis = (int)((pos[r] + 1) >> 2);
+          if (col < vis) scores[(long)r * sstride + col] = __fdiv_rn(sacc1[e], 11.3137083053588867f);
+        }
       }
     }
   }
@@ -899,37 +929,18 @@ __device__ __forceinline__ void fn128_union_bm_body(
   const int ns = g_last - g_span + 1;
   if (ns > 16 || g_span > BM128_MAX_GROUPS) __builtin_trap();
 
-  const int nwords = (g_span + 1) >> 1;
-  for (int i = tid; i < nwords; i += NT) bm32[i] = 0u;
-  __syncthreads();
-
-  for (int i = tid; i < nr * QSA_TOPK; i += NT) {
-    const int rr = i >> 9;
-    const int x = sel[(long)(r0 + rr) * QSA_TOPK + (i & 511)];
-    if (x >= 0) {
-      if (x < g_span) {
-        atomicOr(&bm32[x >> 1], (1u << rr) << ((x & 1) * 16));
-      } else if (x <= g_last) {
-        atomicOr(&span_m[x - g_span], 1u << rr);
-      }
-    }
-  }
-  __syncthreads();
-
   int *ks = kslot + (long)c * kstride;
   unsigned *km = kmask + (long)c * kstride;
   const int *btr = bt + (long)seq * max_blocks;
   const unsigned lmask = (1u << lane) - 1u;
   int nown = 0;
 
-  for (int base = 0; base < g_span; base += NT) {
-    const int x = base + tid;
-    unsigned wv = 0u;
-    if (x < g_span) {
-      const unsigned word = bm32[x >> 1];
-      wv = (x & 1) ? (word >> 16) : (word & 0xFFFFu);
-    }
-    const bool has = (wv != 0u);
+  // Track B2: O(1) fast path for nr == 1 (b=1 w=1): sel[r0*512..+512] is already strictly
+  // ascending distinct group indices, skipping bm32 zeroing, atomics, and O(ctx) scan barriers.
+  if (nr == 1 && NT == QSA_TOPK) {
+    const int x = sel[(long)r0 * QSA_TOPK + tid];
+    const bool has = (x >= 0 && x < g_span);
+    if (x == g_span) span_m[0] = 1u;
     const unsigned bal = (unsigned)__ballot(has);
     if (lane == 0) wcnt[wave] = __popc(bal);
     __syncthreads();
@@ -937,16 +948,60 @@ __device__ __forceinline__ void fn128_union_bm_body(
     if (tile_tot > 0) {
       const int woff = fn128_wsum(lane < wave ? wcnt[lane] : 0);
       if (has) {
-        const int u = nown + woff + __popc(bal & lmask);
-        u_mask[u] = (unsigned short)wv;
+        const int u = woff + __popc(bal & lmask);
+        u_mask[u] = 1u;
         const int page = btr[x >> 2];
         const int kbase = page * 16 + 4 * (x & 3);
         *(int4 *)(ks + 4 * u) = make_int4(kbase, kbase + 1, kbase + 2, kbase + 3);
-        *(uint4 *)(km + 4 * u) = make_uint4(wv, wv, wv, wv);
+        *(uint4 *)(km + 4 * u) = make_uint4(1u, 1u, 1u, 1u);
       }
-      nown += tile_tot;
+      nown = tile_tot;
     }
     __syncthreads();
+  } else {
+    const int nwords = (g_span + 1) >> 1;
+    for (int i = tid; i < nwords; i += NT) bm32[i] = 0u;
+    __syncthreads();
+
+    for (int i = tid; i < nr * QSA_TOPK; i += NT) {
+      const int rr = i >> 9;
+      const int x = sel[(long)(r0 + rr) * QSA_TOPK + (i & 511)];
+      if (x >= 0) {
+        if (x < g_span) {
+          atomicOr(&bm32[x >> 1], (1u << rr) << ((x & 1) * 16));
+        } else if (x <= g_last) {
+          atomicOr(&span_m[x - g_span], 1u << rr);
+        }
+      }
+    }
+    __syncthreads();
+
+    for (int base = 0; base < g_span; base += NT) {
+      const int x = base + tid;
+      unsigned wv = 0u;
+      if (x < g_span) {
+        const unsigned word = bm32[x >> 1];
+        wv = (x & 1) ? (word >> 16) : (word & 0xFFFFu);
+      }
+      const bool has = (wv != 0u);
+      const unsigned bal = (unsigned)__ballot(has);
+      if (lane == 0) wcnt[wave] = __popc(bal);
+      __syncthreads();
+      const int tile_tot = fn128_wsum(lane < NW ? wcnt[lane] : 0);
+      if (tile_tot > 0) {
+        const int woff = fn128_wsum(lane < wave ? wcnt[lane] : 0);
+        if (has) {
+          const int u = nown + woff + __popc(bal & lmask);
+          u_mask[u] = (unsigned short)wv;
+          const int page = btr[x >> 2];
+          const int kbase = page * 16 + 4 * (x & 3);
+          *(int4 *)(ks + 4 * u) = make_int4(kbase, kbase + 1, kbase + 2, kbase + 3);
+          *(uint4 *)(km + 4 * u) = make_uint4(wv, wv, wv, wv);
+        }
+        nown += tile_tot;
+      }
+      __syncthreads();
+    }
   }
 
   const int nu = nown + ns;

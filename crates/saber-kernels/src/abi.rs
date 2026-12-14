@@ -1009,6 +1009,10 @@ const SABER_ARGS: ArgKind = ArgKind::Struct {
 /// `saber_attn_prefill_kernel(const SABERArgs a)`.
 pub const SIG_SABER_ATTN_PREFILL: &[SigArg] = &[a("args", SABER_ARGS)];
 
+/// Item 1: ragged multi-sequence prefill attention `(SABERArgs args, const int* cu_q, const int* seq_slots)`.
+pub const SIG_SABER_ATTN_PREFILL_RAGGED: &[SigArg] =
+    &[a("args", SABER_ARGS), a("cu_q", Buffer), a("seq_slots", Buffer)];
+
 /// `saber_attn_decode_kernel(const SABERArgs a, int splits)`. `splits` is passed a SECOND time
 /// outside the struct: the struct's own `splits` is the caller's request (0 = "use the split
 /// law") and this one is what the law answered.
@@ -1540,6 +1544,47 @@ pub const SIG_QW4_GDN_TREE16_NR8B: &[SigArg] = &[
     a("i8sg", Buffer),
 ];
 
+/// Track B1: VS>1 GDN tree16_nr8b (`SIG_QW4_GDN_TREE16_NR8B` + per-head arrival counter `i8ctr`).
+pub const SIG_QW4_GDN_TREE16_NR8B_VS: &[SigArg] = &[
+    a("q", Buffer),
+    a("k", Buffer),
+    a("v", Buffer),
+    a("av", Buffer),
+    a("bv", Buffer),
+    a("ab_stride", I64),
+    a("a_log", Buffer),
+    a("dt_bias", Buffer),
+    a("state", Buffer),
+    a("st_slot", I64),
+    a("st_head", I64),
+    a("slot", Buffer),
+    a("o", Buffer),
+    a("cu", Buffer),
+    p("anc", 2),
+    p("ts_in", 4),
+    p("ts_out", 4),
+    a("ts_seq", I64),
+    a("ts_head", I64),
+    a("acc", Buffer),
+    a("zg", Buffer),
+    a("nw", Buffer),
+    a("neps", F32),
+    a("nact", I32),
+    a("h", I32),
+    a("hg", I32),
+    a("scale", F32),
+    a("sp_thr", F32),
+    a("nz", Buffer),
+    a("nzs", I64),
+    a("nw8", Buffer),
+    a("nout", Buffer),
+    a("nq", Buffer),
+    a("nsc", Buffer),
+    a("neps8", F32),
+    a("i8sg", Buffer),
+    a("i8ctr", Buffer),
+];
+
 /// P27-15b `p27_gdn_conv_tree_*`: [`SIG_SABER_GDN_CONV_UPDATE`] with `naccept` replaced by the
 /// committed window's cache entries `hsrc` ([n][4] i32) and every row's older taps `tsrc`
 /// ([rows][4] i32: 0..2 = the window, 3 + r = verify row r).
@@ -1621,6 +1666,25 @@ pub const SIG_SABER_GDN_CHUNK_SCAN: &[SigArg] = &[
     a("h", I32),
     a("hg", I32),
     a("scale", F32),
+];
+
+/// Item 1: pool-slot-indexed ragged prefill GDN chunk scan (`h0_idx[nq]`, `ht_idx[nq]`).
+pub const SIG_SABER_GDN_CHUNK_SCAN_IDX: &[SigArg] = &[
+    a("q", Buffer),
+    a("k", Buffer),
+    a("v", Buffer),
+    a("a_mat", Buffer),
+    a("gcs", Buffer),
+    a("beta", Buffer),
+    a("h0", Buffer),
+    a("o", Buffer),
+    a("ht", Buffer),
+    a("cu", Buffer),
+    a("h", I32),
+    a("hg", I32),
+    a("scale", F32),
+    a("h0_idx", Buffer),
+    a("ht_idx", Buffer),
 ];
 
 /// `saber_ar_oneshot_2rank_exact_kernel<T, LANES>`: the exact one-shot push reduce. Each block owns
@@ -5670,6 +5734,30 @@ pub const SIG_QW4_DF2_MV_BF16: &[SigArg] = &[
     a("M", I32),
     a("N", I32),
 ];
+/// Track C1: TP=2 DF2 issue-ahead walk with GPU presence_penalty bitset (`qw4_df2_tp2`).
+pub const SIG_QW4_DF2_WALK_W8_PEN: &[SigArg] = &[
+    a("seam_a", Buffer),
+    a("win", Buffer),
+    a("ctr", Buffer),
+    a("rp", Buffer),
+    a("sq", Buffer),
+    a("pen_bits", Buffer),
+    a("out", Buffer),
+    a("rowout", Buffer),
+    a("nseq", I32),
+    a("rows_max", I32),
+];
+/// Track C1: TP=1 DF2 issue-ahead walk with GPU presence_penalty bitset (`qw4_df2_tp2`).
+pub const SIG_QW4_DF2_DRAW_WALK_W8_PEN: &[SigArg] = &[
+    a("seam_a", Buffer),
+    a("seam_b", Buffer),
+    a("rp", Buffer),
+    a("sq", Buffer),
+    a("pen_bits", Buffer),
+    a("out", Buffer),
+    a("rowout", Buffer),
+    a("nseq", I32),
+];
 /// QW4-DFP-A2b: `qw4_df2_rerank16` (`hip/qw4_df2.hip`): the head's exact rerank of the int2 screen's
 /// candidates + their top 16.
 pub const SIG_QW4_DF2_RERANK16: &[SigArg] = &[
@@ -6442,6 +6530,8 @@ fn ink_signature(kernel: &str) -> Option<&'static [SigArg]> {
         "qw4_df2_rows_rms_rot128_q8" => SIG_QW4_DF2_ROWS_RMS_ROT128_Q8,
         "qw4_df2_prep_ahead" => SIG_QW4_DF2_PREP_AHEAD,
         "qw4_df2_anch_emb_i8" => SIG_QW4_DF2_ANCH_EMB_I8,
+        "qw4_df2_walk_w8_pen" => SIG_QW4_DF2_WALK_W8_PEN,
+        "qw4_df2_draw_walk_w8_pen" => SIG_QW4_DF2_DRAW_WALK_W8_PEN,
         "qw4_df2_vemb_i8" => SIG_QW4_DF2_VEMB_I8,
         "ink_dr6_argmax_map_p" => SIG_INK_DR6_ARGMAX_MAP_P,
         "ink_dr3_hnr" => SIG_INK_DR3_HNR,
@@ -6668,6 +6758,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN164I_P8_FAR
     } else if kernel == "fn86i_gdn_fused_update_nr8_fc_f16s_w4k128v128_ab1"
         || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1"
+        || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1_vs2"
+        || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1_vs4"
     {
         SIG_FN86I_GDN_FUSED_NR8
     } else if kernel == "fn86i_gdn_recurrent_nr8b_fc_f16s_k128_v128_ab1_vs1" {
@@ -6755,6 +6847,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     } else if kernel == "fn_attn_gate_bf16_t256" || kernel == "fn_attn_gate_bf16_v2_t256" {
         // FN21: the v2 gate (loads first) takes the same kernargs.
         SIG_FN_ATTN_GATE_BF16
+    } else if kernel.starts_with("fn_gdn_chunk_scan_xg_idx_") {
+        SIG_SABER_GDN_CHUNK_SCAN_IDX
     } else if kernel.starts_with("fn_gdn_chunk_scan_xg_")
         || kernel.starts_with("fn_gdn_chunk_scan_xg0_")
         || kernel.starts_with("fn_gdn_chunk_scan_xg2_")
@@ -6856,6 +6950,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel.starts_with("qw4_qsa_attn_decode_")
     {
         SIG_FN_QSA_ATTN_DECODE
+    } else if kernel.starts_with("fn_attn_prefill_ragged_") {
+        SIG_SABER_ATTN_PREFILL_RAGGED
     } else if kernel.starts_with("fn_attn_prefill_") {
         // FN6: the certified saber attention bodies at GQA 12 over bf16 pages, same kernargs.
         SIG_SABER_ATTN_PREFILL
@@ -7096,6 +7192,10 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel.starts_with("qw4_gdn_conv_tree_")
     {
         SIG_P27_GDN_CONV_TREE
+    } else if kernel.starts_with("qw4_gdn_tree16_nr8b_")
+        && (kernel.contains("_vs2_") || kernel.contains("_vs4_"))
+    {
+        SIG_QW4_GDN_TREE16_NR8B_VS
     } else if kernel.starts_with("qw4_gdn_tree16_nr8b_") {
         SIG_QW4_GDN_TREE16_NR8B
     } else if kernel.starts_with("p27_gdn_tree_advance_layers_") {

@@ -12,21 +12,21 @@ A high-performance Rust inference engine for **AMD Radeon AI PRO R9700 (`gfx1201
 
 ## Performance at a Glance
 
-Measured on **2× Radeon AI PRO R9700** (`300 W/card` stock TDP for Qwen4 FITQ; prior EXL3/27B baselines at `210 W/card`, cold prefix cache, BetterBench `--quick`):
+Measured on **2× Radeon AI PRO R9700** (`210 W/card` for latest Qwen4 FITQ TP=2 Wave 5 + Tier 1; `300 W/card` for prior Qwen4 FITQ TP=1 & 300 W TP=2 prefill; `210 W/card` for EXL3/27B, cold prefix cache, BetterBench `--quick`):
 
 | Model & Format | Single-Stream Decode (`b=1`) | Concurrency (`c=8`) | Prefill (`8k` / `32k` / `64k`) | Context |
 |---|---:|---:|---:|---:|
-| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(TP=2, preferred)* | **418.5 med / up to 598 tok/s** *(9.4–9.7 ms update)* | **963.1 agg tok/s** *(150.8/req)* | **18,734 / 18,264 / 17,119 tok/s** | 1,048,576 |
+| **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(TP=2, preferred)* | **418.9–423.4 med / up to 599 tok/s** *(9.4 ms p50 / 10.4 ms p99 update)* | **998.5 agg tok/s** *(155.6/req · 136.5 ms TTFT p99)* | **17,161 / 16,494 / 15,763 tok/s** *(300 W: 18,734 / 18,264 / 17,119)* | 1,048,576 |
 | **Qwen4-35B-A3B · FITQ `v1.0.3` + D-Flash 2 `t6`** *(1 GPU · TP=1)* | **316.9 med / up to 420 tok/s** *(12.8–13.4 ms update)* | **656.3 agg tok/s** *(102.2/req)* | **12,709 / 12,161 / 11,366 tok/s** | 1,048,576 |
 | **Qwen4-35B-A3B · EXL3 v2** *(native, zero repack)* | **376–412 tok/s** *(10.6 ms update)* | **833.1 agg tok/s** | **13,465 / 13,424 / 12,826 tok/s** | 1,048,576 |
 | **Qwen3.8-27B · MACaQ W4A8-NARI3 + D-Flash 2** *(TP=2 / TP=1)* | **229–237 tok/s** *(TTFT 38 ms)* | **644 agg tok/s** | **~5,200 tok/s** | 262,144 |
 | **Inkling 2 Mini · NVFP4 + D-Flash 2** *(TP=2 / TP=1)* | Fast MoE *(22 GB self-contained)* | Multi-stream | High-throughput MXFP8/NVFP4 | Full |
 | **Qwen3.8 Flash-Next · MACaQ** *(TP=2)* | MoE *(8-bit trunk + FP8 KV)* | Multi-stream | High-throughput | 262,144 |
 
-**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` — `TP=2` highlights (`300 W/card`, `SABER_ONE_PROC=1` & sequence-parallel HC default ON, 36 s boot):**
-- **Single-stream (`b=1`):** `418.5 tok/s` weighted median (`math 597.8`, `json 536.5`, `code 451.0`, `summarization 442.0`, `file_edit 421.7`, `reasoning 363.8` tok/s), **`9.4–9.7 ms` update p50**, `41 ms` TTFT p50 *(at `210 W/card`: `439.0 tok/s` med / `17,335 tok/s` 8k prefill; greedy `b=1`: `json 614.8`, `math 635.6 tok/s`)*.
-- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`373.3 / 537.3 / 736.4 / 963.1 agg tok/s`** (`447.0 / 308.0 / 219.6 / 150.8` per-request median tok/s).
-- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`13,395 / 18,734 / 18,265 / 18,264 / 17,119 tok/s`** *(99% high up to `18,816 tok/s` HTTP at 8k)*.
+**Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` — `TP=2` highlights (`210 W/card`, `SABER_ONE_PROC=1`, ragged batched prefill, `b=2` adaptive spec tree, pull zero-CU `ar_stream`, boot pre-capture, 36 s boot):**
+- **Single-stream (`b=1`):** `418.9 tok/s` weighted median (`math 598.7`, `json 540.4`, `code 459.4`, `file_edit 416.3`, `summarization 404.6`, `reasoning 376.2` tok/s), **`9.4 ms` update p50 / `10.4 ms` update p99**, `41 ms` TTFT p50 *(greedy `b=1`: `json 614.8`, `math 635.6 tok/s`)*.
+- **Concurrency sweep (`c=1 / 2 / 4 / 8`):** **`362.8 / 541.4 / 756.0 / 998.5 agg tok/s`** (`429.4 / 317.5 / 231.9 / 155.6` per-request median tok/s; TTFT p99 **`58.4 / 60.5 / 116.3 / 136.5 ms`** — `0` concurrency on-demand graph captures).
+- **Prefill (`2k / 8k / 16k / 32k / 64k`):** **`12,662 / 17,161 / 16,892 / 16,494 / 15,763 tok/s`** at `210 W/card` (`2k` 1% low `12,503 tok/s`; at `300 W/card`: `13,395 / 18,734 / 18,265 / 18,264 / 17,119 tok/s`).
 
 **Qwen4-35B-A3B FITQ `v1.0.3` + D-Flash 2 `t6` — 1-GPU `TP=1` highlights (single R9700 32 GB at `300 W`, 30 s boot):**
 - **Single-stream (`b=1`):** `316.9 tok/s` weighted median (`json 420.0`, `math 389.9`, `code 346.9`, `file_edit 300.0`, `summarization 299.5`, `reasoning 297.2` tok/s), **`12.8–13.4 ms` update p50**, `52 ms` TTFT p50.

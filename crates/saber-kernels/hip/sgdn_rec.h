@@ -267,11 +267,11 @@ __device__ __forceinline__ void nq8_head_row(const u16* __restrict__ o, int H, c
 }
 
 // the tail over a (sequence, head)'s rows, one 16-lane half-wave a row
-template <bool RC, bool NOQ = false, bool R8B = false>
+template <bool RC, bool NOQ = false, bool R8B = false, int NT = 256>
 __device__ __forceinline__ void nq8_tail(const u16* o, int H, const Nq8Args& t, int bos, int T, int hv,
                                          const float* i8sg = nullptr) {
   const int tid = threadIdx.x;
-  for (int t8 = tid >> 4; t8 < T; t8 += 16)
+  for (int t8 = tid >> 4; t8 < T; t8 += (NT >> 4))
     nq8_head_row<RC, NOQ, R8B>(o, H, t, (long)bos + t8, hv, tid & 15, i8sg);
 }
 
@@ -310,11 +310,12 @@ __device__ __forceinline__ void grid_barrier(int* bar, int num_wg) {
 }
 
 // phase 1: the decode conv, one wave an item (sequence, unit)
+template <int NW = 8>
 __device__ __forceinline__ void fused_conv_phase(const FusedArgs& a) {
   const int units = 2 * a.Hg + a.H;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int items = a.nseq * units;
-  for (int item = blockIdx.x * 8 + wave; item < items; item += a.num_wg * 8) {
+  for (int item = blockIdx.x * NW + wave; item < items; item += a.num_wg * NW) {
     const int n = item / units, unit = item - n * units;
     conv_update_unit(a.x, a.xpitch, a.wgt, a.bias, a.cstate, a.cs_seq, a.cs_dim, a.cs_tok, a.state_len_max,
                      a.cache_idx, a.ci_stride, a.naccept, a.q, a.k, a.v, a.cu, a.H, a.Hg, a.maxq, n, unit, lane);
@@ -322,12 +323,13 @@ __device__ __forceinline__ void fused_conv_phase(const FusedArgs& a) {
 }
 
 // phase 3: zero the o rows past the last sequence
+template <int NT = 256>
 __device__ __forceinline__ void fused_pad_phase(const FusedArgs& a) {
   const int first = a.cu[a.nseq];
   const int per_row = a.H * kDim / 4;   // 8-byte stores a row
   for (int r = first + blockIdx.x; r < a.o_rows; r += a.num_wg) {
     u32x2* dst = (u32x2*)(a.o + (long)r * a.H * kDim);
-    for (int e = threadIdx.x; e < per_row; e += 256) dst[e] = u32x2{0u, 0u};
+    for (int e = threadIdx.x; e < per_row; e += NT) dst[e] = u32x2{0u, 0u};
   }
 }
 
@@ -335,32 +337,52 @@ __device__ __forceinline__ void fused_pad_phase(const FusedArgs& a) {
 // 3 = I8-TRUNK-B4: the norm's bf16 rows, then the launch's LAST arriving workgroup writes every row's rotated
 // int8 codes + 1 x 128 scales into nq / nsc (i8r_rot.h; H x 128 == 2,048; i8ctr zero at rest, self-resetting)
 // 4 = I8-TRUNK-B6: as 3 with the had_128 block rotation done by each head row's half wave in the tail (R8B)
-template <int KIND, bool AB_BF16, bool CARRY, int NQ8 = 0>
+// VS > 1 (Track B1): splits each head's 128 V-rows across VS workgroups (NT = 256/VS) for 64-WG CU fill
+// at b=1 (VS=4, 64t) and b=2 (VS=2, 128t), synchronizing per-head nq8_tail via self-resetting i8ctr[item].
+template <int KIND, bool AB_BF16, bool CARRY, int NQ8 = 0, int VS = 1>
 __device__ __forceinline__ void fused_update(const FusedArgs& a, const Nq8Args* tail = nullptr,
                                              const float* i8sg = nullptr, int* i8ctr = nullptr) {
-  fused_conv_phase(a);
+  constexpr int NT = 256 / VS;
+  constexpr int NW = NT / 32;
+  fused_conv_phase<NW>(a);
   grid_barrier(a.bar, a.num_wg);
   RecArgs r;
   r.q = a.q; r.k = a.k; r.v = a.v; r.av = a.av; r.bv = a.bv; r.ab_stride = a.ab_stride; r.a_log = a.a_log;
   r.dt_bias = a.dt_bias; r.state = a.state; r.st_slot = a.st_slot; r.st_head = a.st_head; r.o = a.o; r.cu = a.cu;
   r.sidx = a.sidx; r.sidx_stride = a.sidx_stride; r.naccept = a.naccept; r.zg = nullptr; r.nw = nullptr;
   r.neps = 0.0f; r.nact = 0; r.H = a.H; r.Hg = a.Hg; r.scale = a.scale; r.sp_thr = a.sp_thr;
-  for (int item = blockIdx.x; item < a.nseq * a.H; item += a.num_wg) {
-    const int n = item / a.H, hv = item - n * a.H;
-    recurrent_rows<KIND, AB_BF16, false, 1, CARRY>(r, n, hv, 0, nullptr);
-    if constexpr (NQ8 != 0) {
-      const int bos = a.cu[n], T = a.cu[n + 1] - bos;
-      __syncthreads();
-      nq8_tail<NQ8 == 2, NQ8 == 3, NQ8 == 4>(a.o, a.H, *tail, bos, T, hv, i8sg);
+  if constexpr (VS == 1) {
+    for (int item = blockIdx.x; item < a.nseq * a.H; item += a.num_wg) {
+      const int n = item / a.H, hv = item - n * a.H;
+      recurrent_rows<KIND, AB_BF16, false, 1, CARRY>(r, n, hv, 0, nullptr);
+      if constexpr (NQ8 != 0) {
+        const int bos = a.cu[n], T = a.cu[n + 1] - bos;
+        __syncthreads();
+        nq8_tail<NQ8 == 2, NQ8 == 3, NQ8 == 4, 256>(a.o, a.H, *tail, bos, T, hv, i8sg);
+      }
+    }
+  } else {
+    const int total_sl = a.nseq * a.H * VS;
+    for (int sl = blockIdx.x; sl < total_sl; sl += a.num_wg) {
+      const int item = sl / VS, z = sl - item * VS;
+      const int n = item / a.H, hv = item - n * a.H;
+      recurrent_rows<KIND, AB_BF16, false, VS, CARRY>(r, n, hv, z, nullptr);
+      if constexpr (NQ8 == 4) {
+        __shared__ int s_last;
+        if (i8r::arrive_last(i8ctr + item, VS, s_last)) {
+          const int bos = a.cu[n], T = a.cu[n + 1] - bos;
+          nq8_tail<false, false, true, NT>(a.o, a.H, *tail, bos, T, hv, i8sg);
+        }
+      }
     }
   }
-  fused_pad_phase(a);
+  fused_pad_phase<NT>(a);
   if constexpr (NQ8 != 0) {
     // the zeroed pad rows are normed and quantised too (every head)
     __syncthreads();
     const int first = a.cu[a.nseq];
     for (int row = first + blockIdx.x; row < a.o_rows; row += a.num_wg)
-      for (int hv = threadIdx.x >> 4; hv < a.H; hv += 16)
+      for (int hv = threadIdx.x >> 4; hv < a.H; hv += (NT >> 4))
         nq8_head_row<NQ8 == 2, NQ8 == 3, NQ8 == 4>(a.o, a.H, *tail, row, hv, threadIdx.x & 15, i8sg);
   }
   if constexpr (NQ8 == 3) {

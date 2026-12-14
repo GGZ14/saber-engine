@@ -122,6 +122,14 @@ impl DeviceStep {
     }
 }
 
+/// Track C1: true when only a positive `presence_penalty` is active (freq==0, rep==1).
+/// Positive presence penalties can only lower logits, so any penalized token outside top-64
+/// stays strictly below the seam floor and never needs a probe D2H copy under `top_k < 64` or greedy.
+#[must_use]
+pub fn presence_only_pos(p: &RowParams) -> bool {
+    p.presence_penalty > 0.0 && p.frequency_penalty == 0.0 && p.repetition_penalty == 1.0
+}
+
 /// `lazy`: what a decode row's request asks of the pick. `rq` is `serve::row_req`'s; `params` its
 /// resolved knobs; `_pen` its penalty ids. The T = 1 log-sum-exp only for logprobs; `lse_t`
 /// deferred (`rq.tk` = the row's `top_k`) whenever `top_k < SEAM_K` and `min_p <= 0`. Even when
@@ -135,6 +143,14 @@ pub fn shape(rq: &mut RowReq, params: &RowParams, _pen: &[u32]) {
         && params.top_k < SEAM_K
     {
         rq.tk = params.top_k as u32;
+    }
+    // Track C1: positive presence_penalty alone can only lower out-of-seam logits below floor,
+    // so top-64 is sufficient without gathering full-vocab probe logits (kills 2-16 MiB/step D2H).
+    if presence_only_pos(params)
+        && params.min_p <= 0.0
+        && (params.is_greedy() || (params.top_k >= 1 && params.top_k < SEAM_K))
+    {
+        rq.probes.clear();
     }
 }
 
@@ -690,7 +706,16 @@ pub const WIN_BYTES: u64 = 2 * AHEAD_ROWS as u64 * SEAM_K as u64 * 8;
 pub struct AheadCmd {
     pub blocks: Vec<[u32; 8]>,
     pub kn: u32,
+    /// Track C1: per-slot `presence_penalty.to_bits()` (empty when all slots are 0.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pres: Vec<u32>,
 }
+
+/// Track C1: u32 words per slot in `AheadRt::pen_bits` (`248,320 / 32 = 7,760` words = 31,040 B/slot).
+pub const PEN_WORDS_PER_SLOT: usize = 7760;
+/// Track C1: total bytes of `AheadRt::pen_bits` across `MAX_SEQS` slots.
+pub const PEN_BITS_BYTES: usize =
+    (crate::flashnext::worker::MAX_SEQS as usize) * PEN_WORDS_PER_SLOT * 4;
 
 /// One rank's issue-ahead buffers + counters.
 pub struct AheadRt {
@@ -726,7 +751,53 @@ pub struct AheadRt {
     /// Wave 2B: pinned UVA copy of `PackRecs::emb_i8` (`(buf, q_dev_ptr, sc_dev_ptr)`) so DF2
     /// anchor and next-verify embeddings run directly on GPU with 0 VRAM and 0 TP=2 AllReduce.
     pub emb_pin: Option<(saber_hip::PinnedBuf, u64, u64)>,
+    /// Track C1: host-pinned UVA per-slot output-token bitset (`[MAX_SEQS][7760] u32`) for GPU
+    /// `presence_penalty` in `qw4_df2[_draw]_walk_w8_pen`.
+    pub pen_bits: Option<saber_hip::PinnedBuf>,
     pub c: AheadCounts,
+}
+
+impl AheadRt {
+    pub fn pen_zero(&mut self, slot: usize) {
+        if let Some(p) = self.pen_bits.as_mut() {
+            let stride = PEN_WORDS_PER_SLOT * 4;
+            let off = slot * stride;
+            let sl = p.as_mut_slice();
+            if off + stride <= sl.len() {
+                sl[off..off + stride].fill(0);
+            }
+        }
+    }
+
+    pub fn pen_set(&mut self, slot: usize, tok: u32) {
+        if let Some(p) = self.pen_bits.as_mut() {
+            let w = (tok as usize) >> 5;
+            if w < PEN_WORDS_PER_SLOT {
+                let off = (slot * PEN_WORDS_PER_SLOT + w) * 4;
+                let sl = p.as_mut_slice();
+                if off + 4 <= sl.len() {
+                    let cur = u32::from_le_bytes([sl[off], sl[off + 1], sl[off + 2], sl[off + 3]]);
+                    let next = cur | (1u32 << (tok & 31));
+                    sl[off..off + 4].copy_from_slice(&next.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn pen_swap(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        if let Some(p) = self.pen_bits.as_mut() {
+            let stride = PEN_WORDS_PER_SLOT * 4;
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let sl = p.as_mut_slice();
+            if (hi + 1) * stride <= sl.len() {
+                let (left, right) = sl.split_at_mut(hi * stride);
+                left[lo * stride..(lo + 1) * stride].swap_with_slice(&mut right[..stride]);
+            }
+        }
+    }
 }
 
 /// FN119d (`next`): the early form's buffers.
@@ -1287,6 +1358,20 @@ pub fn ahead_sampling_ok(p: &RowParams, pen: &[u32]) -> bool {
     pen.is_empty()
         && p.logprobs.is_none_or(|k| k <= SEAM_K)
         && (p.is_greedy() || (p.top_k >= 1 && p.top_k < SEAM_K) || p.min_p > 0.0)
+}
+
+/// Track C1: DF2 issue-ahead sampling eligibility — extends [`ahead_sampling_ok`] to allow
+/// positive `presence_penalty` (`freq==0, rep==1, min_p<=0, greedy || top_k < 64`) executed on GPU
+/// by `qw4_df2[_draw]_walk_w8_pen`.
+#[must_use]
+pub fn ahead_sampling_ok_df2(p: &RowParams, pen: &[u32]) -> bool {
+    if ahead_sampling_ok(p, pen) {
+        return true;
+    }
+    presence_only_pos(p)
+        && p.min_p <= 0.0
+        && p.logprobs.is_none_or(|k| k <= SEAM_K)
+        && (p.is_greedy() || (p.top_k >= 1 && p.top_k < SEAM_K))
 }
 
 // ---------------------------------------------------------------- the oracle (`saber fn119-oracle`)

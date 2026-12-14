@@ -8,6 +8,9 @@ namespace qw4_flashnext_attn_kvi8 {
 namespace {
 using namespace sattn;
 using Prefill = PrefillSpec<8, true, false, false, false, Skip::None, false, true>;
+using RaggedPrefillI8 = PrefillSpec<8, true, false, false, false, Skip::None, false, true, true>;
+using RaggedPrefillFp8 = PrefillSpec<8, true, false, false, false, Skip::None, false, false, true>;
+using RaggedPrefillBf16 = PrefillSpec<8, false, false, false, false, Skip::None, false, false, true>;
 template <int NW>
 using PairDecode = DecodeSpec<8, NW, true, KeyMap::Pages, RowSrc::Uniform, MaskBy::Causal, Tail::Partial, true>;
 using GatherPrefill = PrefillSpec<8, true, false, false, true, Skip::None, false, true>;
@@ -19,6 +22,21 @@ using SkipPrefill = PrefillSpec<8, true, false, false, true, SK, false, true>;
 extern "C" __global__ void __launch_bounds__(768)
 fn_attn_prefill_h256_gqa8_i8kv(sattn::Params args) {
   prefill_body<Prefill>(args, UnionKeys{});
+}
+
+extern "C" __global__ void __launch_bounds__(768)
+fn_attn_prefill_ragged_h256_gqa8_i8kv(sattn::Params args, const int* cu_q, const int* seq_slots) {
+  prefill_body<RaggedPrefillI8>(args, UnionKeys{}, cu_q, seq_slots);
+}
+
+extern "C" __global__ void __launch_bounds__(768)
+fn_attn_prefill_ragged_h256_gqa8_fp8kv(sattn::Params args, const int* cu_q, const int* seq_slots) {
+  prefill_body<RaggedPrefillFp8>(args, UnionKeys{}, cu_q, seq_slots);
+}
+
+extern "C" __global__ void __launch_bounds__(768)
+fn_attn_prefill_ragged_h256_gqa8_bf16kv(sattn::Params args, const int* cu_q, const int* seq_slots) {
+  prefill_body<RaggedPrefillBf16>(args, UnionKeys{}, cu_q, seq_slots);
 }
 
 extern "C" __global__ void __launch_bounds__(32)
@@ -78,20 +96,21 @@ __device__ __forceinline__ void qsa_i8_prefill_skip_fast(const sattn::Params& a,
   const int last = __builtin_amdgcn_readfirstlane(nkeys - 1);
   const int* __restrict__ slots = uk.kslot + (long)cta * uk.kstride;
 
-  const int r = wv * 16 + c;
-  const int qil = r >> 3, hi = r & 7;
-  const int qpos = qb * BQ + qil;
-  const bool live = qpos < ql;
-  const int qrow = live ? qpos : ql - 1;
-  const int qhead = kvh * GQA + hi;
-  const long tok = (long)seq * ql + qrow;
-  const uint8_t* __restrict__ bits = uk.kbits + (long)cta * uk.kstride * (kBitRows / 8) + qil;
+  const int qil = (wv * 16 + c) >> 3;
+  const uint8_t* __restrict__ bits_base =
+      uk.kbits + (long)cta * uk.kstride * (kBitRows / 8);
 
   const float kd = a.kscale ? a.kscale[seq * a.nkvh + kvh] : 1.0f;
   const float mul = (a.sm_scale * kd) * kLog2e;
 
   f16x8 qf[16];
   {
+    const int r = wv * 16 + c;
+    const int hi = r & 7;
+    const int qpos = qb * BQ + qil;
+    const int qrow = qpos < ql ? qpos : ql - 1;
+    const int qhead = kvh * GQA + hi;
+    const long tok = (long)seq * ql + qrow;
     const uint16_t* qp = (const uint16_t*)a.query + (tok * a.nqh + qhead) * kHead + 8 * hh;
 #pragma unroll
     for (int t = 0; t < 16; ++t) {
@@ -107,13 +126,8 @@ __device__ __forceinline__ void qsa_i8_prefill_skip_fast(const sattn::Params& a,
 
   const uint8_t* __restrict__ hb = (const uint8_t*)a.cache + (long)kvh * a.head_stride;
   const long pstride = a.page_stride;
-  const int kk = 2 * wv + (tid & 1);
-  const int kch = (tid & 31) >> 1;
-  const int kgrp_off = kKScaleOff + (kch >> 2) * 2;
-  const int vg = lane >> 3, vi = lane & 7;
   const int vkg = __builtin_amdgcn_readfirstlane(wv % 6);
   const int vdb = __builtin_amdgcn_readfirstlane(wv / 6);
-  const int vd0 = 64 * vdb + 16 * vg;
   const int vgrp_off = kVScaleOff + vdb * 2;
 
   f32x8 acc[16];
@@ -123,23 +137,20 @@ __device__ __forceinline__ void qsa_i8_prefill_skip_fast(const sattn::Params& a,
 
   for (int tile = 0; tile < ntiles; ++tile) {
     lds_sync();
+    // Track B3: derive staging coords inside tile loop + issue K load after V->LDS even half
+    // to keep peak VGPRs <= 240 (0 scratch spills at 768 threads).
+    const int vg = lane >> 3, vi = lane & 7;
+    const int vd0 = 64 * vdb + 16 * vg;
     const int kv_kc = min(tile * 48 + 8 * vkg + vi, last);
     const int vs = slots[kv_kc];
     const uint8_t* vpb = hb + (long)(vs >> 4) * pstride;
     const int vsl = vs & 15;
     const u32x4 vreg = load_tr16(vpb + (uint32_t)(vsl * kSlotElems + kHead + vd0));
     const float vsc = (float)(*(const _Float16*)(vpb + vgrp_off + vsl * 8));
-
-    const int k_kc = min(tile * 48 + kk, last);
-    const int ks = slots[k_kc];
-    const uint8_t* kpb = hb + (long)(ks >> 4) * pstride;
-    const int ksl = ks & 15;
-    const u32x4 kraw0 = ld16(kpb + (uint32_t)(ksl * kSlotElems + 16 * kch));
-    const float ksc = (float)(*(const _Float16*)(kpb + kgrp_off + ksl * 8));
     sched_fence();
 
     {
-      const int d = 64 * vdb + 16 * vg + 2 * vi;
+      const int d = vd0 + 2 * vi;
       u32x2 ev, od;
       unzip_pairs(vreg, ev, od);
       const int base_lane = 8 * vg;
@@ -162,6 +173,16 @@ __device__ __forceinline__ void qsa_i8_prefill_skip_fast(const sattn::Params& a,
       store_i8x8(od, d + 1);
     }
     sched_fence();
+    const int kk = 2 * wv + (tid & 1);
+    const int kch = lane >> 1;
+    const int kgrp_off = kKScaleOff + (kch >> 2) * 2;
+    const int k_kc = min(tile * 48 + kk, last);
+    const int ks = slots[k_kc];
+    const uint8_t* kpb = hb + (long)(ks >> 4) * pstride;
+    const int ksl = ks & 15;
+    const u32x4 kraw0 = ld16(kpb + (uint32_t)(ksl * kSlotElems + 16 * kch));
+    const float ksc = (float)(*(const _Float16*)(kpb + kgrp_off + ksl * 8));
+    sched_fence();
     *lds_ptr((f16x8*)&sm_k[kk * KR + 16 * kch]) = i8x8_to_f16_s((u32x2){kraw0.x, kraw0.y}, ksc);
     sched_fence();
     *lds_ptr((f16x8*)&sm_k[kk * KR + 16 * kch + 8]) = i8x8_to_f16_s((u32x2){kraw0.z, kraw0.w}, ksc);
@@ -170,7 +191,7 @@ __device__ __forceinline__ void qsa_i8_prefill_skip_fast(const sattn::Params& a,
 #pragma unroll 1
     for (int mt = 0; mt < 3; ++mt) {
       const int kb = tile * 48 + 16 * mt + 8 * hh;
-      const uint32_t mbyte = bits[(kb >> 3) * kBitRows];
+      const uint32_t mbyte = bits_base[(kb >> 3) * kBitRows + qil];
       if (!wave_any(mbyte != 0u)) continue;
 
       f32x8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -226,10 +247,14 @@ __device__ __forceinline__ void qsa_i8_prefill_skip_fast(const sattn::Params& a,
   }
 
   const float lt = l + other_half(l);
-  if (!live) return;
+  const int ep_r = wv * 16 + c;
+  const int ep_qpos = qb * BQ + (ep_r >> 3);
+  if (ep_qpos >= ql) return;
+  const int ep_qhead = kvh * GQA + (ep_r & 7);
+  const long ep_tok = (long)seq * ql + ep_qpos;
   const float vd = a.vscale ? a.vscale[seq * a.nkvh + kvh] : 1.0f;
   const float inv = lt > 0.0f ? vd / lt : 0.0f;
-  uint16_t* dst = (uint16_t*)a.dst + (tok * a.nqh + qhead) * kHead + 8 * hh;
+  uint16_t* dst = (uint16_t*)a.dst + (ep_tok * a.nqh + ep_qhead) * kHead + 8 * hh;
 #pragma unroll
   for (int g = 0; g < 16; ++g) {
     const f32x8 v = acc[g];

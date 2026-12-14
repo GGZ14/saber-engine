@@ -13,3 +13,8 @@ SGDN_SCAN_KERNEL(fn_gdn_chunk_scan_xg2_f16s_k128_v128_c64, sgdn::kStateF16, sgdn
 SGDN_SCAN_V32_KERNEL(fn_gdn_chunk_scan_xg_k128_v32_c64, sgdn::kStateF32, sgdn::kGateExactW)
 // QW4-W8b: kGateExact is bit-exact to kGateExactW while eliminating 1 lds_sync + L.w round-trip per chunk.
 SGDN_SCAN_V32_KERNEL(fn_gdn_chunk_scan_xg_f16s_k128_v32_c64, sgdn::kStateF16, sgdn::kGateExact)
+// Item 1 (Batched Ragged Prefill): pool-slot-indexed state twins (`h0_idx[nq]`, `ht_idx[nq]`).
+SGDN_SCAN_IDX_KERNEL(fn_gdn_chunk_scan_xg_idx_k128_v128_c64, sgdn::kStateF32, sgdn::kGateExactW)
+SGDN_SCAN_IDX_KERNEL(fn_gdn_chunk_scan_xg_idx_f16s_k128_v128_c64, sgdn::kStateF16, sgdn::kGateExactW)
+SGDN_SCAN_V32_IDX_KERNEL(fn_gdn_chunk_scan_xg_idx_k128_v32_c64, sgdn::kStateF32, sgdn::kGateExactW)
+SGDN_SCAN_V32_IDX_KERNEL(fn_gdn_chunk_scan_xg_idx_f16s_k128_v32_c64, sgdn::kStateF16, sgdn::kGateExact)

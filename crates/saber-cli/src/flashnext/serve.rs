@@ -96,6 +96,15 @@ impl TreeWire {
     }
 }
 
+/// Item 1 (Batched Ragged Prefill): one sequence's prefill slice inside [`Cmd::PrefillBatch`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrefillItem {
+    pub slot: u32,
+    pub ids: Vec<u32>,
+    pub req: RowReq,
+    pub last: bool,
+}
+
 /// One command of the pair's serve protocol: rank 0 decides, sends it, and both ranks apply it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Cmd {
@@ -133,6 +142,9 @@ pub enum Cmd {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         next: Vec<u32>,
     },
+    /// Item 1 (Batched Ragged Prefill): prefill multiple dense-band prompts (`done_before + len <= 2051`)
+    /// in a single 48-layer forward pass. Returns one `RowOut` per item (empty default for `last == false`).
+    PrefillBatch { items: Vec<PrefillItem> },
     /// `slot`'s prompt is in: normalize its state to the batch's parities and place it at the
     /// ready set's end `to` (through the spare slot when `to` holds a prefilling sequence).
     Ready { slot: u32, to: u32 },
@@ -156,9 +168,10 @@ pub enum Cmd {
         /// ([`super::worker::CoupleRow`]); empty = off (the pre-LR-N frame, byte for byte).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cp: Vec<super::couple::CoupleRow>,
-        /// QW4-W4 (`--fn-spec-tree`): b1 tree-verify topology & draft tokens (`None` = chain step).
+        /// QW4-W4 + Item 2 (`--fn-spec-tree`): per-slot tree-verify topology & draft tokens
+        /// (`b=1` or `b=2`; `None` = chain step).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        tree: Option<TreeWire>,
+        tree: Option<Vec<TreeWire>>,
     },
     /// FN16 (MTP): the last decode step's commit per ready slot -- `acc` drafts accepted and the
     /// last committed token (row `acc`'s decision: the argmax, or F40's draw) -- then the drafter
@@ -179,10 +192,10 @@ pub enum Cmd {
         /// fail loud. `None` = not an early step.
         #[serde(default)]
         dchk: Option<Vec<Vec<u32>>>,
-        /// QW4-W4 (`--fn-spec-tree`): accepted verify row indices (`[0, ...]`) for a tree verify
-        /// commit; `None` on every chain commit.
+        /// QW4-W4 + Item 2 (`--fn-spec-tree`): accepted verify row indices (`[0, ...]`) per ready
+        /// slot for a tree verify commit (`b=1` or `b=2`); `None` on every chain commit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        tree_path: Option<Vec<u8>>,
+        tree_path: Option<Vec<Vec<u8>>>,
     },
     /// FN16 (MTP): the drafter's first pass over `slot`'s last prompt chunk (ready at `slot`), the
     /// last row fed the sampled first token `tok`.
@@ -672,7 +685,16 @@ pub fn scheduler_config(
     if mixed {
         c.mixed = MixedPrefill::packed(MixedPrefill::PROD_MAX_BATCHED_TOKENS);
     }
-    c.prefill = c.prefill.clone().with_busy_max(busy);
+    let pf_batch = if std::env::var("SABER_PREFILL_BATCH").as_deref() != Ok("0") {
+        8
+    } else {
+        1
+    };
+    c.prefill = c
+        .prefill
+        .clone()
+        .with_busy_max(busy)
+        .with_batch_max(pf_batch);
     if admit.is_some() && max_ctx > super::kvwire::DEFAULT_FN_KV_MAX_CTX {
         // FN51: a request without max_tokens reserves what it did at the 10,240 default
         c.implicit_context = Some(super::kvwire::DEFAULT_FN_KV_MAX_CTX as usize);
@@ -1097,6 +1119,7 @@ mod tests {
             ah: Some(super::super::dstep::AheadCmd {
                 blocks: vec![[1, 2, 3, 4, 5, 6, 7, 8]],
                 kn: 3,
+                pres: Vec::new(),
             }),
             cp: vec![[9, 10, 11, 0x3fb6_db6e, 20]],
             tree: None,

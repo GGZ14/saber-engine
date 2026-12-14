@@ -4756,6 +4756,7 @@ mod tests {
                 wts: 1 << 36,
                 pos: 1 << 36,
                 row_tok: 1 << 36,
+                row_route: 1 << 36,
                 te: 1 << 36,
                 t0: 1 << 36,
                 tr: 1 << 36,
@@ -5642,6 +5643,10 @@ mod tests {
             let syms: Vec<&str> = ems[0].recs.iter().map(|x| x.sym.as_str()).collect();
             let want = if expect_rec {
                 super::super::exec::I8R_F5_REC_B128
+            } else if b == 1 {
+                super::super::exec::I8R_F5_NR8_B128_VS4
+            } else if b == 2 {
+                super::super::exec::I8R_F5_NR8_B128_VS2
             } else {
                 super::super::exec::I8R_F5_NR8_B128
             };

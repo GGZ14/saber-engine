@@ -4071,14 +4071,33 @@ pub fn gate(a: &GateArgs) -> anyhow::Result<()> {
 // ------------------------------------------------------------------------- QW4-DFP-A3 / QW4-DF2-P1
 /// QW4-DF2-P1: pinned staging layout for `Df2Rank` (64 KiB total, disjoint ranges so async
 /// `append_b` and `draft_b` can chain on `c.st` without an intermediate host sync).
+/// Item 2: max concurrent decode slots supporting adaptive speculation tree (`b=1` and `b=2`).
+pub const TREE_MAX_B: usize = 2;
+
+#[must_use]
+pub fn tree_b2_enabled() -> bool {
+    std::env::var("SABER_TREE_B2")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+#[must_use]
+fn tree_b2_thresh() -> f64 {
+    std::env::var("SABER_TREE_B2_THRESH")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v > 0.5 && v < 2.0)
+        .unwrap_or(1.07)
+}
+
 const STG_BYTES: u64 = 65_536;
 const STG_APP: usize = 0; // 3 * APR * 4 = 768 B (apos, aslot, arow)
 const STG_TAB: usize = 1024; // T_ANCH = 576 B (pos, slot, ptoks)
 const STG_ANCH: usize = 2048; // MB * D * 2 = 32,768 B (anchor bf16 rows)
 const STG_OUT: usize = 34_816; // MB * 64 = 512 B (ptoks readback)
-const STG_CAND: usize = 35_840; // (BLOCK - 1) * TOPK * 8 = 896 B (tree lattice cand64)
-const STG_SCORES: usize = 36_864; // (BLOCK - 1) * TOPK * TOPK * 4 = 7,168 B (tree lattice scores)
-const STG_AHEAD_META: usize = 45_056; // MB * 8 * 4 = 256 B (Wave 2B issue-ahead metadata)
+const STG_CAND: usize = 35_840; // TREE_MAX_B * (BLOCK - 1) * TOPK * 8 = 1,792 B (tree lattice cand64)
+const STG_SCORES: usize = 37_888; // TREE_MAX_B * (BLOCK - 1) * TOPK * TOPK * 4 = 14,336 B (tree lattice scores)
+const STG_AHEAD_META: usize = 53_248; // MB * 8 * 4 = 256 B (Wave 2B issue-ahead metadata)
 
 /// QW4-DFP-A3 / QW4-DF2-P1: the drafter inside the engine (rank 0): its own stream / table on the
 /// rank's HIP thread, the tap buffer the target's layers copy into (`Emitter::df2_tap`), captured
@@ -4485,6 +4504,115 @@ impl<'h> Df2Rank<'h> {
         Ok(())
     }
 
+    /// Track C1: TP=2 device draw+walk with GPU presence_penalty bitset (`qw4_df2_walk_w8_pen`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_walk_pen_tp2(
+        &mut self,
+        stream: &Stream,
+        n: usize,
+        seam: u64,
+        win_own: u64,
+        ctr: u64,
+        rp: u64,
+        sq: u64,
+        pen_bits: u64,
+        out: u64,
+        rowout: u64,
+        rows_max: i32,
+    ) -> anyhow::Result<()> {
+        self.c.launch_on(
+            stream,
+            "qw4_df2_walk_w8_pen",
+            [n as u64, 1, 1],
+            256,
+            &[
+                A::P(seam),
+                A::P(win_own),
+                A::P(ctr),
+                A::P(rp),
+                A::P(sq),
+                A::P(pen_bits),
+                A::P(out),
+                A::P(rowout),
+                A::I(n as i32),
+                A::I(rows_max),
+            ],
+        )
+    }
+
+    /// Track C1: TP=1 device draw+walk with GPU presence_penalty bitset (`qw4_df2_draw_walk_w8_pen`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_walk_pen_tp1(
+        &mut self,
+        stream: &Stream,
+        n: usize,
+        seam_a: u64,
+        seam_b: u64,
+        rp: u64,
+        sq: u64,
+        pen_bits: u64,
+        out: u64,
+        rowout: u64,
+    ) -> anyhow::Result<()> {
+        self.c.launch_on(
+            stream,
+            "qw4_df2_draw_walk_w8_pen",
+            [n as u64, 1, 1],
+            256,
+            &[
+                A::P(seam_a),
+                A::P(seam_b),
+                A::P(rp),
+                A::P(sq),
+                A::P(pen_bits),
+                A::P(out),
+                A::P(rowout),
+                A::I(n as i32),
+            ],
+        )
+    }
+
+    /// Item 5: pre-capture all compacted append buckets (`APPEND_BUCKETS`) and `(n, k_out)`
+    /// batched round graphs at boot so live concurrency bursts (`c=1..8`) never pay lazy HIP
+    /// graph capture stalls mid-request. Stream-independent and does not execute kernels during
+    /// capture.
+    pub fn precapture(&mut self, pairs: &[(usize, usize)]) -> anyhow::Result<(usize, usize)> {
+        if self.check.is_some() {
+            return Ok((0, 0));
+        }
+        let hip = self.c.hip;
+        let mut na = 0usize;
+        for &m_app_u64 in &APPEND_BUCKETS {
+            let m_app = m_app_u64 as usize;
+            if self.agraphs.contains_key(&m_app) {
+                continue;
+            }
+            hip.begin_capture(&self.c.st, StreamCaptureMode::ThreadLocal)?;
+            self.dr
+                .store_batch_compact(&mut self.c, m_app_u64, self.tap, self.rows)?;
+            let g = hip.end_capture(&self.c.st)?;
+            self.agraphs.insert(m_app, hip.instantiate(&g)?);
+            na += 1;
+        }
+        let mut nb = 0usize;
+        for &(n, k_out) in pairs {
+            if !(1..=MB as usize).contains(&n) || !(1..BLOCK as usize).contains(&k_out) {
+                continue;
+            }
+            let key = (n, k_out);
+            if self.bgraphs.contains_key(&key) {
+                continue;
+            }
+            hip.begin_capture(&self.c.st, StreamCaptureMode::ThreadLocal)?;
+            self.dr
+                .round_b_k(&mut self.c, n as u64, k_out as u64, true)?;
+            let g = hip.end_capture(&self.c.st)?;
+            self.bgraphs.insert(key, hip.instantiate(&g)?);
+            nb += 1;
+        }
+        Ok((na, nb))
+    }
+
     /// Wave 2B: issue the entire DFlash2 append + draft round directly on `target_stream`
     /// right behind `fn119a_walk_w8` BEFORE the host waits for verify! Keeping everything on
     /// `target_stream` avoids cross-stream `StreamWaitEvent` HW queue contention during the
@@ -4587,12 +4715,16 @@ impl<'h> Df2Rank<'h> {
                 i(n as u64)?,
             ],
         )?;
-        // 3. Batch append graph + draft graph + async D2H of `ptoks` (+ lattice for b1 tree) + `done_ev`.
+        // 3. Batch append graph + draft graph + async D2H of `ptoks` (+ lattice for b1/b2 tree) + `done_ev`.
         let out_bytes = 64 * n;
         let is_rank1 = self.dr.tp2.as_ref().is_some_and(|t| t.rank == 1);
-        let want_tree = !is_rank1 && tree_rows >= 2 && n == 1 && k_out == (BLOCK - 1) as usize;
-        let cand_bytes = ((BLOCK - 1) * TOPK * 8) as usize;
-        let scores_bytes = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
+        let max_tree_n = if tree_b2_enabled() { TREE_MAX_B } else { 1 };
+        let want_tree = !is_rank1
+            && tree_rows >= 2
+            && (1..=max_tree_n).contains(&n)
+            && k_out == (BLOCK - 1) as usize;
+        let cand_bytes = n * ((BLOCK - 1) * TOPK * 8) as usize;
+        let scores_bytes = n * ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
         let (out_dev, out_off) = self.c.find(self.dr.btab + Df2::T_PTOKS, out_bytes as u64)?;
         let mut jobs = Vec::with_capacity(11);
         jobs.push(saber_hip::Job::RecordEvent {
@@ -4658,36 +4790,36 @@ impl<'h> Df2Rank<'h> {
         Ok(true)
     }
 
-    /// Wave 2B: complete an in-flight `issue_ahead` round, hiding `on_inflight` (PLE pregather)
-    /// before syncing `done_ev`, then reading `ptoks` and optional b1 `TreePlan`.
+    /// Wave 2B + Item 2: complete an in-flight `issue_ahead` round, hiding `on_inflight` (PLE
+    /// pregather) before syncing `done_ev`, then reading `ptoks` and optional per-slot `TreePlan`s.
     #[allow(clippy::too_many_arguments)]
     pub fn finish_ahead<F>(
         &mut self,
         n: usize,
         k_out: usize,
         kept_rows: u64,
-        anchor0: u32,
-        couple0: Option<super::couple::CoupleRow>,
+        anchors: &[u32],
+        couple: &[super::couple::CoupleRow],
         tree_rows: u32,
         on_inflight: F,
-    ) -> anyhow::Result<(Vec<Vec<u32>>, Option<saber_engine::spec_tree::TreePlan>)>
+    ) -> anyhow::Result<(Vec<Vec<u32>>, Vec<Option<saber_engine::spec_tree::TreePlan>>)>
     where
         F: FnOnce() -> anyhow::Result<()>,
     {
         on_inflight()?;
-        self.sync_and_read_ahead(n, k_out, kept_rows, anchor0, couple0, tree_rows)
+        self.sync_and_read_ahead(n, k_out, kept_rows, anchors, couple, tree_rows)
     }
 
-    /// Wave 2B: sync `done_ev` and parse the completed `issue_ahead` drafts (+ optional tree).
+    /// Wave 2B + Item 2: sync `done_ev` and parse completed `issue_ahead` drafts (+ optional trees).
     pub fn sync_and_read_ahead(
         &mut self,
         n: usize,
         k_out: usize,
         kept_rows: u64,
-        anchor0: u32,
-        couple0: Option<super::couple::CoupleRow>,
+        anchors: &[u32],
+        couple: &[super::couple::CoupleRow],
         tree_rows: u32,
-    ) -> anyhow::Result<(Vec<Vec<u32>>, Option<saber_engine::spec_tree::TreePlan>)> {
+    ) -> anyhow::Result<(Vec<Vec<u32>>, Vec<Option<saber_engine::spec_tree::TreePlan>>)> {
         let hip = self.c.hip;
         hip.sync_event(&self.done_ev)?;
         if self.rounds % 64 == 0 {
@@ -4698,9 +4830,13 @@ impl<'h> Df2Rank<'h> {
         self.appended += kept_rows;
         let out_bytes = 64 * n;
         let is_rank1 = self.dr.tp2.as_ref().is_some_and(|t| t.rank == 1);
-        let want_tree = !is_rank1 && tree_rows >= 2 && n == 1 && k_out == (BLOCK - 1) as usize;
-        let cand_bytes = ((BLOCK - 1) * TOPK * 8) as usize;
-        let scores_bytes = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
+        let max_tree_n = if tree_b2_enabled() { TREE_MAX_B } else { 1 };
+        let want_tree = !is_rank1
+            && tree_rows >= 2
+            && (1..=max_tree_n).contains(&n)
+            && k_out == (BLOCK - 1) as usize;
+        let cand_seq = ((BLOCK - 1) * TOPK * 8) as usize;
+        let scores_seq = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
         let stg_buf = self.stg.as_slice();
         let w = &stg_buf[STG_OUT..STG_OUT + out_bytes];
         let out: Vec<Vec<u32>> = (0..n)
@@ -4713,21 +4849,22 @@ impl<'h> Df2Rank<'h> {
                     .collect()
             })
             .collect();
-        let plan = if want_tree {
-            let cand_b = &stg_buf[STG_CAND..STG_CAND + cand_bytes];
-            let scores_b = &stg_buf[STG_SCORES..STG_SCORES + scores_bytes];
-            Self::build_tree_plan(
+        let plans = if want_tree && anchors.len() >= n {
+            let cand_b = &stg_buf[STG_CAND..STG_CAND + n * cand_seq];
+            let scores_b = &stg_buf[STG_SCORES..STG_SCORES + n * scores_seq];
+            Self::build_tree_plans(
+                n,
                 tree_rows,
                 self.adaptive_tree,
-                anchor0,
+                &anchors[..n],
                 cand_b,
                 scores_b,
-                couple0,
+                couple,
             )
         } else {
-            None
+            vec![None; n]
         };
-        Ok((out, plan))
+        Ok((out, plans))
     }
 
     /// Wave 2B: drain a refused `issue_ahead` dummy round (`T_ASLOT` was all -1, zero KV mutation).
@@ -5098,18 +5235,17 @@ fn df_fnc_noise(key: u64, id: u32) -> f32 {
     (-u.ln()) as f32
 }
 
-/// Build a best-first `TreePlan` of `tree_rows` (`2..=16`) from raw `cand` (`[7][16]` i64 LE) and
-/// `scores` (`[7][16][16]` f32 LE), applying coupled Gumbel-race scores when `couple` has
-/// `invt_bits != 0` so the tree's #1 path is the exact coupled chain8 winner and its branches are
-/// the exact coupled race runners-up.
-fn build_tree_plan(
+/// Build a best-first `TreePlan` of `tree_rows` (`2..=16`) and its `(e_tree, e_chain)` expected
+/// accepted token counts from one sequence's raw `cand` (`[7][16]` i64 LE) and `scores`
+/// (`[7][16][16]` f32 LE), applying coupled Gumbel-race scores when `couple` has `invt_bits != 0`.
+fn build_tree_plan_scored(
     tree_rows: u32,
-    adaptive: bool,
+    compute_scores: bool,
     anchor: u32,
     cand_b: &[u8],
     scores_b: &[u8],
     couple: Option<super::couple::CoupleRow>,
-) -> Option<saber_engine::spec_tree::TreePlan> {
+) -> Option<(saber_engine::spec_tree::TreePlan, f64, f64)> {
     use saber_engine::spec_tree::{
         best_first, LatticeView, TreePlan, BEST_FIRST_CHILDREN, BEST_FIRST_TEMPERATURE,
     };
@@ -5129,8 +5265,7 @@ fn build_tree_plan(
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    // Save raw (tanh-capped) scores for adaptive expected-token ratio evaluation (noise-free).
-    let raw_sv: Vec<f32> = if adaptive {
+    let raw_sv: Vec<f32> = if compute_scores {
         scores.iter().map(|&v| CAP * (v / CAP).tanh()).collect()
     } else {
         Vec::new()
@@ -5165,8 +5300,6 @@ fn build_tree_plan(
                     } else {
                         true
                     };
-                    // Keep exact coupled ordering (`sv * invt + g_bonus`) while normalizing back
-                    // to logit scale (`sv + g_bonus / invt`) for `best_first`'s T=1.0 softmax.
                     row[c] = if allow {
                         sv[c] + g_bonus[c] / invt
                     } else {
@@ -5184,10 +5317,8 @@ fn build_tree_plan(
     };
     let nodes = (tree_rows - 1) as usize;
     let tree = best_first(&lat, nodes, BEST_FIRST_CHILDREN, BEST_FIRST_TEMPERATURE).ok()?;
-    if adaptive {
-        // QW4-W6b: compute expected accepted tokens + 1 under raw calibrated drafter probs for
-        // the 7-draft chain vs the 9-node tree. Fall back to chain8 (10.2ms vs 11.1ms = +8.8%
-        // step cost) whenever the 2 bonus branches add <= 8.5% expected tokens.
+    let (mut e_tree, mut e_chain) = (1.0f64, 1.0f64);
+    if compute_scores {
         let sm_prob = |row: &[f32], idx: usize| -> f64 {
             let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f64;
@@ -5204,7 +5335,6 @@ fn build_tree_plan(
             let p = if depth == 1 { 0 } else { prev_c };
             &raw_sv[((depth - 1) * k + p) * k..((depth - 1) * k + p + 1) * k]
         };
-        let mut e_chain = 1.0f64;
         let mut p_c = 1.0f64;
         let mut prev_c = 0usize;
         for d in 1..=steps {
@@ -5221,7 +5351,6 @@ fn build_tree_plan(
         }
         let nodes = tree.nodes();
         let mut p_node = vec![0.0f64; nodes.len()];
-        let mut e_tree = 1.0f64;
         for (i, n) in nodes.iter().enumerate() {
             let (pp, prev) = match n.parent {
                 None => (1.0f64, 0usize),
@@ -5231,16 +5360,51 @@ fn build_tree_plan(
             p_node[i] = pr;
             e_tree += pr;
         }
-        // QW4-W6b + W9c: with fused HC down+up, ancestor9 (10.65ms) vs chain8 (10.0ms) is +6.5%
-        // step cost; fall back to chain8 whenever the 2 bonus branches add <= 6.5% expected tokens.
-        if e_tree <= e_chain * 1.065 {
-            return None;
-        }
     }
-    TreePlan::new(tree, i64::from(anchor), |n| {
+    let plan = TreePlan::new(tree, i64::from(anchor), |n| {
         lat.token(n.depth as usize, n.cand as usize)
     })
-    .ok()
+    .ok()?;
+    Some((plan, e_tree, e_chain))
+}
+
+/// Item 2: build per-sequence `TreePlan`s for `n <= TREE_MAX_B` slots with joint batch adaptive
+/// gating when `adaptive == true` (`b=1` threshold `1.065`, `b=2` threshold `SABER_TREE_B2_THRESH`).
+fn build_tree_plans(
+    n: usize,
+    tree_rows: u32,
+    adaptive: bool,
+    anchors: &[u32],
+    cand_b: &[u8],
+    scores_b: &[u8],
+    couple: &[super::couple::CoupleRow],
+) -> Vec<Option<saber_engine::spec_tree::TreePlan>> {
+    let cand_seq = ((BLOCK - 1) * TOPK * 8) as usize;
+    let scores_seq = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
+    let mut built = Vec::with_capacity(n);
+    let (mut tot_tree, mut tot_chain) = (0.0f64, 0.0f64);
+    for q in 0..n {
+        let Some((p, et, ec)) = Self::build_tree_plan_scored(
+            tree_rows,
+            adaptive,
+            anchors[q],
+            &cand_b[q * cand_seq..(q + 1) * cand_seq],
+            &scores_b[q * scores_seq..(q + 1) * scores_seq],
+            couple.get(q).copied(),
+        ) else {
+            return vec![None; n];
+        };
+        tot_tree += et;
+        tot_chain += ec;
+        built.push(Some(p));
+    }
+    if adaptive {
+        let thresh = if n == 1 { 1.065 } else { tree_b2_thresh() };
+        if tot_tree <= tot_chain * thresh {
+            return vec![None; n];
+        }
+    }
+    built
 }
 
 /// [`Self::draft_b`] with an `on_inflight` host hook executed AFTER launching the captured
@@ -5273,7 +5437,7 @@ fn build_tree_plan(
         couple: &[super::couple::CoupleRow],
         tree_rows: u32,
         on_inflight: F,
-    ) -> anyhow::Result<(Vec<Vec<u32>>, Option<saber_engine::spec_tree::TreePlan>)>
+    ) -> anyhow::Result<(Vec<Vec<u32>>, Vec<Option<saber_engine::spec_tree::TreePlan>>)>
     where
         F: FnOnce() -> anyhow::Result<()>,
     {
@@ -5316,12 +5480,13 @@ fn build_tree_plan(
         let key = (n, k_out);
         let out_bytes = 64 * n;
         let is_rank1 = self.dr.tp2.as_ref().is_some_and(|t| t.rank == 1);
+        let max_tree_n = if tree_b2_enabled() { TREE_MAX_B } else { 1 };
         let want_tree = !is_rank1
             && tree_rows >= 2
-            && n == 1
+            && (1..=max_tree_n).contains(&n)
             && k_out == (BLOCK - 1) as usize;
-        let cand_bytes = ((BLOCK - 1) * TOPK * 8) as usize;
-        let scores_bytes = ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
+        let cand_bytes = n * ((BLOCK - 1) * TOPK * 8) as usize;
+        let scores_bytes = n * ((BLOCK - 1) * TOPK * TOPK * 4) as usize;
         if !self.bgraphs.contains_key(&key) {
             let tab_sl = self
                 .stg
@@ -5458,22 +5623,23 @@ fn build_tree_plan(
                     .collect()
             })
             .collect();
-        let plan = if want_tree {
+        let plans = if want_tree {
             let cand_b = &stg_buf[STG_CAND..STG_CAND + cand_bytes];
             let scores_b = &stg_buf[STG_SCORES..STG_SCORES + scores_bytes];
-            Self::build_tree_plan(
+            Self::build_tree_plans(
+                n,
                 tree_rows,
                 self.adaptive_tree,
-                anchors[0],
+                &anchors,
                 cand_b,
                 scores_b,
-                couple.first().copied(),
+                couple,
             )
         } else {
-            None
+            vec![None; n]
         };
         if is_rank1 {
-            return Ok((out, None));
+            return Ok((out, vec![None; n]));
         }
         if self.check.is_some() {
             let cur = self.cur;
@@ -5510,7 +5676,7 @@ fn build_tree_plan(
                 }
             }
         }
-        Ok((out, plan))
+        Ok((out, plans))
     }
 
     /// The block round at `anchor` (position `pos`): the 7 drafts (chain7).
@@ -5584,8 +5750,9 @@ mod tests {
         assert_eq!(append_bucket(64), 64);
         const { assert!(Df2::T_ANCH < Df2::T_APOS) };
         const { assert!(Df2::T_AROW + 4 * APR == BTAB) };
-        const { assert!(STG_SCORES + ((BLOCK - 1) * TOPK * TOPK * 4) as usize <= STG_BYTES as usize) };
-        const { assert!(STG_SCORES + ((BLOCK - 1) * TOPK * TOPK * 4) as usize <= STG_AHEAD_META) };
+        const { assert!(STG_CAND + TREE_MAX_B * ((BLOCK - 1) * TOPK * 8) as usize <= STG_SCORES) };
+        const { assert!(STG_SCORES + TREE_MAX_B * ((BLOCK - 1) * TOPK * TOPK * 4) as usize <= STG_BYTES as usize) };
+        const { assert!(STG_SCORES + TREE_MAX_B * ((BLOCK - 1) * TOPK * TOPK * 4) as usize <= STG_AHEAD_META) };
         const { assert!(STG_AHEAD_META + 256 <= STG_BYTES as usize) };
     }
 
