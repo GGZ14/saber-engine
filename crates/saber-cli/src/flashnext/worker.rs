@@ -1630,25 +1630,114 @@ fn sdma_lanes_cus(hip: &HipThread) -> anyhow::Result<u32> {
     Ok(n as u32)
 }
 
-/// FN57 (`--fn-pin auto`): this box's placement law -- a Ryzen 9 9900X, 24 logical CPUs = 12
-/// cores x SMT 2 (sibling of core c = c + 12), two CCDs of 6 cores (0..5, 6..11). Rank r lives
-/// on CCD r: its HIP threads (ours and the runtime's, all named `saber-hip`) on core 6r + 1 and
-/// its sibling; its pick threads on the CCD's five other cores and their siblings (10 CPUs).
-/// The rank's main thread is left to the scheduler. Refuses on any other CPU count.
-fn pin_law(rank: u32) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
-    let all = saber_hip::affinity::current_cpus()?;
-    ensure!(
-        all.len() == 24 && all.iter().copied().eq(0..24),
-        "--fn-pin auto is this box's law (24 logical CPUs, 2 CCDs x 6 cores x SMT 2); this process \
-         may run on {all:?}"
-    );
-    let c0 = 6 * rank as usize;
-    let hip = vec![c0 + 1, c0 + 13];
-    let pick: Vec<usize> = (c0..c0 + 6)
-        .filter(|&c| c != c0 + 1)
-        .flat_map(|c| [c, c + 12])
+/// Parse a Linux sysfs CPU list such as `"0-7,16-23"` or `"1,17"` into sorted, deduplicated IDs.
+fn parse_cpu_list(s: &str) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in s.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            let start: usize = a.trim().parse().ok()?;
+            let end: usize = b.trim().parse().ok()?;
+            if start > end {
+                return None;
+            }
+            out.extend(start..=end);
+        } else {
+            out.push(part.parse().ok()?);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+/// Discover per-L3-cache domains (CCDs on Ryzen) and physical-core SMT sibling groups for the
+/// process's allowed CPUs via Linux sysfs. Returns `None` if sysfs cache/topology files are
+/// unavailable or incomplete.
+fn detect_sysfs_ccds(all: &[usize]) -> Option<Vec<Vec<Vec<usize>>>> {
+    let allowed: std::collections::BTreeSet<usize> = all.iter().copied().collect();
+    if allowed.is_empty() {
+        return None;
+    }
+    let mut by_l3: std::collections::BTreeMap<Vec<usize>, std::collections::BTreeSet<Vec<usize>>> =
+        std::collections::BTreeMap::new();
+    for &c in &allowed {
+        let l3_raw = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{c}/cache/index3/shared_cpu_list"
+        ))
+        .ok()?;
+        let sib_raw = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list"
+        ))
+        .ok()?;
+        let l3: Vec<usize> = parse_cpu_list(&l3_raw)?
+            .into_iter()
+            .filter(|id| allowed.contains(id))
+            .collect();
+        let sib: Vec<usize> = parse_cpu_list(&sib_raw)?
+            .into_iter()
+            .filter(|id| allowed.contains(id))
+            .collect();
+        if l3.is_empty() || sib.is_empty() {
+            return None;
+        }
+        by_l3.entry(l3).or_default().insert(sib);
+    }
+    Some(
+        by_l3
+            .into_values()
+            .map(|cores| cores.into_iter().collect())
+            .collect(),
+    )
+}
+
+/// FN57 (`--fn-pin auto`): 2-CCD placement law over discovered L3 domains and physical-core SMT
+/// sibling groups (e.g. Ryzen 9 9900X: 2 CCDs x 6 cores x SMT 2; Ryzen 9 9950X: 2 CCDs x 8 cores
+/// x SMT 2). Rank `r` lives on CCD `r`: its HIP threads (`saber-hip`) on the CCD's second physical
+/// core (`core 1`) and its SMT sibling(s); its pick threads on the CCD's remaining cores and their
+/// siblings. The rank's main thread is left to the scheduler.
+///
+/// Returns `None` on non-2-CCD or asymmetric topologies (e.g. single-CCD CPUs, single-L3 Intel
+/// hybrid CPUs, VMs without L3 topology, or restricted cpusets) so `--fn-pin auto` stands down
+/// cleanly to unpinned instead of mis-pinning or aborting boot.
+fn pin_law_from_ccds(rank: u32, ccds: &[Vec<Vec<usize>>]) -> Option<(Vec<usize>, Vec<usize>)> {
+    if ccds.len() != 2 {
+        return None;
+    }
+    let r = rank as usize;
+    if r >= ccds.len() {
+        return None;
+    }
+    let cores_per_ccd = ccds[0].len();
+    if cores_per_ccd < 2 || ccds[1].len() != cores_per_ccd {
+        return None;
+    }
+    let ccd = &ccds[r];
+    let hip = ccd[1].clone();
+    let pick: Vec<usize> = ccd
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| idx != 1)
+        .flat_map(|(_, core)| core.iter().copied())
         .collect();
-    Ok((hip, pick))
+    if hip.is_empty() || pick.is_empty() {
+        return None;
+    }
+    Some((hip, pick))
+}
+
+fn pin_law(rank: u32) -> anyhow::Result<Option<(Vec<usize>, Vec<usize>)>> {
+    let all = saber_hip::affinity::current_cpus()?;
+    let Some(ccds) = detect_sysfs_ccds(&all) else {
+        return Ok(None);
+    };
+    Ok(pin_law_from_ccds(rank, &ccds))
 }
 
 /// FN58b: the PLE gather beside the step (`--fn-ple-overlap layer1`): the committed token's rows
@@ -3059,26 +3148,33 @@ fn run_rank(
         None
     };
     let pick_cpus = if f.pin_threads() {
-        let (hc, pc) = pin_law(rank)?;
-        let tids = if peer.as_ref().is_some_and(RankPeer::is_in_process) {
-            let name = format!("saber-hip-{rank}");
-            let mut found = saber_hip::affinity::threads_named(&name);
-            if !found.contains(&hip.tid()) {
-                found.push(hip.tid());
+        if let Some((hc, pc)) = pin_law(rank)? {
+            let tids = if peer.as_ref().is_some_and(RankPeer::is_in_process) {
+                let name = format!("saber-hip-{rank}");
+                let mut found = saber_hip::affinity::threads_named(&name);
+                if !found.contains(&hip.tid()) {
+                    found.push(hip.tid());
+                }
+                found
+            } else {
+                saber_hip::affinity::threads_named("saber-hip")
+            };
+            for &t in &tids {
+                saber_hip::affinity::pin_thread(t, &hc)?;
             }
-            found
+            println!(
+                "fnpin rank{rank}: HIP threads {tids:?} (ours {}) on cpus {hc:?}; pick threads on {pc:?}; \
+                 the main thread unpinned",
+                hip.tid()
+            );
+            Some(pc)
         } else {
-            saber_hip::affinity::threads_named("saber-hip")
-        };
-        for &t in &tids {
-            saber_hip::affinity::pin_thread(t, &hc)?;
+            println!(
+                "fnpin rank{rank}: --fn-pin auto: unsupported CPU topology ({:?}), standing down to pin off",
+                saber_hip::affinity::current_cpus().unwrap_or_default()
+            );
+            None
         }
-        println!(
-            "fnpin rank{rank}: HIP threads {tids:?} (ours {}) on cpus {hc:?}; pick threads on {pc:?}; \
-             the main thread unpinned",
-            hip.tid()
-        );
-        Some(pc)
     } else {
         None
     };
@@ -26862,20 +26958,66 @@ mod pick_tests {
 
     #[test]
     fn the_pin_law_splits_the_ccds() {
-        // rank r on CCD r: the HIP core pair and the pick cpus never overlap, never cross CCDs
-        if saber_hip::affinity::current_cpus().map_or(true, |c| c.len() != 24) {
-            return; // the law is this box's (24 logical CPUs)
-        }
-        let (h0, p0) = pin_law(0).unwrap();
-        let (h1, p1) = pin_law(1).unwrap();
+        assert_eq!(
+            parse_cpu_list("0-3,8-9,12"),
+            Some(vec![0, 1, 2, 3, 8, 9, 12])
+        );
+        assert_eq!(parse_cpu_list("5-2"), None);
+        assert_eq!(parse_cpu_list(""), None);
+
+        // 24-CPU 9900X: 2 CCDs x 6 cores x SMT 2
+        let ccds_9900x = vec![
+            (0..6).map(|c| vec![c, c + 12]).collect::<Vec<_>>(),
+            (6..12).map(|c| vec![c, c + 12]).collect::<Vec<_>>(),
+        ];
+        let (h0, p0) = pin_law_from_ccds(0, &ccds_9900x).unwrap();
+        let (h1, p1) = pin_law_from_ccds(1, &ccds_9900x).unwrap();
         assert_eq!(h0, vec![1, 13]);
         assert_eq!(h1, vec![7, 19]);
         assert_eq!(p0.len(), 10);
+        assert_eq!(p1.len(), 10);
         for c in &p0 {
             assert!(!h0.contains(c) && (*c % 12) < 6);
         }
         for c in &p1 {
             assert!(!h1.contains(c) && (*c % 12) >= 6);
+        }
+
+        // 32-CPU 9950X: 2 CCDs x 8 cores x SMT 2
+        let ccds_9950x = vec![
+            (0..8).map(|c| vec![c, c + 16]).collect::<Vec<_>>(),
+            (8..16).map(|c| vec![c, c + 16]).collect::<Vec<_>>(),
+        ];
+        let (h0, p0) = pin_law_from_ccds(0, &ccds_9950x).unwrap();
+        let (h1, p1) = pin_law_from_ccds(1, &ccds_9950x).unwrap();
+        assert_eq!(h0, vec![1, 17]);
+        assert_eq!(h1, vec![9, 25]);
+        assert_eq!(p0.len(), 14);
+        assert_eq!(p1.len(), 14);
+        for c in &p0 {
+            assert!(!h0.contains(c) && (*c % 16) < 8);
+        }
+        for c in &p1 {
+            assert!(!h1.contains(c) && (*c % 16) >= 8);
+        }
+
+        // Single-L3 topology (e.g. 1-CCD Ryzen or 32-thread Intel hybrid) stands down cleanly
+        let single_l3 = vec![(0..16).map(|c| vec![c, c + 16]).collect::<Vec<_>>()];
+        assert!(pin_law_from_ccds(0, &single_l3).is_none());
+        assert!(pin_law_from_ccds(2, &ccds_9950x).is_none());
+
+        // Live host check: if this box is a 2-CCD system, rank 0 and 1 masks stay disjoint
+        if let (Ok(Some((lh0, lp0))), Ok(Some((lh1, lp1)))) = (pin_law(0), pin_law(1)) {
+            let allowed = saber_hip::affinity::current_cpus().unwrap();
+            for &c in lh0.iter().chain(&lp0).chain(&lh1).chain(&lp1) {
+                assert!(allowed.contains(&c));
+            }
+            for c in &lh0 {
+                assert!(!lp0.contains(c) && !lh1.contains(c) && !lp1.contains(c));
+            }
+            for c in &lp0 {
+                assert!(!lh1.contains(c) && !lp1.contains(c));
+            }
         }
     }
 
