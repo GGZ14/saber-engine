@@ -738,6 +738,7 @@ pub fn start(
     )>,
     step_trace: Option<&Path>,
     ahead_rows: u32,
+    allow_prefill_batch: bool,
 ) -> anyhow::Result<Started> {
     // QW4-WP5: the plane is the CHECKPOINT's -- Qwen4-35B-A3B (`model_type: qwen4_moe`) encodes
     // its prompts itself (segment ids, `tiktoken.model`, no Jinja, no NFC); every other checkpoint
@@ -789,6 +790,12 @@ pub fn start(
     let mut config = scheduler_config(max_ctx, width, mixed, wide, busy, kv_tokens)?;
     // LR-B (`--fn-prefill-yield`, an arm): decode steps between two prefill chunks
     config.prefill = config.prefill.clone().with_yield_steps(yield_steps);
+    if !allow_prefill_batch {
+        // Batched ragged prefill only runs on non-MTP GQA=8 targets; MTP shares a single
+        // `last_chunk` + `rk.mtp.hid` buffer across `Cmd::Prefill` -> `Cmd::First`, so batching
+        // two prefills back-to-back clobbers the first slot's state.
+        config.prefill = config.prefill.clone().with_batch_max(1);
+    }
     // LR-G (`--fn-kv-lazy`, an arm): reserve prompt + min(max_tokens, N), grow, preempt; a lazy
     // admission leaves N tokens free for the running sequences' growth
     config.admit.lazy_headroom = kv_lazy;
