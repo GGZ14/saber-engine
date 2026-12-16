@@ -647,6 +647,60 @@ impl XtierFile {
         })
     }
 
+    /// Open a native FITQ container directly as an EP=2 whole-expert `TqdMix` (tag-5) tier
+    /// (`rank` owns `experts_total / 2` whole experts starting at `rank * (experts_total / 2)`).
+    pub fn open_fitq_ep(
+        fitq: Arc<crate::fitq::FitqFile>,
+        rank: u32,
+        layers: u32,
+        experts_total: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
+        let p = fitq.path().display().to_string();
+        let file = File::open(fitq.path()).map_err(|source| XtierError::Io {
+            path: p.clone(),
+            source,
+        })?;
+        let local_experts = experts_total / 2;
+        let first_expert = rank * local_experts;
+        let (sub, payload, stride) =
+            record_layout_tqdmix(u64::from(hidden), u64::from(inter_full));
+        let records = u64::from(layers) * u64::from(local_experts);
+        let table_bytes = records * 32;
+        let data_off = dio::align_up(XTIER_HEADER + table_bytes);
+        let header = XtierHeader {
+            rank,
+            layers,
+            first_expert,
+            experts: local_experts,
+            stride,
+            payload,
+            sub,
+            hidden,
+            inter: inter_full,
+            table_off: XTIER_HEADER,
+            table_bytes,
+            data_off,
+            file_bytes: data_off + records * stride,
+            table_sha256: [0u8; 32],
+            plan_sha256: [0u8; 32],
+            split_parts: 0,
+            split_index: 0,
+            format: XtierFormat::TqdMix,
+        };
+        Ok(XtierFile {
+            path: p,
+            file,
+            header,
+            table: Vec::new(),
+            mode: OpenMode::Buffered,
+            fitq: Some(fitq),
+            exl3: None,
+            fitq_inter_full: inter_full,
+        })
+    }
+
     /// Open a native EXL3 v2 checkpoint directly as a TP=2 `Exl3` (tag-6) expert tier — zero disk
     /// repacking. Every `read_record` call byte-gathers rank `rank`'s half directly out of `exl3`.
     pub fn open_exl3(
@@ -761,13 +815,15 @@ impl XtierFile {
         }
         if let Some(fq) = &self.fitq {
             let layer = (i / u64::from(h.experts)) as u32;
-            let expert = (i % u64::from(h.experts)) as u32;
+            let expert = h.first_expert + (i % u64::from(h.experts)) as u32;
+            let tp_shard = if h.split_parts == 2 { 2 } else { 1 };
+            let shard_rank = if tp_shard == 2 { h.split_index } else { 0 };
             return fq
                 .gather_tqdmix_shard_into(
                     layer,
                     expert,
-                    h.split_index,
-                    h.split_parts.max(1),
+                    shard_rank,
+                    tp_shard,
                     h.hidden,
                     self.fitq_inter_full,
                     dst,
@@ -818,10 +874,11 @@ impl XtierFile {
                 ])
             };
             let layer = (i / u64::from(h.experts)) as u32;
-            let expert = (i % u64::from(h.experts)) as u32;
+            let expert = h.first_expert + (i % u64::from(h.experts)) as u32;
+            let shard_rank = if h.split_parts == 2 { h.split_index } else { 0 };
             return u32_at(0) == layer
                 && u32_at(1) == expert
-                && u32_at(2) == h.split_index
+                && u32_at(2) == shard_rank
                 && (u32_at(3) >> 24) == crate::fitq::TQDMIX_CODES_TAG;
         }
         if self.exl3.is_some() {

@@ -302,6 +302,23 @@ impl XGeom {
         }
     }
 
+    /// Native FITQ `TqdMix` EP=2 whole-expert geometry (`experts / 2` whole experts per rank,
+    /// e.g. Flash-Next H=2560, I=640 where `rot_in=128` and `rot_out=128` stay 100% rank-local).
+    #[must_use]
+    pub fn of_fitq_ep() -> XGeom {
+        let g = super::boot_geom();
+        let (_, _, stride) = record_layout_tqdmix(u64::from(g.hidden), u64::from(g.moe_inter));
+        let local_experts = u64::from(g.experts) / 2;
+        let records = u64::from(g.layers) * local_experts;
+        XGeom {
+            tp2: false,
+            stride,
+            records,
+            entries: local_experts as usize + 1,
+            fmt: XtierFormat::TqdMix,
+        }
+    }
+
     /// Native EXL3 v2: TP=2 `Exl3` (tag-6) expert geometry directly from the boot geometry
     /// (zero `.xtier` file on disk).
     #[must_use]
@@ -332,6 +349,13 @@ impl XGeom {
                     "native FITQ TP=1 boot requires --fn-experts-fmt tqdmix"
                 );
                 return Ok(XGeom::of_fitq_tp(1));
+            }
+            if !f.experts_tp2() && super::boot_geom().is_flashnext() {
+                ensure!(
+                    f.experts_fmt() == XtierFormat::TqdMix,
+                    "native FITQ Flash-Next EP=2 boot requires --fn-experts-fmt tqdmix"
+                );
+                return Ok(XGeom::of_fitq_ep());
             }
             ensure!(
                 f.experts_fmt() == XtierFormat::TqdMix && f.experts_tp2(),
@@ -546,15 +570,18 @@ pub fn macaq_refusals(f: &FnFlags, tp: u32) -> Vec<String> {
     let mut v = Vec::new();
     if f.tqd_family() {
         // TQD-B: the tqd4 route = MACFN5's shared expert + the tqd4 bodies (TQD-D: fused by default).
-        // Native FITQ TqdMix supports both TP=2 and TP=1.
+        // Native FITQ TqdMix supports TP=2, TP=1, and Flash-Next EP=2 (`H=2560, I=640`).
         let allow_tp1 = tp == 1 && f.experts_fmt() == XtierFormat::TqdMix;
+        let allow_ep_fn = tp == 2
+            && f.experts_fmt() == XtierFormat::TqdMix
+            && super::boot_geom().is_flashnext();
         if tp != 2 && !allow_tp1 {
             v.push("TP=1 (the tqd4 tier is tp2 half records; --tp 2 only)".to_string());
         }
         if f.fn_one_process {
             v.push("the one-process form (--fn-one-process; the worker form only)".to_string());
         }
-        if !allow_tp1 && !f.experts_tp2() {
+        if !allow_tp1 && !allow_ep_fn && !f.experts_tp2() {
             v.push(
                 "--fn-experts ep (the tqd4 tier is tp2 half records: --fn-experts tp2)".to_string(),
             );

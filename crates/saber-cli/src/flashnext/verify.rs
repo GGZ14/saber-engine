@@ -168,13 +168,13 @@ impl MtpLaw {
         );
         // QW4-DFP-B2: `--fn-mtp-table` overrides the DFlash2 table (the width sweep); B3: under
         // `auto-df2` it is the MTP side's table, the DF2 side keeps its own
+        let cap = crate::flashnext::exec::wmax();
         let text = f
             .fn_mtp_table
             .clone()
             .filter(|_| !super::super::df2spec::auto(f))
-            .unwrap_or_else(|| super::super::df2spec::DF2_TABLE.to_owned());
+            .unwrap_or_else(|| super::super::df2spec::default_df2_table(cap).to_owned());
         let table = saber_sched::WidthByBatch::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let cap = crate::flashnext::exec::wmax();
         ensure!(
             table.rows().iter().all(|r| r.1 <= cap),
             "QW4-DFP: a DFlash2 width past the verify cap ({cap} rows): {text}"
@@ -754,7 +754,7 @@ pub(super) fn decode_df2(
         "QW4-DFP-A3: the DFlash2 loop runs b1 only (--fn-conc 1)"
     );
     let bucket = bucket_for(b);
-    let w = super::super::df2spec::A3_W;
+    let w = super::super::df2spec::A3_W.min(crate::flashnext::exec::wmax());
     let wu = w as usize;
     let want = n.saturating_sub(1) as usize;
     let mut res = Decoded {

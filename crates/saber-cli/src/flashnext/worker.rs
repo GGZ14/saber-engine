@@ -694,6 +694,8 @@ impl Live {
 pub(super) struct StepStat {
     host_ms: f64,
     dev_ms: f64,
+    /// Resident BF16 fused mixer launches in this graph replay.
+    hc_bf16_fused: u64,
     launches: u64,
     resident: u64,
     ram: u64,
@@ -799,6 +801,7 @@ impl SharedStage {
 
 /// Everything one rank owns (the boot's product).
 pub(super) struct Rank<'h, 'x> {
+    commands: super::command_wire::Commands,
     tp: u32,
     rank: u32,
     hip: &'h HipThread,
@@ -863,6 +866,8 @@ pub(super) struct Rank<'h, 'x> {
     pad_ctl: bool,
     /// FN24: `--fn-row-sha` -- every pick hashes its logits rows (the byte law's record).
     row_sha: bool,
+    /// Active only during the offline teacher-forced decode loop.
+    teacher_logits: Option<std::fs::File>,
     /// FN18: the route trace (`--fn-route-trace`, rank 0 only; byte-neutral) or FN65's recorder
     /// (`--fn-route-record DIR`: rotated files, written off the rank thread).
     trace: Option<saber_mem::route_trace::RouteSink>,
@@ -1630,23 +1635,104 @@ fn sdma_lanes_cus(hip: &HipThread) -> anyhow::Result<u32> {
     Ok(n as u32)
 }
 
-/// FN57 (`--fn-pin auto`): this box's placement law -- a Ryzen 9 9900X, 24 logical CPUs = 12
-/// cores x SMT 2 (sibling of core c = c + 12), two CCDs of 6 cores (0..5, 6..11). Rank r lives
-/// on CCD r: its HIP threads (ours and the runtime's, all named `saber-hip`) on core 6r + 1 and
-/// its sibling; its pick threads on the CCD's five other cores and their siblings (10 CPUs).
-/// The rank's main thread is left to the scheduler. Refuses on any other CPU count.
-fn pin_law(rank: u32) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
+/// FN57 (`--fn-pin auto`): the placement law, derived from this machine's topology. The allowed
+/// CPUs (`sched_getaffinity`) are grouped into L3 domains (CCDs) and physical cores (SMT
+/// siblings) from sysfs. Rank r takes L3 domain r when there are at least `tp` of them; otherwise
+/// the cores are split into `tp` contiguous chunks. Within the rank's cores, its HIP threads
+/// (ours and the runtime's, all named `saber-hip`) take the second core and its siblings, and its
+/// pick threads take the others. On the 9900X dev box (24 CPUs, 2 CCDs x 6 cores x SMT 2), rank 0 =
+/// HIP [1, 13] and rank 1 = HIP [7, 19], the original law. The rank's main thread is left to the
+/// scheduler. Refuses when a rank would get fewer than 2 physical cores.
+fn pin_law(rank: u32, tp: u32) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
     let all = saber_hip::affinity::current_cpus()?;
+    let domains = cpu_topology(&all);
+    law_from_topology(rank, tp, &domains).with_context(|| {
+        format!("--fn-pin auto: no placement for rank {rank} of {tp} on allowed cpus {all:?}")
+    })
+}
+
+/// FN57: a sysfs cpulist (`0-5,12-17`) as CPU ids.
+fn parse_cpulist(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in s.trim().split(',').filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                    out.extend(a..=b);
+                }
+            }
+            None => {
+                if let Ok(c) = part.parse() {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// FN57: the allowed CPUs as L3 domains of physical cores of SMT siblings, every level sorted by
+/// its lowest CPU. A missing sysfs file degrades gracefully: no L3 data = one domain, no sibling data =
+/// one CPU a core.
+fn cpu_topology(allowed: &[usize]) -> Vec<Vec<Vec<usize>>> {
+    let read = |cpu: usize, rel: &str| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/{rel}"))
+            .ok()
+            .map(|s| parse_cpulist(&s))
+    };
+    let keep = |v: Vec<usize>| -> Vec<usize> {
+        let mut v: Vec<usize> = v.into_iter().filter(|c| allowed.contains(c)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let mut doms: BTreeMap<usize, Vec<Vec<usize>>> = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for &cpu in allowed {
+        if seen.contains(&cpu) {
+            continue;
+        }
+        let core = keep(read(cpu, "topology/thread_siblings_list").unwrap_or_else(|| vec![cpu]));
+        let core = if core.contains(&cpu) { core } else { vec![cpu] };
+        let l3 = keep(read(cpu, "cache/index3/shared_cpu_list").unwrap_or_else(|| allowed.to_vec()));
+        let key = l3.first().copied().unwrap_or(cpu);
+        seen.extend(core.iter().copied());
+        doms.entry(key).or_default().push(core);
+    }
+    doms.into_values()
+        .map(|mut d| {
+            d.sort_by_key(|c| c[0]);
+            d
+        })
+        .collect()
+}
+
+/// FN57: the law over a topology (`domains[d][core] = SMT siblings`): `(hip cpus, pick cpus)`.
+fn law_from_topology(
+    rank: u32,
+    tp: u32,
+    domains: &[Vec<Vec<usize>>],
+) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
+    let (r, tp) = (rank as usize, tp.max(1) as usize);
+    ensure!(r < tp, "rank {r} of tp {tp}");
+    let cores: Vec<Vec<usize>> = if domains.len() >= tp {
+        domains[r].clone()
+    } else {
+        let flat: Vec<Vec<usize>> = domains.iter().flatten().cloned().collect();
+        let per = flat.len() / tp;
+        flat.into_iter().skip(r * per).take(per).collect()
+    };
     ensure!(
-        all.len() == 24 && all.iter().copied().eq(0..24),
-        "--fn-pin auto is this box's law (24 logical CPUs, 2 CCDs x 6 cores x SMT 2); this process \
-         may run on {all:?}"
+        cores.len() >= 2,
+        "rank {r} gets {} physical core(s) ({cores:?}); the law needs 2 (one HIP, one+ pick)",
+        cores.len()
     );
-    let c0 = 6 * rank as usize;
-    let hip = vec![c0 + 1, c0 + 13];
-    let pick: Vec<usize> = (c0..c0 + 6)
-        .filter(|&c| c != c0 + 1)
-        .flat_map(|c| [c, c + 12])
+    let hip = cores[1].clone();
+    let pick = cores
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != 1)
+        .flat_map(|(_, c)| c.iter().copied())
         .collect();
     Ok((hip, pick))
 }
@@ -2695,6 +2781,8 @@ pub fn engine_worker(
                 .arg("--fn-peer-port")
                 .arg(port.to_string());
             cmd.stderr(std::process::Stdio::piped());
+            #[cfg(target_os = "linux")]
+            super::command_wire::bind_to_leader(&mut cmd);
             let mut c = cmd.spawn().context("spawning rank 1")?;
             watch = Some(saber_serve::fatal::RankWatch::start(
                 c.id(),
@@ -2789,6 +2877,18 @@ fn run_rank(
     }
     let mut pt_half_gib = prefix_tree_half_gib;
     if let Some(peer) = peer.as_ref() {
+        peer.agree("fn13.p2p", {
+            let mut d = saber_exec::ProtocolDigest::new();
+            d.text(crate::p2p_mode()?)
+                .num(u64::from(f.fn_ar_exact))
+                .num(u64::from(f.fn_gdn_state_f32))
+                .text(&f.fn_hc_backend);
+            for name in ["SABER_PF_SDMA_AR", "SABER_PF_HC_SP", "SABER_PF_SP_SLICES",
+                "SABER_PF_SDMA_SLICES", "SABER_PF_SLICE_OUT_PROJ", "SABER_PF_SDMA_PULL"] {
+                d.text(name).text(&std::env::var(name).unwrap_or_default());
+            }
+            d.finish()
+        })?;
         peer.agree("fn13.argv", {
             // every plan input the pair shares (the argv minus the rank's own two flags)
             let mut d = saber_exec::ProtocolDigest::new();
@@ -2850,9 +2950,12 @@ fn run_rank(
     let prof_implicit = f.xtier.xtier_profile.is_none() && f.fn_profile.is_none();
     let prof = if f.xtier.no_xtier_profile {
         None
-    } else if prof_implicit && !prof_path.is_file() && budgets[rank as usize].complement() == 0 {
+    } else if prof_implicit
+        && !prof_path.is_file()
+        && (budgets[rank as usize].complement() == 0 || saber_mem::fitq::is_fitq_source(pack))
+    {
         println!(
-            "fnprofile rank{}: STANDS DOWN (QW4-WP6b: no {} in the pack and a complete tier: no warm start)",
+            "fnprofile rank{}: STANDS DOWN (no {} in the pack: uniform initial placement)",
             rank,
             prof_path.display()
         );
@@ -2942,7 +3045,9 @@ fn run_rank(
         (fitq_file, exl3_ckpt, recs)
     };
     let mut decls = decls;
-    let t46 = f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
+    let is_fn = super::boot_geom().is_flashnext();
+    let t46 = !is_fn
+        && f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
         && fitq_file
             .as_ref()
             .is_some_and(|fq| fq.routed_codes_subset_t46());
@@ -2978,19 +3083,22 @@ fn run_rank(
             "fitq rank{rank}: all routed experts in {{t4, t6}} -- loading specialized tqd46 / tqd46_back kernels (106 VGPR, occ-12, w4n2 down-epi)"
         );
     } else if f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix {
-        decls.overlay_manifest(
-            prebuilt,
-            saber_kernels::moe::PLUGIN_TQDMIX,
-            saber_kernels::moe::PLUGIN_TQD4,
-        )?;
-        decls.overlay_manifest(
-            prebuilt,
-            saber_kernels::moe::PLUGIN_TQDMIX_BACK,
-            saber_kernels::moe::PLUGIN_TQD4_BACK,
-        )?;
-        println!(
-            "fitq rank{rank}: mixed-bitrate {{t3..t6}} routed experts -- loading tqdmix / tqdmix_back (n4_g8 + w4n2 down-epi, 4 WGs/CU)"
-        );
+        let (front, back, desc) = if is_fn {
+            (
+                saber_kernels::moe::PLUGIN_FN_TQDMIX,
+                saber_kernels::moe::PLUGIN_FN_TQDMIX_BACK,
+                "Flash-Next (H=2560, I=640, EP=2) mixed-bitrate {t3..t6} -- loading fn_tqdmix / fn_tqdmix_back",
+            )
+        } else {
+            (
+                saber_kernels::moe::PLUGIN_TQDMIX,
+                saber_kernels::moe::PLUGIN_TQDMIX_BACK,
+                "mixed-bitrate {t3..t6} routed experts -- loading tqdmix / tqdmix_back (n4_g8 + w4n2 down-epi, 4 WGs/CU)",
+            )
+        };
+        decls.overlay_manifest(prebuilt, front, saber_kernels::moe::PLUGIN_TQD4)?;
+        decls.overlay_manifest(prebuilt, back, saber_kernels::moe::PLUGIN_TQD4_BACK)?;
+        println!("fitq rank{rank}: {desc}");
     } else if f.experts_fmt() == saber_mem::xtier::XtierFormat::Exl3 {
         let (front, back, desc) = match exl3_spec {
             super::kern::Exl3KernelSpec::K4 => (
@@ -3058,8 +3166,22 @@ fn run_rank(
     } else {
         None
     };
-    let pick_cpus = if f.pin_threads() {
-        let (hc, pc) = pin_law(rank)?;
+    let law = if f.pin_threads() {
+        match pin_law(rank, tp_size) {
+            Ok(l) => Some(l),
+            Err(e) if !f.pin_explicit() => {
+                println!(
+                    "fnpin rank{rank}: auto placement unavailable ({e:#}) -- running unpinned; \
+                     pass --fn-pin off to silence"
+                );
+                None
+            }
+            Err(e) => return Err(e.context("pass --fn-pin off to run unpinned")),
+        }
+    } else {
+        None
+    };
+    let pick_cpus = if let Some((hc, pc)) = law {
         let tids = if peer.as_ref().is_some_and(RankPeer::is_in_process) {
             let name = format!("saber-hip-{rank}");
             let mut found = saber_hip::affinity::threads_named(&name);
@@ -3100,7 +3222,7 @@ fn run_rank(
     } else {
         ArRules::prod()?
     };
-    let ar_mb = super::dev::ar_mb(f.max_chunk());
+    let ar_mb = super::dev::boot_mailbox(f.max_chunk(), f.fn_ar_exact);
     let mut st = [ArState::default(); 2];
     let _ar_ipc = if let Some(peer) = peer.as_ref() {
         let mine = dev.ar_alloc(&arules, ar_mb)?;
@@ -3173,6 +3295,13 @@ fn run_rank(
     // ---- weights
     let t_w = Instant::now();
     let mut owned = Owned::new();
+    owned.tile_hc = f.tile_hc() && recs.fitq().is_some();
+    if f.fn_hc_backend == "native" {
+        let tmp = hip.malloc(saber_mem::fitq::HC_WORKSPACE)?;
+        owned.hc_workspace = tmp.addr().as_u64();
+        owned.bytes += saber_mem::fitq::HC_WORKSPACE;
+        owned.bufs.push(tmp);
+    }
     let src = Src::Pack(&recs, rank);
     let mut lws = Vec::new();
     for l in 0..geo_layers() {
@@ -3188,6 +3317,27 @@ fn run_rank(
         )?);
     }
     let fm = model::final_mixer(&src, &mut owned, hip, &dev.stream, f.hc8())?;
+    if f.fn_hc_backend == "native" {
+        ensure!(
+            lws.iter()
+                .all(|l| l.ahc.workspace != 0 && l.mhc.workspace != 0)
+                && fm.workspace == 0
+                && !fm.w8,
+            "invalid native HC layout"
+        );
+    }
+    println!(
+        "fnmix rank{rank}: {} decoder pairs, backend {}, final {}",
+        lws.len() * 2,
+        if f.hc8() {
+            "hc8"
+        } else if owned.hc_workspace != 0 {
+            "native"
+        } else {
+            "bf16"
+        },
+        if fm.w8 { "hc8" } else { "bf16" }
+    );
     // FN108 (the which-path line): the target's HC mixing matrices at fp8 -- what was read, the
     // kernel path, the HC weight bytes a step (every mix reads its down + up once a step)
     if f.hc8() {
@@ -3211,7 +3361,7 @@ fn run_rank(
              (prefill p4s -> p2s_h8), the MTP layer's mixers bf16; HC mixing bytes a step {:.1} MB \
              (bf16 {:.1} MB)",
             f.fn_trunk,
-            super::hc8::RECORDS,
+            super::hc8::records(),
             b8 as f64 / (1u64 << 30) as f64,
             b16 as f64 / (1u64 << 30) as f64,
             b8 as f64 / 1e6,
@@ -3323,6 +3473,27 @@ fn run_rank(
         } else {
             None
         };
+        let ov8 = if !f.i8r() {
+            if let Some(fq) = recs.fitq() {
+                let t_ov = Instant::now();
+                let ov8 = super::trunk8::FitqOverlay::from_fitq_tp(
+                    fq,
+                    rank,
+                    tp_size,
+                    f.trunk8_head(),
+                )?;
+                println!(
+                    "fntrunk8 rank{rank}: native FITQ FP8 trunk8 ({} records, tp={tp_size}) built in memory in {:.2} s (zero disk repack)",
+                    ov8.records(),
+                    t_ov.elapsed().as_secs_f64()
+                );
+                Some(ov8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         for (l, lw) in lws.iter_mut().enumerate() {
             lw.t8 = Some(model::trunk8_layer(
                 &recs,
@@ -3333,6 +3504,7 @@ fn run_rank(
                 l as u32,
                 f.trunk8_prefill(),
                 ov.as_ref(),
+                ov8.as_ref(),
             )?);
         }
         // FN61d / WS-7: `w8` keeps the head bf16; `w8-head` = FP8 head; under `w8i-hc8-head` with
@@ -3354,6 +3526,7 @@ fn run_rank(
                         &mut owned,
                         hip,
                         &dev.stream,
+                        ov8.as_ref(),
                     )?),
                     None,
                 )
@@ -3388,22 +3561,23 @@ fn run_rank(
         (None, None)
     };
     let mut shared = Vec::new();
-    if (xg.tp2 || (tp_size == 1 && recs.fitq().is_some())) && f.macaq_shared() {
+    if (xg.tp2 || (recs.fitq().is_some() && (tp_size == 1 || rank == 0))) && f.macaq_shared() {
         // MACFN5 / Option A native FITQ: build shared-expert int4 shard directly from `.fitq`
         // in memory when FITQ-backed, else read `rank<r>/experts.shq.xtier`.
         let t = Instant::now();
         let nl = geo_layers();
         if let Some(fq) = recs.fitq() {
+            let (sh_rank, sh_tp) = if xg.tp2 { (rank, tp_size) } else { (0, 1) };
             shared = super::xtp2::shared_macaq_from_fitq_tp(
                 fq,
                 &mut owned,
                 hip,
                 &dev.stream,
-                rank,
-                tp_size,
+                sh_rank,
+                sh_tp,
             )?;
             println!(
-                "fnshq rank{rank}: native FITQ shared expert int4 shard {rank}/{tp_size} of {nl} layers \
+                "fnshq rank{rank}: native FITQ shared expert int4 shard {sh_rank}/{sh_tp} of {nl} layers \
                  built in memory (tsh=1.0, Had32 Layout-17) in {:.2} s",
                 t.elapsed().as_secs_f64()
             );
@@ -3430,6 +3604,8 @@ fn run_rank(
                 t.elapsed().as_secs_f64()
             );
         }
+    } else if !xg.tp2 && recs.fitq().is_some() && f.macaq_shared() {
+        // EP=2 rank 1: whole shared expert lives on rank 0 only.
     } else if xg.tp2 {
         // FN80b-2: the shared expert's HALF on both ranks (sliced from the pack's whole records
         // by FN80a's law at boot; the halves join back to the whole, checked)
@@ -3666,16 +3842,28 @@ fn run_rank(
     // FN80b-2 / Option A native FITQ: open direct zero-repack FITQ tier or on-disk .xtier
     let xt = if let Some(fq) = recs.fitq() {
         let g = super::boot_geom();
-        XtierFile::open_fitq_tp(
-            Arc::clone(fq),
-            rank,
-            tp_size,
-            g.layers,
-            g.experts,
-            g.hidden,
-            g.moe_inter,
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+        if !xg.tp2 && tp_size == 2 {
+            XtierFile::open_fitq_ep(
+                Arc::clone(fq),
+                rank,
+                g.layers,
+                g.experts,
+                g.hidden,
+                g.moe_inter,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        } else {
+            XtierFile::open_fitq_tp(
+                Arc::clone(fq),
+                rank,
+                tp_size,
+                g.layers,
+                g.experts,
+                g.hidden,
+                g.moe_inter,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        }
     } else if let Some(ck) = recs.exl3() {
         let g = super::boot_geom();
         XtierFile::open_exl3(
@@ -4911,12 +5099,13 @@ fn run_rank(
         .and_then(|fq| fq.routed_down_rot_in())
         .unwrap_or(256);
     em.tqd_down_rot_in = tqd_down_rot_in;
-    em.moe_train = if dm.xtq && tqd_down_rot_in != 256 {
+    let fn_i640_ep = dm.h == 2560 && dm.x_inter() == 640;
+    em.moe_train = if dm.xtq && tqd_down_rot_in != 256 && !fn_i640_ep && dm.x_inter() != 512 {
         super::exec::MoeTrain::Legacy
     } else {
         f.fn_moe_train
     };
-    if dm.xtq && tqd_down_rot_in != 256 && rank == 0 {
+    if dm.xtq && tqd_down_rot_in != 256 && !fn_i640_ep && dm.x_inter() != 512 && rank == 0 {
         println!(
             "fitq: routed down rot_in={tqd_down_rot_in} (TP=2 ih=256) -> {} on tqd_rot",
             if tqd_down_rot_in == 512 {
@@ -5105,6 +5294,7 @@ fn run_rank(
         );
     }
     let mut rk = Rank {
+        commands: Default::default(),
         tp: tp_size,
         rank,
         hip,
@@ -5185,6 +5375,7 @@ fn run_rank(
         tap_mtp: f.fn_tap_mtp,
         pad_ctl: f.fn_pad_control,
         row_sha: f.fn_row_sha,
+        teacher_logits: None,
         trace: match (&f.fn_route_trace, &f.fn_route_record, rank) {
             (Some(p), _, 0) => {
                 println!("fntrace: recording routes + PLE rows to {}", p.display());
@@ -5298,6 +5489,7 @@ fn run_rank(
         )?;
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
+        em.df2_tap_layers = d.dr.tap_layers().to_vec();
         d.adaptive_tree = f.spec_tree_adaptive();
         if !f.no_fn_capture {
             if let Ok(dlaw) = verify::MtpLaw::df2(f) {
@@ -5333,6 +5525,7 @@ fn run_rank(
         )?;
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
+        em.df2_tap_layers = d.dr.tap_layers().to_vec();
         d.adaptive_tree = f.spec_tree_adaptive();
         if !f.no_fn_capture {
             if let Ok(dlaw) = verify::MtpLaw::df2(f) {
@@ -5451,9 +5644,9 @@ fn run_rank(
         }
         if let Some(peer) = rk.peer.as_ref() {
             if peer.is_in_process() && r.is_ok() {
-                let _ = rk.hip.sync_stream(&rk.dev.stream);
-                let _ = rk.hip.sync_stream(&rk.dev.ar_stream);
-                let _ = peer.rendezvous("fn13.drop");
+                rk.hip.sync_stream(&rk.dev.stream)?;
+                rk.hip.sync_stream(&rk.dev.ar_stream)?;
+                peer.rendezvous("fn13.drop")?;
             }
         }
         return r;
@@ -5773,7 +5966,7 @@ fn run_rank(
         "mode": "engine-worker", "form": "worker-process", "rank": rank, "tp": 2, "chunk": f.fn_chunk,
         "decode": f.fn_decode, "turns": f.fn_turns, "ar_exact": f.fn_ar_exact, "state_f32": f.fn_gdn_state_f32,
         "evict_all": f.fn_evict_all, "control": f.fn_control, "max_ctx": rk.max_ctx,
-        "ar_calls": {"exact": rk.pair.calls_exact, "wht6": rk.pair.calls_wht6, "decode_exact": rk.pair.calls_decode_exact},
+        "ar_calls": {"exact": rk.pair.calls_exact, "sdma": rk.pair.calls_sdma, "wht6": rk.pair.calls_wht6, "decode_exact": rk.pair.calls_decode_exact},
         "capture": !f.no_fn_capture, "graphs": gr.census(), "declc_as_pair": em.declc_as_pair, "verify_class": f.fn_verify_class.to_string(), "vclass_layers": em.vclass_layers, "poison_step": f.fn_poison_step, "sched": f.fn_sched,
         "runs": results, "hashes": hashes,
         "mtp": rk.mtp.as_ref().map(|m| json!({"k": m.k, "launches": m.launches, "ref": f.fn_mtp_ref})),
@@ -5849,9 +6042,9 @@ fn run_rank(
     }
     if let Some(peer) = rk.peer.as_ref() {
         if peer.is_in_process() {
-            let _ = rk.hip.sync_stream(&rk.dev.stream);
-            let _ = rk.hip.sync_stream(&rk.dev.ar_stream);
-            let _ = peer.rendezvous("fn13.drop");
+            rk.hip.sync_stream(&rk.dev.stream)?;
+            rk.hip.sync_stream(&rk.dev.ar_stream)?;
+            peer.rendezvous("fn13.drop")?;
         }
     }
     Ok(())
@@ -8693,6 +8886,7 @@ fn layer(
         - em.fuse86_saved
         // QW4-W9b: launches saved by single-launch 64-WG fused decode HC Down+Up
         - em.hc_du_saved
+        - em.front10_saved
         // I8-TRUNK-B3: the launches the rotation-in-the-consumer cells removed
         - em.i8r_saved
         // FN120c: the launches the dataflow form folded into one persistent launch
@@ -11128,6 +11322,11 @@ pub(super) fn pick2(
     } else {
         &raw_own
     };
+    if let Some(file) = &mut rk.teacher_logits {
+        use std::io::Write;
+        ensure!(rows == 1 && read, "teacher forcing needs one full logits row");
+        file.write_all(raw)?;
+    }
     let t1 = Instant::now();
     let memo = dtop.is_some();
     let checked = std::sync::atomic::AtomicU64::new(0);
@@ -11362,6 +11561,8 @@ struct LazyRun {
     _graph: saber_hip::Graph,
     /// The records' digest at capture (a dry re-emission must match it).
     digest: u64,
+    /// Resident BF16 fused mixer launches in this graph replay.
+    hc_bf16_fused: u64,
     launches: u64,
     /// The capture pass (tick) that last used the run (the LRU's order).
     last: u64,
@@ -11974,6 +12175,7 @@ fn lazy_capture(
         };
         let tab = gr.gate_tab.as_ref().map(|t| t.0.addr().as_u64());
         let mut nw = 0u64;
+        let hc_before = em.hc_bf16_emitted;
         let mut body = |rk: &mut Rank<'_, '_>| -> anyhow::Result<()> {
             // FN120b: the run's seeds from the glue region (None = `--fn-glue off`)
             if let Some(g) = em.glue.as_mut() {
@@ -12055,7 +12257,15 @@ fn lazy_capture(
             } else {
                 0
             };
+            if rk.rank == 0 && matches!(cc.m, 8 | 10)
+                && std::env::var("SABER_GRAPH_SYMBOLS").as_deref() == Ok("1")
+            {
+                rk.dev.capture_symbols = Some(Default::default());
+            }
             let (exec, g, n) = capture_seg(rk, &mut body)?;
+            if let Some(counts) = rk.dev.capture_symbols.take() {
+                eprintln!("fnsymbols rows={} layers={a}..{e} {:?}", cc.m, counts);
+            }
             let (dl, dm, dc) = (rk.dev.launches - l0, rk.dev.memsets - m0, rk.copies - c0);
             ensure!(
                 n as u64 == dl + dm + dc,
@@ -12079,6 +12289,7 @@ fn lazy_capture(
                     exec,
                     _graph: g,
                     digest: rk.dev.digest,
+                    hc_bf16_fused: em.hc_bf16_emitted - hc_before,
                     launches: dl,
                     last: tick,
                     uses: u64::from(!pre),
@@ -12671,7 +12882,9 @@ pub(super) fn pools_geometry(f: &FnFlags, prompts: &[Prompt]) -> anyhow::Result<
     // QW4-DFP-A3: the DFlash2 loop verifies anchor + 4 drafts (w5)
     // QW4-DFP-B3: an `auto-df2` boot verifies both drafters' widths (DF2's 8 >= MTP's)
     let pool_w = if super::df2spec::drafter(f) {
-        super::df2spec::A3_W.max(if mtp_verify(f) { f.mtp_k() + 1 } else { 1 })
+        super::df2spec::A3_W
+            .min(super::exec::wmax())
+            .max(if mtp_verify(f) { f.mtp_k() + 1 } else { 1 })
     } else if mtp_verify(f) {
         f.mtp_k() + 1
     } else {
@@ -17283,6 +17496,9 @@ pub(super) fn decode_step_with(
         if lazy.is_some() {
             let lk = &gr.lazy[&key];
             stat.launches = seg_plan.iter().map(|s| lk.runs[s].launches).sum();
+            if f.fn_step_trace.is_some() {
+                stat.hc_bf16_fused = seg_plan.iter().map(|s| lk.runs[s].hc_bf16_fused).sum();
+            }
             lg = lk.lg;
         } else {
             let g = &gr.map[&key];
@@ -17380,7 +17596,9 @@ pub(super) fn decode_step_with(
     lap(&mut stat, "wait");
     let step_idx = rk.decode_step_n;
     rk.decode_step_n = step_idx.wrapping_add(1);
-    let sample_timing = rk.dev.op_timing || (step_idx & 63) == 0;
+    let sample_timing = rk.dev.op_timing
+        || (step_idx & 63) == 0
+        || (rk.rank == 0 && rk.df2.is_some() && f.fn_step_trace.is_some());
     let gate_used = std::mem::take(&mut rk.dev.gate_used);
     if sample_timing {
         stat.dev_ms = f64::from(rk.hip.elapsed_ms(&rk.dev.step_ev.0, &rk.dev.step_ev.1)?);
@@ -17523,7 +17741,25 @@ fn decode(
             res.mtp[i].push(d);
         }
     }
+    let forced = if let Some(dir) = &f.fn_teacher_dir {
+        ensure!(b == 1 && group.len() == 1, "teacher forcing needs one prompt");
+        let id = &group[0].id;
+        let tokens: Vec<u32> = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.json")))?)?;
+        ensure!(
+            tokens.len() == n as usize && tokens.iter().all(|&t| u64::from(t) < VOCAB),
+            "{id}: expected {n} valid continuation IDs"
+        );
+        let path = dir.join(format!("{id}.rank{}.bf16", rk.rank));
+        rk.teacher_logits = Some(std::fs::File::create_new(path)?);
+        Some(tokens)
+    } else {
+        None
+    };
     for t in 1..n {
+        // At step t feed reference[t-1]. The saved row predicts reference[t].
+        if let Some(tokens) = &forced {
+            lives[0].next = tokens[t as usize - 1];
+        }
         let reqs: Vec<RowReq> = (0..b)
             .map(|i| ref_req(group.get(i).copied(), t as usize))
             .collect();
@@ -17591,6 +17827,7 @@ fn decode(
             }
         }
     }
+    rk.teacher_logits = None;
     Ok(res)
 }
 
@@ -20242,6 +20479,10 @@ fn apply(
                     e.fx_add("x_res", stat.resident as f64);
                     e.fx_add("x_ram", stat.ram as f64);
                     e.fx_add("cap", (gr.lazy_passes - lp90) as f64);
+                    if f.fn_step_trace.is_some() {
+                        e.fx_add("target_launches", stat.launches as f64);
+                        e.fx_add("hc_bf16_fused", stat.hc_bf16_fused as f64);
+                    }
                 }
             }
             *dp = 1 - *dp;
@@ -20376,6 +20617,7 @@ fn apply(
                 )?;
                 // 3. Run next DF2 round on `c.st` (building next `TreePlan`s + overlapping PLE).
                 df2_rounds(rk, ple, ph, recs, f, st, &pend.pos0, acc, last)?;
+                trace_df2_round(rk, st, f, "df2_tree")?;
                 return Ok((Vec::new(), Vec::new()));
             }
             // FN119d: an early step's drafts are each rank's own chain ids: equal on both
@@ -20499,6 +20741,7 @@ fn apply(
                             return Ok((Vec::new(), Vec::new()));
                         }
                         df2_finish_ahead(rk, ple, ph, st, &pend.pos0, acc, last, k_out, tree_rows)?;
+                        trace_df2_round(rk, st, f, "df2_ahead")?;
                         return Ok((Vec::new(), Vec::new()));
                     }
                     if let Some(d) = rk.df2.as_mut() {
@@ -21736,6 +21979,27 @@ fn df2_rounds(
     Ok(())
 }
 
+/// Only synchronous completions have all four events for the current job.
+/// Leave deferred or skipped rounds unmarked instead of reporting stale data.
+fn trace_df2_round(
+    rk: &Rank<'_, '_>,
+    st: &mut SrvState,
+    f: &FnFlags,
+    path: &'static str,
+) -> anyhow::Result<()> {
+    if rk.rank == 0 && f.fn_step_trace.is_some() {
+        if let Some(d) = rk.df2.as_ref().filter(|d| d.is_tp2()) {
+            let [setup, append, gap, draft] = d.round_spans_ms(&rk.dev.step_ev.1)?;
+            st.f75.fx_add(path, 1.0);
+            st.f75.fx_add("df2_setup", setup);
+            st.f75.fx_add("df2_append", append);
+            st.f75.fx_add("df2_gap", gap);
+            st.f75.fx_add("df2_draft", draft);
+        }
+    }
+    Ok(())
+}
+
 /// Wave 2B: complete an in-flight pure DFlash2 GPU issue-ahead round (syncs `done_ev`, runs
 /// `ple_pregather` while `bgraphs` finishes, populates `lv.drafts` + optional b1 `TreePlan`).
 #[allow(clippy::too_many_arguments)]
@@ -22248,6 +22512,10 @@ fn mtp_step(
         } else {
             w - 1
         };
+        if f.fn_step_trace.is_some() && rk.df2.is_some() {
+            st.f75.fx_add("df2_accepted", f64::from(wk.accepted()));
+            st.f75.fx_add("df2_proposed", f64::from(rep_drafted));
+        }
         res.push(serve::seq_step_k(
             s.seq,
             wk.tokens.clone(),
@@ -24192,7 +24460,7 @@ fn lead(
         }
     };
     let tx = Instant::now();
-    cmd_send(rk, &serve::enc(cmd)?)?;
+    cmd_send(rk, cmd)?;
     let xw = tx.elapsed().as_secs_f64() * 1e3;
     if xw > 20.0 {
         // FN119c: rank 1 reached the command exchange late (its previous apply ran long)
@@ -25441,6 +25709,9 @@ fn serve_rank(
             f.fn_gdn_state_f32,
             rk.mtp.is_some()
         );
+        if !f.hc8() && f.i8r() {
+            model.push_str("|hc decoded-bf16");
+        }
         // FN183: the GDN / conv rows' geometry (a snapshot of another region layout never
         // reloads: FN183 h1's C_2 / C25 FATAL reloaded an AUTO boot's 6-slot conv rows into the
         // tail's padded 8-slot ones); AUTO_TABLE's boot keeps its identity
@@ -25550,14 +25821,54 @@ fn serve_rank(
         pcache::gate_init(rk, &mut pc)?;
         st.pc = Some(pc);
     }
+    // No rank may advertise readiness while its peer is still registering cache RAM.
+    if let Some(peer) = &rk.peer {
+        peer.rendezvous("fn.cache.initialized")?;
+    }
+    if st.pc.as_ref().is_some_and(|pc| pc.tree.is_some()) {
+        // Force a round trip through each compute queue after registration. The
+        // optional observation window catches delayed evictions during compaction.
+        let observe = std::env::var("SABER_TREE_SETTLE").as_deref() == Ok("1");
+        let event = rk.hip.create_event(EventFlags::DisableTiming)?;
+        let start = Instant::now();
+        let mut quiet = start;
+        let mut worst = Duration::ZERO;
+        loop {
+            let sent = Instant::now();
+            rk.hip.record_event(&event, &rk.dev.stream)?;
+            rk.hip.sync_event_within(&event, "prefix cache readiness", Duration::from_secs(30))?;
+            let elapsed = sent.elapsed();
+            worst = worst.max(elapsed);
+            if elapsed >= Duration::from_millis(10) {
+                quiet = Instant::now();
+            }
+            if !observe || quiet.elapsed() >= Duration::from_secs(1)
+                || start.elapsed() >= Duration::from_secs(3)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("fncache rank{}: queue probe {:?}, peak {:?}", rk.rank, start.elapsed(), worst);
+        if let Some(peer) = &rk.peer {
+            peer.rendezvous("fn.cache.probed")?;
+        }
+    }
+    if rk.peer.is_some() {
+        rk.commands.monitor(rk.rank)?;
+    }
     if rk.rank == 1 {
         // FN73 (DEBUG): `--fail-rank-after-steps 1:N`
         let fail = f.fail_after(1)?;
         let mut decodes = 0u64;
         loop {
-            let b = cmd_recv(rk)?;
-            let cmd = serve::dec(&b)?;
+            let peer = rk.peer.as_ref().context("TP=2 peer")?;
+            let cmd = rk.commands.receive(
+                peer.exchange().as_ref(),
+                rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()),
+            )?;
             if cmd == Cmd::Stop {
+                peer.rendezvous("fn.cmd.drained")?;
                 break;
             }
             if matches!(cmd, Cmd::Decode { .. }) {
@@ -25570,6 +25881,7 @@ fn serve_rank(
                 }
             }
             applied(rk, em, ple, ph, recs, cfg, f, gr, dp, &mut st, &cmd)?;
+            rk.commands.applied();
         }
         if let Some(pc) = st.pc.as_mut() {
             pc.wait();
@@ -25614,8 +25926,8 @@ fn serve_rank(
         if super::run::pf_pipe_on(f) {
             println!("{}", rk.pf178.line(rk.rank));
         }
-        let _ = cmd_send(rk, &serve::enc(&Cmd::Stop)?);
-        return r;
+        r?;
+        return cmd_send(rk, &Cmd::Stop);
     }
     let port = f.fn_serve.context("--fn-serve PORT")?;
     // FN66: the warm prompts (parsed before the server listens: a bad file refuses the boot)
@@ -25823,7 +26135,7 @@ fn serve_rank(
                     }
                     if last_noop.elapsed().as_secs() >= 60 {
                         last_noop = Instant::now();
-                        cmd_send(rk, &serve::enc(&Cmd::Noop)?)?;
+                        cmd_send(rk, &Cmd::Noop)?;
                         refresh(rk, ple, &st);
                     }
                     continue;
@@ -25935,7 +26247,7 @@ fn serve_rank(
     if let Err(e) = &r {
         saber_serve::fatal::set_after(0, format!("{e:#}"), std::time::Duration::from_secs(1));
     } else {
-        let _ = cmd_send(rk, &serve::enc(&Cmd::Stop)?);
+        cmd_send(rk, &Cmd::Stop)?;
     }
     if let Some(pc) = st.pc.as_mut() {
         pc.wait();
@@ -26429,64 +26741,15 @@ fn hand_s2_keep(
     Ok(same)
 }
 
-/// Send a command frame from rank 0 to rank 1 over the shared `cmd_line` (fallback to TCP if
-/// `cmd_line` is disabled or the payload exceeds its slot capacity).
-fn cmd_send(rk: &mut Rank<'_, '_>, bytes: &[u8]) -> anyhow::Result<()> {
-    if rk.peer.is_none() {
-        return Ok(());
-    }
-    let Some(line) = rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()) else {
-        let _ = rk
-            .peer
-            .as_ref()
-            .context("TP=2 peer")?
-            .exchange()
-            .xchg_bytes("fn.cmd", bytes)?;
+fn cmd_send(rk: &mut Rank<'_, '_>, cmd: &Cmd) -> anyhow::Result<()> {
+    let Some(peer) = rk.peer.as_ref() else {
         return Ok(());
     };
-    if !bytes.is_empty() && bytes.len() <= line.cap() {
-        let _ = line
-            .exchange_var(bytes, false)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(())
-    } else {
-        let _ = line
-            .exchange_var(&[], false)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let _ = rk
-            .peer
-            .as_ref()
-            .context("TP=2 peer")?
-            .exchange()
-            .xchg_bytes("fn.cmd", bytes)?;
-        Ok(())
-    }
-}
-
-/// Receive the next command frame on rank 1 from rank 0 over `cmd_line` (fallback to TCP on
-/// empty sentinel or when `cmd_line` is disabled).
-fn cmd_recv(rk: &mut Rank<'_, '_>) -> anyhow::Result<Vec<u8>> {
-    let Some(line) = rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()) else {
-        return Ok(rk
-            .peer
-            .as_ref()
-            .context("TP=2 peer")?
-            .exchange()
-            .xchg_bytes("fn.cmd", &[])?);
-    };
-    let b = line
-        .exchange_var(&[], true)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if b.is_empty() {
-        Ok(rk
-            .peer
-            .as_ref()
-            .context("TP=2 peer")?
-            .exchange()
-            .xchg_bytes("fn.cmd", &[])?)
-    } else {
-        Ok(b)
-    }
+    rk.commands.send(
+        peer.exchange().as_ref(),
+        rk.hand.as_mut().and_then(|h| h.cmd_line.as_mut()),
+        cmd,
+    )
 }
 
 /// FN117b (S6): the pick exchange -- the shared line under `--fn-hand s6` (a frame wider than the
@@ -26503,7 +26766,14 @@ fn hand_xchg(rk: &mut Rank<'_, '_>, mine: &[u8]) -> anyhow::Result<Vec<u8>> {
             .xchg_bytes("fn.pick2", mine)?);
     };
     let line = h.line.as_ref().context("FN117b S6: the line")?;
-    if mine.len() > line.cap() {
+    if mine.is_empty() || mine.len() > line.cap() {
+        // Both ranks must select the same route. Exchange an empty sentinel
+        // on the fixed-width line so asymmetric routing fails at the length check.
+        h.line
+            .as_mut()
+            .context("FN117b S6: the line")?
+            .exchange(&[])
+            .map_err(anyhow::Error::msg)?;
         h.s6_wide += 1;
         return Ok(rk
             .peer
@@ -26863,11 +27133,11 @@ mod pick_tests {
     #[test]
     fn the_pin_law_splits_the_ccds() {
         // rank r on CCD r: the HIP core pair and the pick cpus never overlap, never cross CCDs
-        if saber_hip::affinity::current_cpus().map_or(true, |c| c.len() != 24) {
-            return; // the law is this box's (24 logical CPUs)
+        if saber_hip::affinity::current_cpus().map_or(true, |c| c != (0..24).collect::<Vec<_>>()) {
+            return; // the live check is the 9900X dev box's (24 logical CPUs)
         }
-        let (h0, p0) = pin_law(0).unwrap();
-        let (h1, p1) = pin_law(1).unwrap();
+        let (h0, p0) = pin_law(0, 2).unwrap();
+        let (h1, p1) = pin_law(1, 2).unwrap();
         assert_eq!(h0, vec![1, 13]);
         assert_eq!(h1, vec![7, 19]);
         assert_eq!(p0.len(), 10);
@@ -26877,6 +27147,62 @@ mod pick_tests {
         for c in &p1 {
             assert!(!h1.contains(c) && (*c % 12) >= 6);
         }
+    }
+
+    /// A synthetic topology: `n_dom` L3 domains of `per` cores, SMT sibling = core + `sib`,
+    /// limited to `allowed`.
+    fn topo(n_dom: usize, per: usize, sib: usize, allowed: &[usize]) -> Vec<Vec<Vec<usize>>> {
+        (0..n_dom)
+            .map(|d| {
+                (d * per..(d + 1) * per)
+                    .map(|c| [c, c + sib].into_iter().filter(|x| allowed.contains(x)).collect())
+                    .filter(|v: &Vec<usize>| !v.is_empty())
+                    .collect::<Vec<Vec<usize>>>()
+            })
+            .collect()
+    }
+
+    fn disjoint(a: &(Vec<usize>, Vec<usize>), b: &(Vec<usize>, Vec<usize>)) {
+        let all: Vec<usize> = [&a.0, &a.1, &b.0, &b.1].into_iter().flatten().copied().collect();
+        let mut d = all.clone();
+        d.sort_unstable();
+        d.dedup();
+        assert_eq!(d.len(), all.len(), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn the_topology_law_matches_the_9900x_and_fits_other_boxes() {
+        // the 9900X: the original law, bit for bit
+        let all24: Vec<usize> = (0..24).collect();
+        let t = topo(2, 6, 12, &all24);
+        let (r0, r1) = (law_from_topology(0, 2, &t).unwrap(), law_from_topology(1, 2, &t).unwrap());
+        assert_eq!(r0.0, vec![1, 13]);
+        assert_eq!(r1.0, vec![7, 19]);
+        assert_eq!(r0.1, vec![0, 12, 2, 14, 3, 15, 4, 16, 5, 17]);
+        assert_eq!(r1.1.len(), 10);
+        disjoint(&r0, &r1);
+        // a single-CCD 8-core SMT part (16 cpus): 4 cores a rank
+        let all16: Vec<usize> = (0..16).collect();
+        let t = topo(1, 8, 8, &all16);
+        let (a, b) = (law_from_topology(0, 2, &t).unwrap(), law_from_topology(1, 2, &t).unwrap());
+        assert_eq!(a.0, vec![1, 9]);
+        assert_eq!(b.0, vec![5, 13]);
+        assert_eq!(a.1.len() + b.1.len(), 12);
+        disjoint(&a, &b);
+        // the 9900X under a cpuset 0-15: CCD1 loses its siblings, still placed
+        let t = topo(2, 6, 12, &all16);
+        let (a, b) = (law_from_topology(0, 2, &t).unwrap(), law_from_topology(1, 2, &t).unwrap());
+        assert_eq!(b.0, vec![7]);
+        disjoint(&a, &b);
+        for c in a.0.iter().chain(&a.1).chain(&b.0).chain(&b.1) {
+            assert!(*c < 16);
+        }
+        // TP=1 takes domain 0
+        assert_eq!(law_from_topology(0, 1, &topo(2, 6, 12, &all24)).unwrap().0, vec![1, 13]);
+        // too small: 2 cores across 2 ranks
+        let t = topo(1, 2, 2, &[0, 1, 2, 3]);
+        assert!(law_from_topology(0, 2, &t).is_err());
+        assert_eq!(parse_cpulist("0-2,12,14-15\n"), vec![0, 1, 2, 12, 14, 15]);
     }
 
     #[test]

@@ -249,6 +249,55 @@ impl FitqKind {
     }
 }
 
+/// Qwen4 FITQ mixer geometry. One reusable FP32 pair and one BF16 pair per rank.
+pub const HC_ELEMENTS: u64 = 8192 * 256;
+/// Per-rank scratch for FP32 intermediate and BF16 output pairs.
+pub const HC_WORKSPACE: u64 = 2 * HC_ELEMENTS * (4 + 2);
+
+/// Plain8 codes, per-row FP16 scales, output sign bits, input sign bits.
+pub const fn hc_pair_bytes() -> u64 {
+    2 * HC_ELEMENTS + (8192 + 256) * 2 + 2 * (8192 + 256) / 8
+}
+
+impl FitqFile {
+    /// Read a two-sided Qwen4 mixer without decoding or re-quantizing the codes.
+    pub fn hc_plain8(&self, name: &str, down: bool) -> Result<Vec<u8>, FitqError> {
+        let t = self.tensor(name)?;
+        let (n, k) = if down { (256, 8192) } else { (8192, 256) };
+        let invalid = || {
+            FitqError::Format {
+            path: self.path.display().to_string(),
+            what: format!("{name}: native HC requires plain8 [{n},{k}], rot_in={k}, rot_out=128 and complete scale/sign data"),
+        }
+        };
+        if t.kind != FitqKind::Plain8
+            || t.shape != [n, k]
+            || t.rot_in != k as u32
+            || t.rot_out != 128
+        {
+            return Err(invalid());
+        }
+        let sign = t.sign_in.as_deref().ok_or_else(invalid)?;
+        let st = self.tensor(sign)?;
+        if st.kind != FitqKind::Signs || st.shape != [k] {
+            return Err(invalid());
+        }
+        let mut rec = Vec::with_capacity((n * k + 2 * n + (n + k) / 8) as usize);
+        for (src, key, len) in [
+            (name, "u8", n * k),
+            (name, "s_row", n * 2),
+            (name, "out_signs", n / 8),
+            (sign, "bits", k / 8),
+        ] {
+            if self.part_extent(src, key)?.1 != len {
+                return Err(invalid());
+            }
+            rec.extend_from_slice(&self.read_part(src, key)?);
+        }
+        Ok(rec)
+    }
+}
+
 /// One parsed tensor descriptor from the FITQ JSON header.
 #[derive(Debug, Clone)]
 pub struct FitqTensor {
@@ -959,22 +1008,20 @@ impl FitqFile {
             path: self.path.display().to_string(),
             what: format!("{nd}: missing code"),
         })?;
-        // Encode rot_code uniformly by absolute block size relative to `inter`:
-        // 0 = inter/2 (256), 1 = inter/4 (128), 2 = inter (512).
-        let rot_code: u32 = if d.rot_in * 2 == inter {
+        // Encode rot_code uniformly (`256 -> 0, 128 -> 1, 512 -> 2`; also allow proportional
+        // `inter/2 -> 0, inter/4 -> 1, inter -> 2` for small synthetic test geometries `inter < 512`).
+        let rot_code: u32 = if d.rot_in == 256 || (inter < 512 && d.rot_in == inter / 2) {
             0
-        } else if d.rot_in * 4 == inter {
+        } else if d.rot_in == 128 || (inter < 512 && d.rot_in == inter / 4) {
             1
-        } else if d.rot_in == inter {
+        } else if d.rot_in == 512 || (inter < 512 && d.rot_in == inter) {
             2
         } else {
             return Err(FitqError::Format {
                 path: self.path.display().to_string(),
                 what: format!(
-                    "{nd}: down rot_in {} unsupported for inter={inter} (supported: {}, {}, {inter})",
-                    d.rot_in,
-                    inter / 4,
-                    inter / 2
+                    "{nd}: down rot_in {} unsupported for inter={inter} (supported: 128, 256, 512)",
+                    d.rot_in
                 ),
             });
         };
@@ -2398,6 +2445,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hc_plain8_layout_and_validation() {
+        let dir = saber_test_scratch::ScratchDir::new("fitq_hc");
+        let fp = dir.path().join("test.fitq");
+        for (rotation, len) in [(128, 512), (1, 512), (128, 510)] {
+            write_synthetic_fitq(
+                &fp,
+                vec![
+                    (
+                        "S.in",
+                        serde_json::json!({"kind":"signs","layer":0,"role":"signs","shape":[8192],"n":8192,"block":8192}),
+                        vec![("bits", vec![4; 1024])],
+                    ),
+                    (
+                        "W.weight",
+                        serde_json::json!({"kind":"plain8","layer":0,"role":"hc","shape":[256,8192],"rot_in":8192,"rot_out":rotation,"sign_in":"S.in"}),
+                        vec![
+                            ("s_row", vec![2; len]),
+                            ("u8", vec![1; 256 * 8192]),
+                            ("out_signs", vec![3; 32]),
+                        ],
+                    ),
+                ],
+                serde_json::Map::new(),
+            );
+            let file = FitqFile::open(&fp).unwrap();
+            assert!(file.hc_plain8("W.weight", false).is_err());
+            let record = file.hc_plain8("W.weight", true);
+            if rotation == 128 && len == 512 {
+                assert_eq!(
+                    record.unwrap(),
+                    [
+                        vec![1; 256 * 8192],
+                        vec![2; 512],
+                        vec![3; 32],
+                        vec![4; 1024]
+                    ]
+                    .concat()
+                );
+            } else {
+                assert!(record.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn synthetic_fitq_open_verify_and_zero_requant_plain8() {
         let dir = saber_test_scratch::ScratchDir::new("fitq_unit");
         let fp = dir.path().join("test.fitq");
@@ -2700,4 +2792,19 @@ pub(crate) mod tests {
             }
         }
     }
+}
+
+/// Group a row-major BF16 projection into consecutive 16x16 WMMA tiles.
+pub fn tile_hc_bf16(data: &[u8], k: usize) -> Vec<u8> {
+    assert!(matches!(k, 256 | 8192) && data.len() % (32 * k) == 0);
+    let mut out = vec![0; data.len()];
+    for (panel, dst) in data.chunks_exact(32 * k).zip(out.chunks_exact_mut(32 * k)) {
+        for (row, line) in panel.chunks_exact(2 * k).enumerate() {
+            for (col, chunk) in line.chunks_exact(32).enumerate() {
+                let start = (col * 16 + row) * 32;
+                dst[start..start + 32].copy_from_slice(chunk);
+            }
+        }
+    }
+    out
 }

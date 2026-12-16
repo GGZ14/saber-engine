@@ -144,7 +144,18 @@ impl Renderer {
         install_globals(&mut env);
         // P27-8: `X[::-1]` is compiled as `__py_reverse(X)` (minijinja 2.24 indexes an EMPTY
         // sequence's negative-step slice out of bounds and panics; Python gives `[]`).
-        env.add_template_owned(TEMPLATE_NAME, rewrite_reverse_slices(source))
+        // HF transformers 5.x `{% generation %}` / `{% endgeneration %}` assistant-mask markers
+        // are no-ops at inference time; rewrite to `if true` / `endif` preserving `-` whitespace trim.
+        let src = rewrite_reverse_slices(source)
+            .replace("{%- generation -%}", "{%- if true -%}")
+            .replace("{%- generation %}", "{%- if true %}")
+            .replace("{% generation -%}", "{% if true -%}")
+            .replace("{% generation %}", "{% if true %}")
+            .replace("{%- endgeneration -%}", "{%- endif -%}")
+            .replace("{%- endgeneration %}", "{%- endif %}")
+            .replace("{% endgeneration -%}", "{% endif -%}")
+            .replace("{% endgeneration %}", "{% endif %}");
+        env.add_template_owned(TEMPLATE_NAME, src)
             .map_err(|e| ModelError::Template(format!("{e:#}")))?;
         Ok(Self { env })
     }

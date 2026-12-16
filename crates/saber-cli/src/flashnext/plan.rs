@@ -53,6 +53,8 @@ pub fn kind(l: u32) -> LayerKind {
 #[must_use]
 pub fn fake_layer(l: u32) -> LayerW {
     let hc = HcW {
+        tiled: None,
+        workspace: 0,
         w8: false,
         w: 1 << 30,
         wdown: 1 << 30,

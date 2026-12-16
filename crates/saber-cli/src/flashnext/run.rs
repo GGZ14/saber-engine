@@ -1465,7 +1465,7 @@ pub struct FnFlags {
     /// rows vs FN3's, the dry-run launch law, the ledger at this budget.
     #[arg(long)]
     pub fn_preflight: bool,
-    /// Flash-Next: store the GDN recurrent state in f32 (the chunk-law control; f16 is the default).
+    /// Store GDN state and verification snapshots in FP32 through prefill and decode. Doubles recurrent state bytes. Default FP16.
     #[arg(long)]
     pub fn_gdn_state_f32: bool,
     /// Flash-Next gate A: layers to run (48 = the whole forward + the head).
@@ -1669,6 +1669,11 @@ pub struct FnFlags {
     /// plane's nothing (harness only). Costs one hash of the row the pick already reads.
     #[arg(long)]
     pub fn_row_sha: bool,
+    /// Offline TP2 diagnostic. Read <prompt>.json continuation IDs from this
+    /// directory and write one BF16 logits shard per rank after each forced ID.
+    /// Requires --fn-row-sha, --fn-conc 1, --fn-repeat 1 and speculation off.
+    #[arg(long)]
+    pub fn_teacher_dir: Option<PathBuf>,
     /// Flash-Next (FN24, the control of FN21's glue switch): the pre-switch glue symbols
     /// (`qk_norm_rope_wg8_h256_rot64_mi1_red5`, `fn_idx_q_compress_h128`); byte-identical by FN21.
     #[arg(long)]
@@ -1969,6 +1974,10 @@ pub struct FnFlags {
     /// head, the bf16 suffix rows and the MTP layer as `w8-hc8-head`.
     #[arg(long, default_value = "bf16", value_parser = ["bf16", "w8", "w8-head", "w8-decode", "w8-hc8", "w8-hc8-head", "w8i-hc8-head"])]
     pub fn_trunk: String,
+    /// Hyperconnection matrices. Native retains Qwen4 FITQ plain8 codes, bf16 uses
+    /// decoded weights, hc8 uses E4M3. Auto follows the selected trunk.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "native", "bf16", "hc8"])]
+    pub fn_hc_backend: String,
     /// I8-TRUNK-B2: the rotated int8 trunk overlay `--fn-trunk w8i-hc8-head` reads
     /// (`tools/pack/i8r_pack.py build`: `rank<r>/trunk8i.{json,pack}`). Unread by every other form.
     #[arg(long, default_value = "/mnt/nvme/saber-packs/qwen4-35b-i8r-overlay")]
@@ -2136,9 +2145,11 @@ pub struct FnFlags {
     /// no tower.
     #[arg(long, value_parser = ["on", "off"])]
     pub fn_image_cache: Option<String>,
-    /// Flash-Next (FN57): pin the rank's threads -- `auto` (rank r's main thread and HIP thread on
-    /// two cores of CCD r, its pick threads on the CCD's other cores) or `off` (the control: the
-    /// scheduler places every thread). Absent = [`DEFAULT_FN_PIN`].
+    /// Flash-Next (FN57): pin the rank's threads -- `auto` (placement derived from the sysfs
+    /// topology: rank r's HIP threads on one core of L3 domain r (or of its share of the cores on
+    /// a single-CCD part), its pick threads on that domain's other cores) or `off` (the control: the
+    /// scheduler places every thread). Absent = [`DEFAULT_FN_PIN`], which falls back to `off` with
+    /// a warning when no placement fits; an explicit `auto` that cannot place is fatal.
     #[arg(long, value_parser = ["auto", "off"])]
     pub fn_pin: Option<String>,
     /// Flash-Next (FN58b, bit-exact): where a decode-form step's PLE rows are gathered -- `off`
@@ -3423,6 +3434,13 @@ impl FnFlags {
         self.fn_pin.as_deref().unwrap_or(DEFAULT_FN_PIN) == "auto"
     }
 
+    /// FN57: whether `--fn-pin` was given (an explicit `auto` that cannot place is fatal; the
+    /// absent default falls back to unpinned).
+    #[must_use]
+    pub fn pin_explicit(&self) -> bool {
+        self.fn_pin.is_some()
+    }
+
     /// FN121: the `--fn-ple-prefetch` form of this boot (absent = `off`, the control).
     /// # Errors
     /// A value other than `off`, `all` or a comma set of `cand`, `keep`, `embed`; `keep` with a
@@ -3730,12 +3748,20 @@ impl FnFlags {
         // Option A native FITQ: when `--pack` is a `.fitq` file or directory without
         // `manifest.json`, resolve all FitQ-native defaults automatically (zero pack prep).
         if saber_mem::fitq::is_fitq_source(pack) {
-            f.fn_experts = if tp == 1 { "ep" } else { "tp2" }.to_string();
+            let is_fn = super::pack_geom(pack)
+                .map(|g| g.is_flashnext())
+                .unwrap_or(false);
+            f.fn_experts = if tp == 1 || is_fn { "ep" } else { "tp2" }.to_string();
             if f.fn_experts_fmt == "auto" {
                 f.fn_experts_fmt = "tqdmix".to_string();
             }
             if f.fn_trunk == "bf16" {
-                f.fn_trunk = "w8i-hc8-head".to_string();
+                f.fn_trunk = if is_fn {
+                    "w8-hc8-head"
+                } else {
+                    "w8i-hc8-head"
+                }
+                .to_string();
             }
             if f.fn_i8r_rot == "had2048" {
                 f.fn_i8r_rot = "had128".to_string();
@@ -3753,7 +3779,14 @@ impl FnFlags {
                 && f.fn_kv_scales.is_none()
                 && !pack.join(super::kvscale::PACK_FILE).is_file()
             {
-                f.fn_kv_dtype = "int8".to_string();
+                // Flash-Next (GQA=12) has no i8kv attention kernels; fall back to exact bf16 KV
+                // when no calibrated kv_scales.json is provided.
+                f.fn_kv_dtype = if is_fn { "bf16" } else { "int8" }.to_string();
+            }
+            if is_fn && f.fn_vram_elastic_min_slots == DEFAULT_FN_VRAM_ELASTIC_MIN_SLOTS {
+                // Flash-Next FITQ TQD_MIX records are 3.70 MiB (vs 2.62 MiB MXFP4), leaving ~5.4k
+                // static VRAM slots per rank; lower the default elastic static floor accordingly.
+                f.fn_vram_elastic_min_slots = 4000;
             }
             return f;
         }
@@ -3816,8 +3849,9 @@ impl FnFlags {
     #[must_use]
     pub fn spec_tree_rows(&self) -> u32 {
         if !super::df2spec::on(self)
+            || crate::flashnext::boot_geom().family
+                != saber_model::qwen4_exp::config::ModelFamily::Qwen4Moe
             || self.fn_one_process
-            || self.fn_gdn_state_f32
             || self.fn_mtp_no_rollback
         {
             return 0;
@@ -3925,7 +3959,18 @@ impl FnFlags {
     /// records and the bf16 mixers are not uploaded (the MTP layer's three stay bf16).
     #[must_use]
     pub fn hc8(&self) -> bool {
-        self.fn_trunk == "w8-hc8" || self.fn_trunk == "w8-hc8-head" || self.i8r()
+        match self.fn_hc_backend.as_str() {
+            "native" | "bf16" => false,
+            "hc8" => true,
+            _ => self.fn_trunk == "w8-hc8" || self.fn_trunk == "w8-hc8-head" || self.i8r(),
+        }
+    }
+
+    pub(super) fn tile_hc(&self) -> bool {
+        self.fn_hc_backend == "bf16"
+            && std::env::var("SABER_QW4_BF16_DU").as_deref() != Ok("0")
+            && std::env::var("SABER_QW4_HC_DU").as_deref() != Ok("0")
+            && std::env::var("SABER_QW4_BF16_TILE").as_deref() == Ok("1")
     }
 
     /// The MTP width law of these flags (`None` at SPEC 0).
@@ -4182,6 +4227,7 @@ impl FnFlags {
             && !self.fn_mtp_no_rollback
             && self.fn_verify_class == super::exec::VerifyClass::Width1
             && self.fn_decode_ar == DEFAULT_FN_DECODE_AR
+            && self.fn_teacher_dir.is_none()
             && !self.fn_row_sha
             && !self.fn_glue_control
             && self.fn_moe_train.to_string() == DEFAULT_FN_MOE_TRAIN
@@ -4194,6 +4240,7 @@ impl FnFlags {
             && self.fn_fuse == DEFAULT_FN_FUSE
             && self.fn_tiles == DEFAULT_FN_TILES
             && self.fn_sel128 == DEFAULT_FN_SEL128
+            && self.fn_hc_backend == "auto"
             && self.fn_hc_down == DEFAULT_FN_HC_DOWN
             && self.fn_prefill_hc_down == DEFAULT_FN_PREFILL_HC_DOWN
             && self.fn_k141 == DEFAULT_FN_K141
@@ -4485,7 +4532,28 @@ pub fn main(
     // FN16f: `--fn-mtp` absent -> auto under `--fn-serve`, SPEC 0 in the harness
     // MACFN8: `--fn-experts-fmt auto` (the default) -> the pack's format (macaq | mxfp4)
     let given = f.fn_experts_fmt.clone();
-    let f = &f.resolved().with_experts_fmt_of_tp(pack, tp);
+    let mut resolved = f.resolved().with_experts_fmt_of_tp(pack, tp);
+    if resolved.fn_teacher_dir.is_some() {
+        ensure!(
+            resolved.fn_serve.is_none() && tp == 2 && !resolved.fn_one_process
+                && resolved.fn_row_sha && resolved.fn_conc == [1]
+                && resolved.fn_repeat == 1 && resolved.fn_decode > 1
+                && resolved.fn_mtp == FnMtp::Off && !super::df2spec::on(&resolved),
+            "--fn-teacher-dir requires an offline TP2 single-sequence row-sha run without speculation"
+        );
+    }
+    if resolved.fn_hc_backend != "auto" {
+        ensure!(
+            saber_mem::fitq::is_fitq_source(pack) && resolved.i8r() && !resolved.fn_one_process
+                && super::pack_geom(pack)?.family == saber_model::qwen4_exp::config::ModelFamily::Qwen4Moe,
+            "--fn-hc-backend requires Qwen4 FITQ with the rotated INT8 trunk"
+        );
+    }
+    // The legacy FN12 prefill diagnostic only supports its original reduction policy.
+    if tp == 2 && !f.fn_one_process && crate::p2p_mode()? != "band" {
+        resolved.fn_ar_exact = true;
+    }
+    let f = &resolved;
     println!(
         "fnxfmt rank{}: --fn-experts-fmt {given} -> {} (--fn-experts {}, {})",
         f.fn_rank,
@@ -6285,7 +6353,7 @@ pub fn exact_runtime_tp(
     } else {
         0
     };
-    let mb = super::dev::ar_mb(f.max_chunk());
+    let mb = super::dev::boot_mailbox(f.max_chunk(), f.fn_ar_exact);
     let ar = if tp == 2 {
         super::dev::ar_ledger_bytes(mb)
     } else {
@@ -6341,7 +6409,7 @@ pub fn buffers_census(
     let (max_ctx, _) = super::worker::pools_geometry(f, prompts)?;
     let rows = f.max_chunk();
     let mtp_on = f.fn_mtp.on() || f.fn_mtp_ref.is_some();
-    let mb = super::dev::ar_mb(rows);
+    let mb = super::dev::boot_mailbox(rows, f.fn_ar_exact);
     let ar = super::dev::ar_ledger_bytes(mb);
     let w = super::exec::geo_w();
     let small = if mtp_on {
@@ -7238,6 +7306,27 @@ pub fn plan_boot_at_tp(
                     tot as f64 / (1u64 << 30) as f64
                 );
             }
+            if f.tile_hc() && saber_mem::fitq::is_fitq_source(pack) {
+                let bytes = super::hc8::dropped_bf16_geom();
+                weights.push(saber_mem::flashnext_budget::Class {
+                    name: "fn.w.shared.hc_tiled".to_string(),
+                    bytes,
+                });
+                println!("fnbudget rank{r}: tiled BF16 HC {} MiB added", bytes >> 20);
+            }
+            if f.fn_hc_backend == "native" {
+                use saber_mem::fitq::{hc_pair_bytes, HC_ELEMENTS, HC_WORKSPACE};
+                let pairs = u64::from(boot_g.hc_mixers() / 2 - 1);
+                let hc = weights.iter_mut().find(|c| c.name == "fn.w.shared.hc")
+                    .context("missing HC class for native FITQ")?;
+                // Only decoder pairs change. Keep both final-mixer matrices in BF16.
+                hc.bytes = hc.bytes.checked_sub(pairs * 4 * HC_ELEMENTS)
+                    .context("native HC exceeds the BF16 mixer budget")?;
+                weights.push(saber_mem::flashnext_budget::Class {
+                    name: "fn.w.shared.hc_native".to_string(),
+                    bytes: pairs * hc_pair_bytes() + HC_WORKSPACE,
+                });
+            }
             // FN108: `w8-hc8[-head]` -- the fp8 mixing matrices are ADDED (`fn.w.shared.hc8`) and
             // the bf16 target mixers leave `fn.w.shared.hc` (never uploaded)
             if f.hc8() {
@@ -7359,6 +7448,20 @@ pub fn plan_boot_at_tp(
             classes.push(saber_mem::flashnext_budget::Class {
                 name: "fn.macaq.mq3".to_string(),
                 bytes: b,
+            });
+        }
+        // D-Flash 2 on Flash-Next (`H=2560`, 512 experts): reserve the drafter's VRAM (~1126 MiB
+        // rank 0, ~882 MiB rank 1 + graph pools) in the static budget so expert slots don't fill
+        // the card to 2 MiB free VRAM.
+        if super::df2spec::drafter(f) && super::boot_geom().is_flashnext() {
+            let df2_mib: u64 = if r == 0 { 1280 } else { 1024 };
+            let df2_bytes = df2_mib << 20;
+            println!(
+                "fnbudget rank{r}: fn.df2 {df2_mib} MiB billed (D-Flash 2 H=2560 TP=2 drafter weights + KV rings + tap buffer)"
+            );
+            classes.push(saber_mem::flashnext_budget::Class {
+                name: "fn.df2".to_string(),
+                bytes: df2_bytes,
             });
         }
         // FN80b-2: the TP-split form's xptr tables (513 entries a GEMM) and the shared expert's
@@ -7618,6 +7721,36 @@ pub fn plan_boot_at_tp(
                 l2[i] = got;
             }
         }
+        // Native FITQ large-record tiering (e.g. Flash-Next 3.90bpw, 3.70 MiB/expert): when the
+        // complete complement does not fit in host pinnable RAM and `--xtier-ram-slots` was not
+        // pinned explicitly, cap RAM L2 to what pins cleanly and serve the coldest tail from NVMe.
+        if saber_mem::fitq::is_fitq_source(pack)
+            && f.xtier.xtier_ram_slots.is_none()
+            && host.check(&l2, plan_stride).is_err()
+        {
+            let zeros = vec![0u64; l2.len()];
+            let base = host.pinned(&zeros, plan_stride);
+            if base < host.effective_pinnable() {
+                let per = host.effective_pinnable().saturating_sub(base) / l2.len().max(1) as u64;
+                let cap = per / plan_stride;
+                if cap > 0 {
+                    l2_capped = true;
+                    for (i, l) in laws.iter_mut().enumerate() {
+                        let want = u64::from(l.tier.ram_slots);
+                        let got = want.min(cap);
+                        let stat = u64::from(l.tier.vram_slots);
+                        println!(
+                            "fnhost: FITQ auto-capped rank{i} RAM L2 {want} -> {got} slots \
+                             ({:.2} GiB/rank, {} cold records stay NVMe-only on demand)",
+                            (got * plan_stride) as f64 / f64::from(1u32 << 30),
+                            xg.records.saturating_sub(stat + got)
+                        );
+                        l.tier.ram_slots = got as u32;
+                        l2[i] = got;
+                    }
+                }
+            }
+        }
         if let Err(e) = host.check(&l2, plan_stride) {
             let ceil = host.kv_ceiling(
                 &l2,
@@ -7815,9 +7948,12 @@ fn engine_tp2(
     let prof_implicit = f.xtier.xtier_profile.is_none() && f.fn_profile.is_none();
     let prof = if f.xtier.no_xtier_profile {
         None
-    } else if prof_implicit && !prof_path.is_file() && budgets.iter().all(|b| b.complement() == 0) {
+    } else if prof_implicit
+        && !prof_path.is_file()
+        && (budgets.iter().all(|b| b.complement() == 0) || saber_mem::fitq::is_fitq_source(pack))
+    {
         println!(
-            "fnprofile ranks: STANDS DOWN (QW4-WP6b: no {} in the pack and a complete tier: no warm start)",
+            "fnprofile ranks: STANDS DOWN (no {} in the pack: uniform initial placement)",
             prof_path.display()
         );
         None
@@ -7863,7 +7999,7 @@ fn engine_tp2(
         .map(|r| RankDev::new(hips[r], r as u32, dr.sizes, &cs))
         .collect::<anyhow::Result<_>>()?;
     let arules = ArRules::prod()?;
-    let mb = super::dev::ar_mb(f.max_chunk());
+    let mb = super::dev::boot_mailbox(f.max_chunk(), f.fn_ar_exact);
     let st0 = devs[0].ar_alloc(&arules, mb)?;
     let st1 = devs[1].ar_alloc(&arules, mb)?;
     let mut pair = ArPair {
@@ -10019,6 +10155,15 @@ mod tests {
         assert!(s.spill.is_none());
         let mut s = GlueSeeds::sized(1 << 40, r, true, true);
         assert!(s.begin(1000).is_err(), "strict: the ids block refuses");
+    }
+
+    #[test]
+    fn hc_backend_preserves_rotated_trunk_and_head() {
+        for backend in ["auto", "native", "bf16", "hc8"] {
+            let f = fnx(&["--fn-trunk", "w8i-hc8-head", "--fn-hc-backend", backend]).resolved();
+            assert!(f.i8r() && f.trunk8_head());
+            assert_eq!(f.hc8(), matches!(backend, "auto" | "hc8"));
+        }
     }
 
     /// FN120e: the fallback through the EMITTER -- the crash form (b4 w3 sparse at the 262,144

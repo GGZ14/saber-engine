@@ -1038,6 +1038,9 @@ pub const MACFN3_TOK_SYMBOL: &str = "macfn3_tok_hadi8_t256";
 /// MACFN5: the MACaQ down input on EVERY tile (the shared expert's included: its own t_dn from
 /// `xptr[3 * 512 + 2]` of its MACaQ record), MACFN3's stage-2 body.
 pub const MACFN3_SILU_SYMBOL: &str = "macfn3_silu_hadi8_t64";
+/// Flash-Next EP=2 (`I = 640`): whole-shared-expert SiLU + Had32 + int8 quant in `fn_tqdmix_back`
+/// (8 waves/block via `m7_silu_row_wave`, covering all 80 groups of 8; exact `SIG_MACFN3_SILU` ABI).
+pub const FN_SH_SILU_SYMBOL: &str = "fn_sh_silu_hadi8_t256";
 
 /// MACFN5: [`macfn3_symbol`]'s cell WITHOUT the `_sx` exit (MACFN3's stage-2 symbols, oracle-gated
 /// there): every tile of the route, the shared expert's too, runs on the MACaQ int4 records
@@ -1131,6 +1134,11 @@ pub const PLUGIN_TQD4_BACK: &str = "tqd4_back";
 pub const PLUGIN_TQDMIX: &str = "tqdmix";
 /// FITQ-I2: see [`PLUGIN_TQDMIX`].
 pub const PLUGIN_TQDMIX_BACK: &str = "tqdmix_back";
+/// Flash-Next (`qwen4_exp`, H=2560, I=640, EP=2 whole experts) mixed-bitrate FITQ expert bodies
+/// (`tools/gen_fn_tqdmix.py`), aliased onto `tqd4` / `tqd4_back` for Flash-Next FITQ boots.
+pub const PLUGIN_FN_TQDMIX: &str = "fn_tqdmix";
+/// See [`PLUGIN_FN_TQDMIX`].
+pub const PLUGIN_FN_TQDMIX_BACK: &str = "fn_tqdmix_back";
 /// Specialized `{t4, t6}`-only expert bodies (`tools/gen_tqd46.py`), loaded in place of `tqdmix`
 /// when a FITQ container uses only `t4`/`t6` routed experts.
 pub const PLUGIN_TQD46: &str = "tqd46";
@@ -1214,6 +1222,23 @@ pub const fn tqd4_back_gut_i512(tokens: u32) -> u32 {
 #[must_use]
 pub const fn tqd4_back_grid_i512(tokens: u32, tiles_cap: u32) -> u32 {
     1 + 2 * tokens + tiles_cap * tqd4_back_gut_i512(tokens) + tiles_cap * 16
+}
+/// Flash-Next EP=2 (`H = 2560, I = 640`) routed gate_up workgroups per tile (`N = 1280 = 80`
+/// n-tiles: 20 WGs of 4 n-tiles at T <= 1, 10 WGs of 8 n-tiles from T >= 2; shared expert uses
+/// NBG = 10 <= GUT).
+#[must_use]
+pub const fn tqd4_back_gut_fn(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        20
+    } else {
+        10
+    }
+}
+/// Flash-Next EP=2 (`H = 2560, I = 640`) 1-D grid for `fn_tqdmix_back::tqd4_back_h2_tk`
+/// (`NBD = 2560 / 128 = 20`).
+#[must_use]
+pub const fn tqd4_back_grid_fn(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * tqd4_back_gut_fn(tokens) + tiles_cap * 20
 }
 /// Native EXL3 fused back-half gate_up workgroups per tile:
 /// - `T <= 1`: 8 (4 n-tiles/WG, 2 waves/n-tile split-K -> 80 WGs > 64 CUs)

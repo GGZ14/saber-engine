@@ -211,9 +211,12 @@ Every script in `tools/` uses **Podman** when installed and falls back to **Dock
 | `PACK` | auto-detected | Path to a `.fitq` file/dir, EXL3 dir, or Saber pack (`serve_qwen4.sh`) |
 | `FN_DRAFT_PACK` | auto-detected | Path to a `.fitq` or packed D-Flash 2 drafter (`FN_SPEC=off` disables speculation) |
 | `MAX_CTX` | `1048576` *(Qwen4)* / `262144` *(27B)* | Max context length |
-| `SABER_ONE_PROC` | `1` *(in launchers)* | Single-process dual-GPU `TP=2` (direct UVA P2P, shared FITQ/EXL3 container & embeddings, faster boot & lower step latency; supported across Qwen4, 27B, and Inkling; set `0` for legacy two-process mode) |
+| `SABER_P2P_MODE` | `sdma` | Qwen4 TP2 uses lossless BF16 pulls on eligible large eager prefills and exact reductions elsewhere. Set `exact` to force one-shot reductions. `band` allows lossy WHT6. See [GPU peer transport](docs/GPU-P2P-REVIEW.md). |
+| `SABER_ONE_PROC` | `1` | Single-process dual-GPU `TP=2` (direct UVA P2P, shared FITQ/EXL3 container & embeddings, faster boot & lower step latency; supported across Qwen4, 27B, and Inkling; set `0` for legacy two-process mode) |
 | `SABER_PF_HC_SP` | `1` | Sequence-parallel Hyper-Connections on `TP=2` prefill (`m >= 512`, bit-exact; cuts HC prefill latency nearly in half; set `0` to disable) |
 | `--no-build` | off | Reuse the existing release binary instead of rebuilding |
+| `--fn-hc-backend` | `auto` | Select Qwen4 FITQ [hyperconnection mixers](docs/QWEN4-HC.md). Use `bf16` to avoid HC8 requantization, `native` for compact FITQ storage, or `hc8` for speed. |
+| `--fn-gdn-state-f32` | off | Use FP32 recurrent state and verification snapshots. See [Qwen4 GDN precision and benchmarks](docs/QWEN4-GDN.md). |
 | `--fn-thinking off` | `on` | Disable default thinking mode on Qwen4 / Flash-Next |
 | `--fn-vision lazy\|on\|off` | `lazy` | Enable/disable image input (`--vision lazy\|on\|off` for 27B) |
 | `stop` | — | Stop the running server container (e.g. `tools/serve_qwen4.sh stop`) |
