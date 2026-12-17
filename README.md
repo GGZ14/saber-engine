@@ -41,7 +41,7 @@ Measured on **2× Radeon AI PRO R9700** (`210 W/card` for latest Qwen4 FITQ TP=2
 
 | Component | Requirement |
 |---|---|
-| **GPUs** | 1× or 2× AMD Radeon AI PRO R9700 (`gfx1201`) — `TP=2` default, `TP=1` single-card supported for Qwen4 FITQ, Qwen3.8-27B, and Inkling 2 Mini |
+| **GPUs** | 1× or 2× AMD Radeon AI PRO R9700 (`gfx1201`) — `TP=2` default, `TP=1` single-card supported for Qwen4 FITQ, Qwen4 EXL3 v2, Qwen3.8-27B, and Inkling 2 Mini |
 | **OS & Runtime** | Linux with ROCm kernel driver (`/dev/kfd`, `/dev/dri`) and **Podman or Docker** |
 | **Storage** | Fast NVMe (`/mnt/nvme` by default, override with `SABER_NVME`) — `~34 GB` for Qwen4 FITQ + drafter |
 | **Permissions** | User in `video` and `render` groups (`sudo usermod -aG video,render $USER`, then re-login) |
@@ -157,12 +157,16 @@ Any `.fitq` file or directory works out of the box via the unified launcher `too
 tools/serve.sh --model /path/to/model-fitq-dir --drafter /path/to/drafter-fitq-dir
 ```
 
-### 2. Native EXL3 v2 (Zero Repack)
+### 2. Native EXL3 v2 (Zero Repack — TP=2 & TP=1)
 
-Saber Engine also runs **EXL3 v2** `Qwen4-35B-A3B` checkpoints natively on RDNA4 (`gfx1201`) with custom `tqd4` / `exl3` DPP16 kernels, resident PLE, and D-Flash 2 speculative decoding — just point `PACK` at the EXL3 directory:
+Saber Engine also runs **EXL3 v2** `Qwen4-35B-A3B` checkpoints natively on RDNA4 (`gfx1201`) in both **TP=2** (2 GPUs) and **TP=1** (single 32 GB R9700) with custom `exl3` DPP16 kernels, resident PLE, and D-Flash 2 speculative decoding — just point `PACK` at the EXL3 directory:
 
 ```bash
+# Dual-GPU (TP=2):
 PACK=/path/to/Qwen4-35B-A3B-EXL3-v2-24GB tools/serve_qwen4.sh --no-build
+
+# Single-GPU (TP=1):
+PACK=/path/to/Qwen4-35B-A3B-EXL3-v2-24GB tools/serve_qwen4.sh --tp 1 --no-build
 ```
 
 ### 3. All Published Models & Launchers

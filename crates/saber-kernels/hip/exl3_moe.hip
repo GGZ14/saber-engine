@@ -502,14 +502,16 @@ __device__ __forceinline__ void exl3_stage_gu_kblock(
 }
 
 // Preloaded SiLU aux vectors (svg, svu, sud) per wave so prefill tiles load aux ONCE across all M rows.
+template <int IH = 256>
 struct Exl3SiluAux {
-  float svg[2][4], svu[2][4], sud[2][4];
+  static constexpr int NB = IH / 128;
+  float svg[NB][4], svu[NB][4], sud[NB][4];
   __device__ __forceinline__ explicit Exl3SiluAux(const _Float16* __restrict__ aux, int lane) {
     const _Float16* p_svg = aux;
-    const _Float16* p_svu = aux + 256;
-    const _Float16* p_sud = aux + 512;
+    const _Float16* p_svu = aux + IH;
+    const _Float16* p_sud = aux + 2 * IH;
 #pragma unroll
-    for (int b = 0; b < 2; ++b) {
+    for (int b = 0; b < NB; ++b) {
       const int off = b * 128 + 4 * lane;
       exl3_ld_f16x4(p_svg + off, svg[b]);
       exl3_ld_f16x4(p_svu + off, svu[b]);
@@ -519,17 +521,19 @@ struct Exl3SiluAux {
 };
 
 // EXL3 SiLU + down-input rotation for ONE route row `rr` using preloaded `Exl3SiluAux` (1 wave32, zero barriers).
+template <int IH = 256>
 __device__ __forceinline__ void exl3_silu_row_wave_aux(
-    int rr, const unsigned short* __restrict__ G, const Exl3SiluAux& A,
+    int rr, const unsigned short* __restrict__ G, const Exl3SiluAux<IH>& A,
     signed char* __restrict__ Q, float* __restrict__ QS, int* __restrict__ SAD) {
 #pragma clang fp contract(off)
+  constexpr int NB = IH / 128;
   const int lane = threadIdx.x & 31;
-  float hr[2][4];
+  float hr[NB][4];
 #pragma unroll
-  for (int b = 0; b < 2; ++b) {
+  for (int b = 0; b < NB; ++b) {
     const int off = b * 128 + 4 * lane;
-    const uint2 rg = *reinterpret_cast<const uint2*>(G + (size_t)rr * 512 + off);
-    const uint2 ru = *reinterpret_cast<const uint2*>(G + (size_t)rr * 512 + 256 + off);
+    const uint2 rg = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + off);
+    const uint2 ru = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + IH + off);
     float vg[4] = {exl3_bf16f((unsigned short)(rg.x & 0xFFFFu)), exl3_bf16f((unsigned short)(rg.x >> 16)),
                    exl3_bf16f((unsigned short)(rg.y & 0xFFFFu)), exl3_bf16f((unsigned short)(rg.y >> 16))};
     float vu[4] = {exl3_bf16f((unsigned short)(ru.x & 0xFFFFu)), exl3_bf16f((unsigned short)(ru.x >> 16)),
@@ -543,10 +547,11 @@ __device__ __forceinline__ void exl3_silu_row_wave_aux(
       hr[b][j] = h * A.sud[b][j];
     }
   }
-  exl3_had128_unscaled_pair(hr[0], hr[1], lane);
+#pragma unroll
+  for (int b = 0; b < NB; b += 2) exl3_had128_unscaled_pair(hr[b], hr[b + 1], lane);
   float am = 0.f;
 #pragma unroll
-  for (int b = 0; b < 2; ++b) {
+  for (int b = 0; b < NB; ++b) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) am = fmaxf(am, fabsf(hr[b][j]));
   }
@@ -556,7 +561,7 @@ __device__ __forceinline__ void exl3_silu_row_wave_aux(
   const int swz_off = 4 * exl3_swz_lane(lane);
   int qs = 0;
 #pragma unroll
-  for (int b = 0; b < 2; ++b) {
+  for (int b = 0; b < NB; ++b) {
     u32 pk = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -564,7 +569,7 @@ __device__ __forceinline__ void exl3_silu_row_wave_aux(
       qs += q;
       pk |= ((u32)q & 0xFFu) << (8 * j);
     }
-    *(u32*)(Q + (size_t)rr * 256 + b * 128 + swz_off) = pk;
+    *(u32*)(Q + (size_t)rr * IH + b * 128 + swz_off) = pk;
   }
   qs = exl3_wsum(qs);
   if (lane == 0) {
@@ -574,20 +579,22 @@ __device__ __forceinline__ void exl3_silu_row_wave_aux(
 }
 
 // EXL3 SiLU + down-input rotation for ONE route row `rr` (decode fused back-half: keeps VGPR footprint low).
+template <int IH = 256>
 __device__ __forceinline__ void exl3_silu_row_wave(
     int rr, const unsigned short* __restrict__ G, const _Float16* __restrict__ aux,
     signed char* __restrict__ Q, float* __restrict__ QS, int* __restrict__ SAD) {
 #pragma clang fp contract(off)
+  constexpr int NB = IH / 128;
   const int lane = threadIdx.x & 31;
   const _Float16* svg = aux;
-  const _Float16* svu = aux + 256;
-  const _Float16* sud = aux + 512;
-  float hr[2][4];
-#pragma unroll
-  for (int b = 0; b < 2; ++b) {
+  const _Float16* svu = aux + IH;
+  const _Float16* sud = aux + 2 * IH;
+  float hr[NB][4];
+#pragma unroll 2
+  for (int b = 0; b < NB; ++b) {
     const int off = b * 128 + 4 * lane;
-    const uint2 rg = *reinterpret_cast<const uint2*>(G + (size_t)rr * 512 + off);
-    const uint2 ru = *reinterpret_cast<const uint2*>(G + (size_t)rr * 512 + 256 + off);
+    const uint2 rg = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + off);
+    const uint2 ru = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + IH + off);
     float vg[4] = {exl3_bf16f((unsigned short)(rg.x & 0xFFFFu)), exl3_bf16f((unsigned short)(rg.x >> 16)),
                    exl3_bf16f((unsigned short)(rg.y & 0xFFFFu)), exl3_bf16f((unsigned short)(rg.y >> 16))};
     float vu[4] = {exl3_bf16f((unsigned short)(ru.x & 0xFFFFu)), exl3_bf16f((unsigned short)(ru.x >> 16)),
@@ -605,10 +612,11 @@ __device__ __forceinline__ void exl3_silu_row_wave(
       hr[b][j] = h * sd[j];
     }
   }
-  exl3_had128_unscaled_pair(hr[0], hr[1], lane);
+#pragma unroll
+  for (int b = 0; b < NB; b += 2) exl3_had128_unscaled_pair(hr[b], hr[b + 1], lane);
   float am = 0.f;
 #pragma unroll
-  for (int b = 0; b < 2; ++b) {
+  for (int b = 0; b < NB; ++b) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) am = fmaxf(am, fabsf(hr[b][j]));
   }
@@ -618,7 +626,7 @@ __device__ __forceinline__ void exl3_silu_row_wave(
   const int swz_off = 4 * exl3_swz_lane(lane);
   int qs = 0;
 #pragma unroll
-  for (int b = 0; b < 2; ++b) {
+  for (int b = 0; b < NB; ++b) {
     u32 pk = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -626,7 +634,7 @@ __device__ __forceinline__ void exl3_silu_row_wave(
       qs += q;
       pk |= ((u32)q & 0xFFu) << (8 * j);
     }
-    *(u32*)(Q + (size_t)rr * 256 + b * 128 + swz_off) = pk;
+    *(u32*)(Q + (size_t)rr * IH + b * 128 + swz_off) = pk;
   }
   qs = exl3_wsum(qs);
   if (lane == 0) {
@@ -658,12 +666,13 @@ __device__ __forceinline__ void exl3_epi_row_wave(unsigned short* __restrict__ y
   }
 }
 
-// Core EXL3 gate_up 1-n-tile GEMM (legacy / non-folded path, 1 n-tile `nt` in 0..31, NW = 4 or 8).
-template <int NW>
+// Core EXL3 gate_up 1-n-tile GEMM (legacy / non-folded path, 1 n-tile `nt` in 0..(2*IH/16-1), NW = 4 or 8).
+template <int NW, int IH = 256>
 __device__ __forceinline__ void exl3_gu_ntile_impl(
     const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
     const int* __restrict__ rows, const unsigned short* __restrict__ X_bf16,
     unsigned short* __restrict__ Y, int nt, int item) {
+  constexpr int N_NT = IH / 16;
   __shared__ union {
     signed char q[128 * 128];
 #if !EXL3_MUL1_ONLY
@@ -681,8 +690,8 @@ __device__ __forceinline__ void exl3_gu_ntile_impl(
   const _Float16* suh_all = (const _Float16*)(uintptr_t)recs[us + 1];
   const char* meta = (const char*)(uintptr_t)recs[us + 2];
 
-  const bool is_up = nt >= 16;
-  const int nt_l = is_up ? (nt - 16) : nt;
+  const bool is_up = nt >= N_NT;
+  const int nt_l = is_up ? (nt - N_NT) : nt;
   const Exl3Proj P = exl3_gu_proj(rec0, meta, is_up);
   const _Float16* suh = is_up ? (suh_all + 2048) : suh_all;
   const u32* w_nt = P.tr + (size_t)nt_l * 128u * P.w_u32;
@@ -781,7 +790,7 @@ __device__ __forceinline__ void exl3_gu_ntile_impl(
     for (int i = 0; i < 8; ++i) rbuf[wave][tok * 16 + 8 * hh + i] = acc[i];
     __syncthreads();
     if (wave == 0 && tok < cnt) {
-      unsigned short* yo = Y + (size_t)(r0 + tok) * 512 + 16 * nt + 8 * hh;
+      unsigned short* yo = Y + (size_t)(r0 + tok) * (2 * IH) + 16 * nt + 8 * hh;
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         float s = rbuf[0][tok * 16 + 8 * hh + i];
@@ -853,7 +862,7 @@ __device__ __forceinline__ void exl3_gu_ntile_impl(
       __syncthreads();
     }
     if (live_tok) {
-      unsigned short* yo = Y + (size_t)(r0 + row_base + m_idx) * 512 + 16 * nt + 8 * hh;
+      unsigned short* yo = Y + (size_t)(r0 + row_base + m_idx) * (2 * IH) + 16 * nt + 8 * hh;
 #pragma unroll
       for (int i = 0; i < 8; ++i) yo[i] = exl3_bf16_rne(acc[i]);
     }
@@ -861,19 +870,20 @@ __device__ __forceinline__ void exl3_gu_ntile_impl(
 }
 
 // Core EXL3 down 1-n-tile GEMM (legacy / non-folded path, NW = 4 or 8).
-template <int NW>
+template <int NW, int IH = 256>
 __device__ __forceinline__ void exl3_dn_ntile_impl(
     const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
     const int* __restrict__ rows, const signed char* __restrict__ Q,
     const float* __restrict__ QS, const int* __restrict__ SAD,
     unsigned short* __restrict__ Y, int nt, int item) {
+  constexpr int KT = IH / 16;
   __shared__ float rbuf[NW][16 * 16];
   const int slot = tab[3 * item], cnt = tab[3 * item + 1], r0 = tab[3 * item + 2];
   if (cnt <= 0) return;
   const int us = __builtin_amdgcn_readfirstlane(slot);
   const char* meta = (const char*)(uintptr_t)recs[us + 2];
   const Exl3Proj P = exl3_dn_proj(meta);
-  const u32* w_nt = P.tr + (size_t)nt * 16u * P.w_u32;
+  const u32* w_nt = P.tr + (size_t)nt * (size_t)KT * P.w_u32;
 
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int tok = lane & 15, hh = lane >> 4;
@@ -893,9 +903,9 @@ __device__ __forceinline__ void exl3_dn_ntile_impl(
   const int ntb = (cnt + 15) >> 4;
   if (ntb == 1) {
     const int rr = rows[r0 + (tok < cnt ? tok : 0)];
-    const signed char* qr = Q + (size_t)rr * 256 + 8 * hh;
+    const signed char* qr = Q + (size_t)rr * IH + 8 * hh;
     const float sc = QS[rr];
-    const int kpw = 16 / NW;
+    const int kpw = KT / NW;
     const int k0 = wave * kpw;
     v8f acc = {};
     if (use_q8) {
@@ -959,7 +969,7 @@ __device__ __forceinline__ void exl3_dn_ntile_impl(
     const int m_idx = tb * 16 + tok;
     const bool live_tok = m_idx < cnt;
     const int rr = rows[r0 + (live_tok ? m_idx : 0)];
-    const signed char* qr = Q + (size_t)rr * 256 + 8 * hh;
+    const signed char* qr = Q + (size_t)rr * IH + 8 * hh;
     const float sc = QS[rr];
     v8f acc = {};
     if (use_q8) {
@@ -968,9 +978,9 @@ __device__ __forceinline__ void exl3_dn_ntile_impl(
         u64 ra0, ra1; u32 w31;
         exl3_ld_k4_buf(wrs, 0, Pk4, ra0, ra1, w31);
 #pragma unroll 2
-        for (int kt = 0; kt < 16; ++kt) {
+        for (int kt = 0; kt < KT; ++kt) {
           u64 na0 = 0, na1 = 0; u32 nw31 = 0;
-          if (kt + 1 < 16) exl3_ld_k4_buf(wrs, (kt + 1) * 128, Pk4, na0, na1, nw31);
+          if (kt + 1 < KT) exl3_ld_k4_buf(wrs, (kt + 1) * 128, Pk4, na0, na1, nw31);
           const v2i af = exl3_fragq_k4_loaded(w31, ra0, ra1, Pk4);
           const v2i bf = exl3_bfragq(qr + kt * 16);
           ai = exl3_mmaq(af, bf, ai);
@@ -978,7 +988,7 @@ __device__ __forceinline__ void exl3_dn_ntile_impl(
         }
       } else {
 #if !EXL3_K4_ONLY
-        for (int kt = 0; kt < 16; ++kt) {
+        for (int kt = 0; kt < KT; ++kt) {
           const u32* t = w_nt + (size_t)kt * P.w_u32;
           const v2i af = exl3_fragq_gen(t, P.w_u32, P.k2, lane);
           const v2i bf = exl3_bfragq(qr + kt * 16);
@@ -991,7 +1001,7 @@ __device__ __forceinline__ void exl3_dn_ntile_impl(
       for (int i = 0; i < 8; ++i) acc[i] = sc * (EXL3_K4 * (float)ai[i] + bias);
     } else {
 #if !EXL3_MUL1_ONLY
-      for (int kt = 0; kt < 16; ++kt) {
+      for (int kt = 0; kt < KT; ++kt) {
         const u32* t = w_nt + (size_t)kt * P.w_u32;
         const v8h af = exl3_fragf_gen(t, P.w_u32, P.k2, P.cb, lane);
         v8h bf;
@@ -1055,6 +1065,49 @@ extern "C" __global__ __launch_bounds__(128) void tqd4_dn_pf_nw4(const unsigned 
 extern "C" __global__ __launch_bounds__(256) void tqd4_dn_pf_nw8(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
   exl3_dn_ntile_impl<8>(recs, tab, rows, X, sx, sa, Y, (int)blockIdx.x, (int)blockIdx.y);
 }
+// TP=1 (IH=512: N_gu=1024, K_dn=512) routed-expert entrypoints (leaves all TP=2 symbols untouched).
+extern "C" __global__ __launch_bounds__(128) void tqd4_gu_m16_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  (void)sx; (void)sa;
+  exl3_gu_ntile_impl<4, 512>(recs, tab, rows, reinterpret_cast<const unsigned short*>(X), Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_gu_m16_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  (void)sx; (void)sa;
+  exl3_gu_ntile_impl<8, 512>(recs, tab, rows, reinterpret_cast<const unsigned short*>(X), Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_gu_m32_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  (void)sx; (void)sa;
+  exl3_gu_ntile_impl<4, 512>(recs, tab, rows, reinterpret_cast<const unsigned short*>(X), Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_gu_m32_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  (void)sx; (void)sa;
+  exl3_gu_ntile_impl<8, 512>(recs, tab, rows, reinterpret_cast<const unsigned short*>(X), Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_gu_pf_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  (void)sx; (void)sa;
+  exl3_gu_ntile_impl<4, 512>(recs, tab, rows, reinterpret_cast<const unsigned short*>(X), Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_gu_pf_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  (void)sx; (void)sa;
+  exl3_gu_ntile_impl<8, 512>(recs, tab, rows, reinterpret_cast<const unsigned short*>(X), Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_dn_m16_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  exl3_dn_ntile_impl<4, 512>(recs, tab, rows, X, sx, sa, Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_dn_m16_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  exl3_dn_ntile_impl<8, 512>(recs, tab, rows, X, sx, sa, Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_dn_m32_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  exl3_dn_ntile_impl<4, 512>(recs, tab, rows, X, sx, sa, Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_dn_m32_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  exl3_dn_ntile_impl<8, 512>(recs, tab, rows, X, sx, sa, Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(128) void tqd4_dn_pf_nw4_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  exl3_dn_ntile_impl<4, 512>(recs, tab, rows, X, sx, sa, Y, (int)blockIdx.x, (int)blockIdx.y);
+}
+extern "C" __global__ __launch_bounds__(256) void tqd4_dn_pf_nw8_i512(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {
+  exl3_dn_ntile_impl<8, 512>(recs, tab, rows, X, sx, sa, Y, (int)blockIdx.x, (int)blockIdx.y);
+}
 
 // Builds `tab` and `dnrows` only (EXL3 fuses `had128(bi * suh)` directly inside gate_up).
 extern "C" __global__ __launch_bounds__(256) void tqd4_tok_t256(
@@ -1087,8 +1140,8 @@ extern "C" __global__ __launch_bounds__(256) void tqd4_silu_t256(
   if (e == e_shared) return;
   const int row0 = t0[tile], M = tr[tile];
   const _Float16* __restrict__ aux = (const _Float16*)(uintptr_t)xdn[3 * (size_t)e + 2];
-  const Exl3SiluAux A(aux, threadIdx.x & 31);
-  for (int m = threadIdx.x >> 5; m < M; m += 8) exl3_silu_row_wave_aux(row0 + m, G, A, Q, sc, sa);
+  const Exl3SiluAux<256> A(aux, threadIdx.x & 31);
+  for (int m = threadIdx.x >> 5; m < M; m += 8) exl3_silu_row_wave_aux<256>(row0 + m, G, A, Q, sc, sa);
 }
 
 extern "C" __global__ __launch_bounds__(256) void tqd4_epi_t256(

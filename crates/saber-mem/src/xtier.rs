@@ -711,13 +711,28 @@ impl XtierFile {
         hidden: u32,
         inter_full: u32,
     ) -> Result<XtierFile, XtierError> {
+        Self::open_exl3_tp(exl3, rank, 2, layers, experts, hidden, inter_full)
+    }
+
+    /// Open a native EXL3 v2 checkpoint directly as a `tp ∈ {1, 2}` `Exl3` (tag-6) expert tier —
+    /// zero disk repacking. Every `read_record` call byte-gathers rank `rank`'s shard (`inter / tp`)
+    /// directly out of `exl3`.
+    pub fn open_exl3_tp(
+        exl3: Arc<crate::exl3::Exl3Ckpt>,
+        rank: u32,
+        tp: u32,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
         let p = exl3.dir().display().to_string();
         let cfg_p = exl3.dir().join("config.json");
         let file = File::open(&cfg_p).map_err(|source| XtierError::Io {
             path: cfg_p.display().to_string(),
             source,
         })?;
-        let ih = inter_full / 2;
+        let ih = inter_full / tp;
         let (sub, payload, stride) = record_layout_exl3(u64::from(hidden), u64::from(ih));
         let records = u64::from(layers) * u64::from(experts);
         let table_bytes = records * 32;
@@ -738,7 +753,7 @@ impl XtierFile {
             file_bytes: data_off + records * stride,
             table_sha256: [0u8; 32],
             plan_sha256: [0u8; 32],
-            split_parts: 2,
+            split_parts: tp,
             split_index: rank,
             format: XtierFormat::Exl3,
         };
@@ -836,11 +851,14 @@ impl XtierFile {
         if let Some(ex) = &self.exl3 {
             let layer = (i / u64::from(h.experts)) as u32;
             let expert = (i % u64::from(h.experts)) as u32;
+            let tp_shard = if h.split_parts == 2 { 2 } else { 1 };
+            let shard_rank = if tp_shard == 2 { h.split_index } else { 0 };
             return ex
-                .gather_exl3_into(
+                .gather_exl3_shard_into(
                     layer,
                     expert,
-                    h.split_index,
+                    shard_rank,
+                    tp_shard,
                     h.hidden,
                     self.fitq_inter_full,
                     dst,
@@ -897,9 +915,10 @@ impl XtierFile {
             };
             let layer = (i / u64::from(h.experts)) as u32;
             let expert = (i % u64::from(h.experts)) as u32;
+            let shard_rank = if h.split_parts == 2 { h.split_index } else { 0 };
             return u32_at(0) == layer
                 && u32_at(1) == expert
-                && (u32_at(2) & 0x7FFF_FFFF) == h.split_index
+                && (u32_at(2) & 0x7FFF_FFFF) == shard_rank
                 && (u32_at(3) >> 24) == crate::exl3::EXL3_META_TAG;
         }
         match self.table.get(i as usize) {

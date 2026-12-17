@@ -8129,7 +8129,11 @@ impl<'d> Emitter<'d> {
                     (
                         moe::TQD4I_GU_N4_I512_SYMBOL.to_string(),
                         moe::TQD4H_THREADS,
-                        moe::TQD4I_GU_N4_COLS,
+                        if em.dims.xexl3 {
+                            256
+                        } else {
+                            moe::TQD4I_GU_N4_COLS
+                        },
                     )
                 } else {
                     (
@@ -8384,10 +8388,14 @@ impl<'d> Emitter<'d> {
         // TQD-I / QW4-W2: the tm >= 4 prefill band's down with the epi pass folded (byte-equal)
         if fold {
             let (dn_sym, dn_thr) = if i512 {
-                (
-                    moe::TQD4I_DN_EPI_W4N2_I512_SYMBOL,
-                    u64::from(moe::TQD4I_DN_EPI_W4N2_THREADS),
-                )
+                if self.d.get(moe::TQD4I_DN_EPI_W4N2_I512_SYMBOL).is_ok() {
+                    (
+                        moe::TQD4I_DN_EPI_W4N2_I512_SYMBOL,
+                        u64::from(moe::TQD4I_DN_EPI_W4N2_THREADS),
+                    )
+                } else {
+                    (moe::TQD4I_DN_EPI_I512_SYMBOL, u64::from(moe::TQD4H_THREADS))
+                }
             } else if self.d.get(moe::TQD4I_DN_EPI_W4N2_SYMBOL).is_ok() {
                 (
                     moe::TQD4I_DN_EPI_W4N2_SYMBOL,
@@ -9208,6 +9216,9 @@ impl<'d> Emitter<'d> {
         let fn_i640 = geo_h == 2560 && inter == 640;
         let back_grid = if fn_i640 {
             moe::tqd4_back_grid_fn(m as u32, tc as u32)
+        } else if i512 && self.dims.xexl3 {
+            ensure!(far.is_none(), "TP=1 i512 fused back half does not use far");
+            moe::exl3_back_grid_i512(m as u32, tc as u32)
         } else if i512 {
             ensure!(far.is_none(), "TP=1 i512 fused back half does not use far");
             moe::tqd4_back_grid_i512(m as u32, tc as u32)

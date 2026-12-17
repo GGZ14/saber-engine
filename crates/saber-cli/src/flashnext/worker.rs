@@ -2658,7 +2658,7 @@ pub fn engine_worker(
         };
         let shared_recs = Arc::new(match (&shared_fitq, &shared_exl3) {
             (Some(fq), _) => PackRecs::open_fitq_tp(Arc::clone(fq), ckpt, tp_size),
-            (_, Some(ck)) => PackRecs::open_exl3(Arc::clone(ck), ckpt),
+            (_, Some(ck)) => PackRecs::open_exl3_tp(Arc::clone(ck), ckpt, tp_size),
             (None, None) => PackRecs::open(pack, ckpt)?,
         });
         if super::run::ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
@@ -2952,7 +2952,9 @@ fn run_rank(
         None
     } else if prof_implicit
         && !prof_path.is_file()
-        && (budgets[rank as usize].complement() == 0 || saber_mem::fitq::is_fitq_source(pack))
+        && (budgets[rank as usize].complement() == 0
+            || saber_mem::fitq::is_fitq_source(pack)
+            || saber_mem::exl3::is_exl3_source(pack))
     {
         println!(
             "fnprofile rank{}: STANDS DOWN (no {} in the pack: uniform initial placement)",
@@ -3014,7 +3016,7 @@ fn run_rank(
         };
         let recs = Arc::new(match (&fitq_file, &exl3_ckpt) {
             (Some(fq), _) => PackRecs::open_fitq_tp(Arc::clone(fq), ckpt, tp_size),
-            (_, Some(ck)) => PackRecs::open_exl3(Arc::clone(ck), ckpt),
+            (_, Some(ck)) => PackRecs::open_exl3_tp(Arc::clone(ck), ckpt, tp_size),
             (None, None) => PackRecs::open(pack, ckpt)?,
         });
         // FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ int8row embedding in host RAM
@@ -3407,9 +3409,10 @@ fn run_rank(
                 Some(ov)
             } else if let Some(ck) = recs.exl3() {
                 let t_ov = Instant::now();
-                let (ov, tot) = super::trunk8i::Overlay::from_exl3(ck, rank, &f.fn_i8r_rot)?;
+                let (ov, tot) =
+                    super::trunk8i::Overlay::from_exl3_tp(ck, rank, tp_size, &f.fn_i8r_rot)?;
                 println!(
-                    "fni8r rank{rank}: native EXL3 trunk8i ({}, {} records, {tot} trellis projections) \
+                    "fni8r rank{rank}: native EXL3 trunk8i ({}, {} records, {tot} trellis projections, tp={tp_size}) \
                      built in memory in {:.2} s (zero disk repack)",
                     ov.rot,
                     ov.records(),
@@ -3561,9 +3564,12 @@ fn run_rank(
         (None, None)
     };
     let mut shared = Vec::new();
-    if (xg.tp2 || (recs.fitq().is_some() && (tp_size == 1 || rank == 0))) && f.macaq_shared() {
-        // MACFN5 / Option A native FITQ: build shared-expert int4 shard directly from `.fitq`
-        // in memory when FITQ-backed, else read `rank<r>/experts.shq.xtier`.
+    if (xg.tp2
+        || ((recs.fitq().is_some() || recs.exl3().is_some()) && (tp_size == 1 || rank == 0)))
+        && f.macaq_shared()
+    {
+        // MACFN5 / Option A native FITQ / EXL3: build shared-expert int4 shard directly in memory
+        // when FITQ/EXL3-backed, else read `rank<r>/experts.shq.xtier`.
         let t = Instant::now();
         let nl = geo_layers();
         if let Some(fq) = recs.fitq() {
@@ -3582,10 +3588,17 @@ fn run_rank(
                 t.elapsed().as_secs_f64()
             );
         } else if let Some(ck) = recs.exl3() {
-            shared =
-                super::xtp2::shared_macaq_halves_from_exl3(ck, &mut owned, hip, &dev.stream, rank)?;
+            let (sh_rank, sh_tp) = if xg.tp2 { (rank, tp_size) } else { (0, 1) };
+            shared = super::xtp2::shared_macaq_from_exl3_tp(
+                ck,
+                &mut owned,
+                hip,
+                &dev.stream,
+                sh_rank,
+                sh_tp,
+            )?;
             println!(
-                "fnshq rank{rank}: native EXL3 shared expert int4 half {rank} of {nl} layers \
+                "fnshq rank{rank}: native EXL3 shared expert int4 shard {sh_rank}/{sh_tp} of {nl} layers \
                  built in memory (tsh=1.0, Had32 Layout-17) in {:.2} s",
                 t.elapsed().as_secs_f64()
             );
@@ -3866,9 +3879,10 @@ fn run_rank(
         }
     } else if let Some(ck) = recs.exl3() {
         let g = super::boot_geom();
-        XtierFile::open_exl3(
+        XtierFile::open_exl3_tp(
             Arc::clone(ck),
             rank,
+            tp_size,
             g.layers,
             g.experts,
             g.hidden,
@@ -3927,7 +3941,7 @@ fn run_rank(
         } else if let Some(ck) = recs.exl3() {
             let g = super::boot_geom();
             Some(
-                ck.compact_exl3_plan(h.layers, h.experts, h.hidden, g.moe_inter)
+                ck.compact_exl3_plan_tp(h.layers, h.experts, h.hidden, g.moe_inter, tp_size)
                     .map_err(|e| anyhow::anyhow!("{e}"))?,
             )
         } else {
@@ -4354,10 +4368,11 @@ fn run_rank(
                                     )
                                     .map_err(|err| format!("{err}"))?;
                                 } else if let Some(ck) = exl3_opt {
-                                    ck.gather_exl3_compact_into(
+                                    ck.gather_exl3_compact_into_tp(
                                         l,
                                         e,
                                         rank,
+                                        tp_size,
                                         h.hidden,
                                         g.moe_inter,
                                         sub,

@@ -1104,6 +1104,8 @@ pub fn tqd4h_pf_symbol(g: MoeGemm) -> Option<&'static str> {
 /// grid (N / 128, items), [`TQD4H_THREADS`]; Y == `tqd4_dn_pf_nw4` + [`TQD4_EPI_W8_SYMBOL`] byte for byte
 /// (the epi launch is gone).
 pub const TQD4I_DN_EPI_SYMBOL: &str = "tqd4i_dn_pf_epi";
+/// TP=1 (`K = 512`) universal fallback twin of [`TQD4I_DN_EPI_SYMBOL`] in `exl3_moe_back`.
+pub const TQD4I_DN_EPI_I512_SYMBOL: &str = "tqd4i_dn_pf_epi_i512";
 /// QW4-W8a: 4-wave (128-thread), 2-N-tile/wave, bf16-LDS twin of [`TQD4I_DN_EPI_SYMBOL`] in
 /// `tqd46_back` (17.4 KiB LDS -> 3 WGs/CU, 100% bit-exact across t4 and t6 experts).
 pub const TQD4I_DN_EPI_W4N2_SYMBOL: &str = "tqd4i_dn_pf_epi_w4n2";
@@ -1258,6 +1260,25 @@ pub const fn exl3_back_gut(tokens: u32) -> u32 {
 #[must_use]
 pub const fn exl3_back_grid(tokens: u32, tiles_cap: u32) -> u32 {
     1 + 2 * tokens + tiles_cap * exl3_back_gut(tokens) + tiles_cap * 16
+}
+/// Native EXL3 TP=1 (`IH = 512`, 64 n-tiles) fused back-half gate_up workgroups per tile:
+/// - `T <= 1`: 16 (4 n-tiles/WG, 2 waves/n-tile split-K)
+/// - `2 <= T <= 24`: 8 (8 n-tiles/WG; matches shared expert `NBG = 8`)
+/// - `T > 24`: 4 (16 n-tiles/WG; 2 n-tiles/wave, shared expert runs 2 slices/WG)
+#[must_use]
+pub const fn exl3_back_gut_i512(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        16
+    } else if tokens <= 24 {
+        8
+    } else {
+        4
+    }
+}
+/// Native EXL3 TP=1 (`IH = 512`) 1-D grid for [`TQD4_BACK_I512_SYMBOL`] using [`exl3_back_gut_i512`].
+#[must_use]
+pub const fn exl3_back_grid_i512(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * exl3_back_gut_i512(tokens) + tiles_cap * 16
 }
 
 /// TQD-B: the threads a block of [`tqd4_symbol`]'s body (32 a wave).

@@ -25,9 +25,9 @@ Usage:
   tools/serve.sh stop
 
 Options:
-  --model PATH       Path to a .fitq file, a .fitq model directory, or a legacy Saber pack
+  --model PATH       Path to a .fitq file/dir, an EXL3 v2 directory, or a legacy Saber pack
   --drafter PATH     Optional D-Flash 2 drafter (.fitq file, directory, or legacy pack; "off" disables)
-  --tp 1|2           Tensor parallel width (default: 2; Qwen4 FITQ, 27B, and Inkling 2 support 1 or 2)
+  --tp 1|2           Tensor parallel width (default: 2; Qwen4 FITQ/EXL3 v2, 27B, and Inkling 2 support 1 or 2)
   --port PORT        HTTP listen port (default: 8080)
   --vision MODE      Vision tower mode: on | lazy | off (auto when omitted)
   --no-build         Skip container release build and reuse existing binary

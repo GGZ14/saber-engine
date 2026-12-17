@@ -3793,7 +3793,7 @@ impl FnFlags {
         // Native EXL3 v2: when `--pack` is an EXL3 safetensors directory without `manifest.json`,
         // resolve all EXL3-native defaults automatically (zero pack prep).
         if saber_mem::exl3::is_exl3_source(pack) {
-            f.fn_experts = "tp2".to_string();
+            f.fn_experts = if tp == 1 { "ep" } else { "tp2" }.to_string();
             if f.fn_experts_fmt == "auto" {
                 f.fn_experts_fmt = "exl3".to_string();
             }
@@ -4702,7 +4702,8 @@ pub fn main(
         tp == 2 || mixer_ar_push(f) != super::dev::MixPush::B1,
         "--fn-mixer-ar-push b1 (FN164) fuses the TP=2 mixer-out all-reduce; a single-rank boot has none"
     );
-    let fitq_tp1 = tp == 1 && saber_mem::fitq::is_fitq_source(pack);
+    let fitq_tp1 = tp == 1
+        && (saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack));
     // the ledger plans (and refuses) on the host, before a HIP call
     let boot = if tp == 2 || fitq_tp1 {
         Some(plan_boot_tp(pack, prebuilt, &prompts, f, tp)?)
@@ -7065,13 +7066,27 @@ pub fn plan_boot_at_tp(
         std::fs::read_to_string(pack.join("plan.json"))?
     };
     let boot_g = super::pack_geom(pack)?;
-    // TP=1 native FITQ packs every routed expert into a compact {t4,t6} VRAM slab (~18.05 GiB vs
-    // ~30.8 GiB worst-case padded). Bill the compact effective stride so the ledger plans a
+    // TP=1 native FITQ / EXL3 packs every routed expert into a compact VRAM slab (~18 GiB vs
+    // ~31+ GiB worst-case padded). Bill the compact effective stride so the ledger plans a
     // complete VRAM-resident tier (0 RAM L2 slots) and leaves ~7+ GiB for KV + D-Flash 2.
     let plan_stride = if tp == 1 && saber_mem::fitq::is_fitq_source(pack) {
         if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
             let fq = saber_mem::fitq::FitqFile::open(&fp)?;
             let (_, compact_bytes) = fq.compact_tqdmix_plan_tp(
+                boot_g.layers,
+                boot_g.experts,
+                boot_g.hidden,
+                boot_g.moe_inter,
+                1,
+            )?;
+            compact_bytes.div_ceil(xg.records.max(1))
+        } else {
+            xg.stride
+        }
+    } else if tp == 1 && saber_mem::exl3::is_exl3_source(pack) {
+        if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+            let ck = saber_mem::exl3::Exl3Ckpt::open(&mdir)?;
+            let (_, compact_bytes) = ck.compact_exl3_plan_tp(
                 boot_g.layers,
                 boot_g.experts,
                 boot_g.hidden,
@@ -7724,7 +7739,7 @@ pub fn plan_boot_at_tp(
         // Native FITQ large-record tiering (e.g. Flash-Next 3.90bpw, 3.70 MiB/expert): when the
         // complete complement does not fit in host pinnable RAM and `--xtier-ram-slots` was not
         // pinned explicitly, cap RAM L2 to what pins cleanly and serve the coldest tail from NVMe.
-        if saber_mem::fitq::is_fitq_source(pack)
+        if (saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack))
             && f.xtier.xtier_ram_slots.is_none()
             && host.check(&l2, plan_stride).is_err()
         {
@@ -7950,7 +7965,9 @@ fn engine_tp2(
         None
     } else if prof_implicit
         && !prof_path.is_file()
-        && (budgets.iter().all(|b| b.complement() == 0) || saber_mem::fitq::is_fitq_source(pack))
+        && (budgets.iter().all(|b| b.complement() == 0)
+            || saber_mem::fitq::is_fitq_source(pack)
+            || saber_mem::exl3::is_exl3_source(pack))
     {
         println!(
             "fnprofile ranks: STANDS DOWN (no {} in the pack: uniform initial placement)",

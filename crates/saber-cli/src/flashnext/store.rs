@@ -272,8 +272,13 @@ impl PackRecs {
         }
     }
 
-    /// Open a native EXL3 v2 checkpoint directory directly as a zero-repack weight store.
+    /// Open a native EXL3 v2 checkpoint directory directly as a zero-repack weight store (TP=2 default).
     pub fn open_exl3(exl3: Arc<Exl3Ckpt>, model_dir: &Path) -> PackRecs {
+        Self::open_exl3_tp(exl3, model_dir, 2)
+    }
+
+    /// Open a native EXL3 v2 checkpoint directory directly as a zero-repack weight store for `tp ∈ {1, 2}`.
+    pub fn open_exl3_tp(exl3: Arc<Exl3Ckpt>, model_dir: &Path, tp: u32) -> PackRecs {
         PackRecs {
             dir: model_dir.to_path_buf(),
             ckpt_dir: model_dir.to_path_buf(),
@@ -283,7 +288,7 @@ impl PackRecs {
             emb_i8: EmbI8::default(),
             fitq: None,
             exl3: Some(exl3),
-            tp: 2,
+            tp,
         }
     }
 
@@ -462,7 +467,7 @@ impl PackRecs {
             return fitq_dense_record(fq, rank, self.tp, name);
         }
         if let Some(exl3) = &self.exl3 {
-            return exl3_dense_record(exl3, rank, name);
+            return exl3_dense_record(exl3, rank, self.tp, name);
         }
         let (rec, home) = self.record(rank, name)?;
         let st = &rec["storage"];
@@ -735,9 +740,11 @@ fn fitq_dense_record(fq: &FitqFile, rank: u32, tp: u32, name: &str) -> anyhow::R
 }
 
 /// Native EXL3 v2 dense-record resolver: reads BF16/F16/F32/trellis tensors directly from the
-/// EXL3 checkpoint directory, slicing TP=2 tensors and quantizing HC8 mixers on the fly.
-fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, name: &str) -> anyhow::Result<Vec<u8>> {
-    let r = rank as usize;
+/// EXL3 checkpoint directory, slicing `tp`-sharded tensors (`tp ∈ {1, 2}`) and quantizing HC8 mixers
+/// on the fly.
+fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, tp: u32, name: &str) -> anyhow::Result<Vec<u8>> {
+    let r = if tp == 1 { 0 } else { rank as usize };
+    let tp_u = tp as usize;
     let g = super::boot_geom();
 
     // 1. HC8 mixer matrices (`<src>.hc8`): quantize BF16/F16 mixer on the fly (`hc8::quantize`).
@@ -751,13 +758,13 @@ fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, name: &str) -> anyhow::Result<V
         return super::hc8::quantize(&raw, shape[0] as usize, shape[1] as usize);
     }
 
-    // 2. Merged GDN `layer.<L>.gdn.in_proj_ba.w`: concat rank r's half of `in_proj_b` + `in_proj_a`.
+    // 2. Merged GDN `layer.<L>.gdn.in_proj_ba.w`: concat rank r's shard of `in_proj_b` + `in_proj_a`.
     if let Some(rest) = name.strip_prefix("layer.") {
         if let Some(ls) = rest.strip_suffix(".gdn.in_proj_ba.w") {
             let l: u32 = ls.parse().with_context(|| format!("bad layer in {name}"))?;
             let pre = format!("model.language_model.layers.{l}.linear_attn.");
             let vh = g.gdn_v_heads as usize;
-            let hh = vh / 2;
+            let hh = vh / tp_u;
             let row_bytes = g.hidden as usize * 2;
             let mut out = Vec::with_capacity(2 * hh * row_bytes);
             for suf in ["in_proj_b.weight", "in_proj_a.weight"] {
@@ -769,7 +776,7 @@ fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, name: &str) -> anyhow::Result<V
         }
     }
 
-    // 3. GDN `linear_attn.conv1d.weight`: TP=2 slice of Q, K, V channel ranges.
+    // 3. GDN `linear_attn.conv1d.weight`: `tp` slice of Q, K, V channel ranges.
     if name.ends_with(".linear_attn.conv1d.weight") {
         let (raw, _) = exl3.read_bf16_bytes(name)?;
         let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
@@ -782,20 +789,23 @@ fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, name: &str) -> anyhow::Result<V
             raw.len(),
             2 * kd + vd
         );
-        let hkd = kd / 2;
-        let hvd = vd / 2;
-        let mut out = Vec::with_capacity((kd + hvd) * elem);
+        if tp == 1 {
+            return Ok(raw);
+        }
+        let hkd = kd / tp_u;
+        let hvd = vd / tp_u;
+        let mut out = Vec::with_capacity((2 * hkd + hvd) * elem);
         out.extend_from_slice(&raw[(r * hkd) * elem..((r + 1) * hkd) * elem]);
         out.extend_from_slice(&raw[(kd + r * hkd) * elem..(kd + (r + 1) * hkd) * elem]);
         out.extend_from_slice(&raw[(2 * kd + r * hvd) * elem..(2 * kd + (r + 1) * hvd) * elem]);
         return Ok(out);
     }
 
-    // 4. GDN `linear_attn.A_log` and `dt_bias`: TP=2 half widened to F32.
+    // 4. GDN `linear_attn.A_log` and `dt_bias`: `tp` shard widened to F32.
     if name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias") {
         let (vals, _) = exl3.read_f32(name)?;
         let vh = g.gdn_v_heads as usize;
-        let hh = vh / 2;
+        let hh = vh / tp_u;
         ensure!(vals.len() == vh, "{name}: {} elems != {vh}", vals.len());
         let mut out = Vec::with_capacity(hh * 4);
         for &v in &vals[r * hh..(r + 1) * hh] {
@@ -804,9 +814,12 @@ fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, name: &str) -> anyhow::Result<V
         return Ok(out);
     }
 
-    // 5. Token embedding half (`embed_tokens.weight`) when requested by rank.
+    // 5. Token embedding (`embed_tokens.weight`) shard when requested by rank.
     if name == "model.language_model.embed_tokens.weight" {
         let (raw, _) = exl3.read_bf16_bytes(name)?;
+        if tp == 1 {
+            return Ok(raw);
+        }
         let half = (EMBED_HALF as usize) * (embed_row_bytes() as usize);
         ensure!(raw.len() == 2 * half, "{name}: {} B != {}", raw.len(), 2 * half);
         return Ok(raw[r * half..(r + 1) * half].to_vec());
