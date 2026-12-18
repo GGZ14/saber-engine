@@ -478,6 +478,14 @@ const FAR_ARGS: ArgKind = ArgKind::Struct {
     align: 8,
 };
 
+/// Fused TP=2 `rot_in = 512` P2P channel argument blob (`H512Args`: 5 pointers + 3 ints + 4 pad).
+pub const H512_ARGS_BYTES: u32 = 56;
+
+const H512_ARGS: ArgKind = ArgKind::Struct {
+    bytes: H512_ARGS_BYTES,
+    align: 8,
+};
+
 /// FN137 `FarArgs`' fields, in order (laid over the blob by [`pack_fields_at`]).
 pub const STRUCT_FAR_ARGS: &[SigArg] = &[
     a("peer", Buffer),
@@ -838,6 +846,87 @@ pub const SIG_TQD4_BACK_FAR: &[SigArg] = &[
     a("e_shared", I32),
     a("rank", I32),
     a("fa", FAR_ARGS),
+];
+
+/// Fused TP=2 `rot_in = 512` back half (`tqd4_back_h2_tk_r512`): [`SIG_TQD4_BACK`] + [`H512_ARGS`].
+pub const SIG_TQD4_BACK_R512: &[SigArg] = &[
+    a("a", Buffer),
+    a("as", Buffer),
+    a("xgu", Buffer),
+    a("xdn", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("p_gu", Buffer),
+    a("p_dn", Buffer),
+    a("cnt_gu", Buffer),
+    a("cnt_dn", Buffer),
+    a("gu", Buffer),
+    a("q", Buffer),
+    a("q_scale", Buffer),
+    a("y", Buffer),
+    a("topk_w", Buffer),
+    a("route_pos", Buffer),
+    a("w_sg", Buffer),
+    a("bi", Buffer),
+    a("sgate", Buffer),
+    a("out", Buffer),
+    a("sync", Buffer),
+    a("t", I32),
+    a("pmax", I32),
+    a("tc", I32),
+    a("tsh", Buffer),
+    a("tqs", Buffer),
+    a("xt", Buffer),
+    a("xs", Buffer),
+    a("xa", Buffer),
+    a("sad", Buffer),
+    a("e_shared", I32),
+    a("rank", I32),
+    a("h512", H512_ARGS),
+];
+
+/// Fused TP=2 `rot_in = 512` back half + FAR (`tqd4_back_h2_far_tk_r512`): [`SIG_TQD4_BACK_FAR`] + [`H512_ARGS`].
+pub const SIG_TQD4_BACK_FAR_R512: &[SigArg] = &[
+    a("a", Buffer),
+    a("as", Buffer),
+    a("xgu", Buffer),
+    a("xdn", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("p_gu", Buffer),
+    a("p_dn", Buffer),
+    a("cnt_gu", Buffer),
+    a("cnt_dn", Buffer),
+    a("gu", Buffer),
+    a("q", Buffer),
+    a("q_scale", Buffer),
+    a("y", Buffer),
+    a("topk_w", Buffer),
+    a("route_pos", Buffer),
+    a("w_sg", Buffer),
+    a("bi", Buffer),
+    a("sgate", Buffer),
+    a("out", Buffer),
+    a("sync", Buffer),
+    a("t", I32),
+    a("pmax", I32),
+    a("tc", I32),
+    a("tsh", Buffer),
+    a("tqs", Buffer),
+    a("xt", Buffer),
+    a("xs", Buffer),
+    a("xa", Buffer),
+    a("sad", Buffer),
+    a("e_shared", I32),
+    a("rank", I32),
+    a("fa", FAR_ARGS),
+    a("h512", H512_ARGS),
 ];
 
 /// TQD-B: the tqd4 grouped bodies (`tqd4_{gu,dn}_{m16,m32,pf}_nw{4,8}`, tools/gen_tqd4.py): `recs[slot]` = a
@@ -7135,6 +7224,10 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         // MACFN3: int8 A, `xptr[3e + {0,1}]` = the tag-3 record's int4 codes (layout 17) + f32 row
         // scales, int32 split-K partials
         SIG_MOE_GROUPED
+    } else if kernel == "tqd4_back_h2_far_tk_r512" {
+        SIG_TQD4_BACK_FAR_R512
+    } else if kernel == "tqd4_back_h2_tk_r512" {
+        SIG_TQD4_BACK_R512
     } else if kernel == "tqd4_back_h2_far_tk" {
         SIG_TQD4_BACK_FAR
     } else if kernel == "tqd4_back_h2_tk" || kernel == "tqd4_back_h2_tk_i512" {

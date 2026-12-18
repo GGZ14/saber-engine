@@ -240,6 +240,9 @@ pub const MIX_PAYLOAD: u64 = HCRR_MAX_ROWS * KERNEL_H * 2;
 /// mix `[400,440)`, ll `[448,480)`, far `[448,468)`/`[480,486)`), and a 1 MiB (2,048 rows x
 /// 256 bf16) chunked window per slot above FN164's mixer channel.
 pub const H512_FLAG0: u64 = 320;
+/// Fused TP=2 `rot_in = 512` decode back-half single-word P2P flag/seq in `ar_flags`/`ar_seq`
+/// (word `392`, inside the unused `[392, 400)` gap between `RP_FLAG0` `[384, 392)` and `MIX_CTR0` `[400, 440)`).
+pub const H512_FUSED_FLAG0: u64 = 392;
 /// Multi-rot_in: fixed block count for `tqd_h512_xchg_q8_t256`.
 pub const H512_BLOCKS: u64 = 32;
 /// Multi-rot_in: chunk window bytes per slot (2,048 rows x 256 bf16 = 1 MiB).
@@ -850,6 +853,33 @@ impl Reduce for ArPair {
                     peer_flags: p.flags + H512_FLAG0 * 4,
                     my_flags: s.flags + H512_FLAG0 * 4,
                     seq: s.seq + H512_FLAG0 * 4,
+                    stride16: self.mb / 16,
+                    drain: a.drain,
+                    acq: a.acq,
+                }
+            })
+            .collect();
+        Some(ch)
+    }
+
+    fn h512_fused_channel(&mut self, ems: &[Emitter<'_>]) -> Option<Vec<H512Chan>> {
+        let a = self.rules;
+        if h512_scratch_off(self.mb) + H512_CHUNK_BYTES > self.mb
+            || H512_FUSED_FLAG0 + 1 > a.max_blocks
+        {
+            return None;
+        }
+        let ch = ems
+            .iter()
+            .map(|em| {
+                let r = em.dims.rank as usize;
+                let (s, p) = (self.st[r], self.st[1 - r]);
+                H512Chan {
+                    peer_scr: p.scratch + h512_scratch_off(self.mb),
+                    my_scr: s.scratch + h512_scratch_off(self.mb),
+                    peer_flags: p.flags + H512_FUSED_FLAG0 * 4,
+                    my_flags: s.flags + H512_FUSED_FLAG0 * 4,
+                    seq: s.seq + H512_FUSED_FLAG0 * 4,
                     stride16: self.mb / 16,
                     drain: a.drain,
                     acq: a.acq,

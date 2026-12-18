@@ -1710,6 +1710,28 @@ pub struct H512Chan {
     pub acq: i32,
 }
 
+impl H512Chan {
+    /// Pack into `H512Args` (56 bytes, 8-byte aligned) for `tqd4_back_h2_{far_,}tk_r512`.
+    #[must_use]
+    pub fn blob(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(56);
+        for x in [
+            self.peer_scr,
+            self.my_scr,
+            self.peer_flags,
+            self.my_flags,
+            self.seq,
+        ] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&(self.stride16 as i32).to_le_bytes());
+        b.extend_from_slice(&self.drain.to_le_bytes());
+        b.extend_from_slice(&self.acq.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b
+    }
+}
+
 /// FN37 (the producer-rr law): what the block output's producer wrote for the NEXT mix -- the
 /// combined stream x' `[m, W]` bf16 (= the down's `hid` in combine / final mode) and its norm
 /// factor rr `[m, 4]` fp32, both in the layer's carry slot. The mix then runs the down's norm-free
@@ -1889,6 +1911,12 @@ pub trait Reduce {
     /// Multi-rot_in (`tqd_rot`): per-emitter fine-grained P2P channel for the exact TP=2 cross-rank
     /// Hadamard-512 butterfly (`down.rot_in == 512`), or `None` when unavailable.
     fn h512_channel(&mut self, ems: &[Emitter<'_>]) -> Option<Vec<H512Chan>> {
+        let _ = ems;
+        None
+    }
+
+    /// Single-word P2P channel (`H512_FUSED_FLAG0`) for the fused TP=2 `rot_in = 512` decode back half.
+    fn h512_fused_channel(&mut self, ems: &[Emitter<'_>]) -> Option<Vec<H512Chan>> {
         let _ = ems;
         None
     }
@@ -2134,7 +2162,10 @@ pub struct Emitter<'d> {
     /// Multi-rot_in (`tqd_rot`): routed expert `down` input rotation block size (`256` default,
     /// `128` local wave-H128, `512` TP=2 cross-rank H512 butterfly).
     pub tqd_down_rot_in: u32,
-    /// Multi-rot_in (`tqd_rot`): P2P channel for the NEXT `moe_experts_tqd4` with `rot_in == 512`.
+    /// Whether the loaded `tqd4_back` plugin exports the fused TP=2 `rot_in = 512` back-half
+    /// (`tqdmix_back::tqd4_back_h2_{far_,}tk_r512`).
+    pub tqd_has_r512_back: bool,
+    /// Multi-rot_in (`tqd_rot`): P2P channel for the NEXT `moe_experts_tqd4` or `moe_back_tqd4` with `rot_in == 512`.
     pub h512_next: Option<H512Chan>,
     /// FN137 which-path counter (`fnar137`): back halves that carried the MoE-out reduce.
     pub ar_far: u64,
@@ -2783,6 +2814,7 @@ impl<'d> Emitter<'d> {
             rp_next: None,
             far_next: None,
             tqd_down_rot_in: 256,
+            tqd_has_r512_back: false,
             h512_next: None,
             ar_far: 0,
             ar_far_saved: 0,
@@ -2852,6 +2884,28 @@ impl<'d> Emitter<'d> {
             cc.m / cc.w
         } else {
             cc.m
+        }
+    }
+
+    /// Max decode/verify rows served by the single-window fused TP=2 `rot_in = 512` back-half
+    /// (`16 * 8 = 128` routes <= `2,048` padded rows = `1 MiB` `H512_CHUNK_BYTES`).
+    pub const R512_FUSED_MAX_ROWS: u32 = 16;
+
+    /// Effective MoE train for a target step of `m` rows -- the single predicate shared by
+    /// `emit_layer` and `declared_form_qsa` so launch accounting always matches emitted ops.
+    #[must_use]
+    pub fn effective_moe_train(&self, m: u32) -> MoeTrain {
+        if self.dims.xtq
+            && self.tqd_down_rot_in != 256
+            && self.dims.x_inter() != 512
+            && !(self.dims.h == 2560 && self.dims.x_inter() == 640)
+            && !(self.tqd_down_rot_in == 512
+                && self.tqd_has_r512_back
+                && m <= Self::R512_FUSED_MAX_ROWS)
+        {
+            MoeTrain::Legacy
+        } else {
+            self.moe_train
         }
     }
 
@@ -7241,7 +7295,8 @@ impl<'d> Emitter<'d> {
             && self.route_form == moe::RouteForm::Dpp
             && std::env::var("SABER_QW4_FRONT10").as_deref() != Ok("0")
             && self.d.get(saber_kernels::qw4::FRONT10).is_ok();
-        let front = wide_front || (fused && moe_block_front(self.moe_train, true, m as u32));
+        let front = wide_front
+            || (fused && moe_block_front(self.effective_moe_train(m as u32), true, m as u32));
         if !front {
             self.gemm(
                 "moe.router",
@@ -9207,6 +9262,14 @@ impl<'d> Emitter<'d> {
         if let Some(ch) = &far {
             args.push(Arg::Blob(ch.blob(red)));
         }
+        let r512_fused = !i512 && self.tqd_down_rot_in == 512 && self.tqd_has_r512_back;
+        if r512_fused {
+            let h512 = self
+                .h512_next
+                .take()
+                .context("moe_back_tqd4 (rot_in=512): missing H512 P2P channel")?;
+            args.push(Arg::Blob(h512.blob()));
+        }
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
                 ("moe.gu", gu, pcap * gun * 2),
@@ -9233,6 +9296,8 @@ impl<'d> Emitter<'d> {
         };
         let back_sym = if i512 {
             moe::TQD4_BACK_I512_SYMBOL
+        } else if r512_fused {
+            moe::tqd4_back_r512_symbol(far.is_some())
         } else {
             moe::tqd4_back_symbol(far.is_some())
         };
@@ -10107,12 +10172,11 @@ pub fn emit_layer(
             em.pregate_gemm(mm.bi, next, log + pregate_slot(1, u64::from(l) + 1), m)?;
         }
         // FN30: the target's MoE block at a decode / verify step of <= 64 rows runs FN26's
-        // fused train (the drafter's bf16 experts and prefill chunks keep the seven)
+        // fused train (the drafter's bf16 experts and prefill chunks keep the seven); TP=2
+        // `rot_in = 512` caps the single-window fused path at `R512_FUSED_MAX_ROWS` (16) and
+        // falls back cleanly to the chunked `Legacy` train above that via `effective_moe_train`.
         let fused = !lws[r].mtp
-            && (em.tqd_down_rot_in == 256
-                || em.dims.x_inter() == 512
-                || (em.dims.h == 2560 && em.dims.x_inter() == 640))
-            && moe_block_fused(em.moe_train, cc[r].decode, m as u32);
+            && moe_block_fused(em.effective_moe_train(m as u32), cc[r].decode, m as u32);
         if !lws[r].mtp {
             em.moe_blocks[usize::from(!fused)] += 1;
         }
@@ -10193,9 +10257,13 @@ pub fn emit_layer(
     }
     if tp2 && !lws[0].mtp && ems.iter().all(|e| e.dims.xtq && e.tqd_down_rot_in == 512) {
         let red = ar.as_mut().context("TP=2 rot_in=512 needs the reduce")?;
-        let ch = red
-            .h512_channel(ems)
-            .context("TP=2 rot_in=512: H512 P2P channel unavailable")?;
+        let ch = if fuseds.iter().all(|f| *f) {
+            red.h512_fused_channel(ems)
+                .context("TP=2 rot_in=512: fused H512 P2P channel unavailable")?
+        } else {
+            red.h512_channel(ems)
+                .context("TP=2 rot_in=512: H512 P2P channel unavailable")?
+        };
         for (r, em) in ems.iter_mut().enumerate() {
             em.h512_next = Some(ch[r]);
         }

@@ -3089,13 +3089,13 @@ fn run_rank(
             (
                 saber_kernels::moe::PLUGIN_FN_TQDMIX,
                 saber_kernels::moe::PLUGIN_FN_TQDMIX_BACK,
-                "Flash-Next (H=2560, I=640, EP=2) mixed-bitrate {t3..t6} -- loading fn_tqdmix / fn_tqdmix_back",
+                "Flash-Next (H=2560, I=640, EP=2) mixed-bitrate {t2..t6, plain8} -- loading fn_tqdmix / fn_tqdmix_back",
             )
         } else {
             (
                 saber_kernels::moe::PLUGIN_TQDMIX,
                 saber_kernels::moe::PLUGIN_TQDMIX_BACK,
-                "mixed-bitrate {t3..t6} routed experts -- loading tqdmix / tqdmix_back (n4_g8 + w4n2 down-epi, 4 WGs/CU)",
+                "mixed-bitrate {t2..t6, plain8} routed experts -- loading tqdmix / tqdmix_back (n4_g8 + w4n2 down-epi, 4 WGs/CU)",
             )
         };
         decls.overlay_manifest(prebuilt, front, saber_kernels::moe::PLUGIN_TQD4)?;
@@ -3927,7 +3927,10 @@ fn run_rank(
         tp.band_slots = cap;
         tp.bounce_slots = super::run::FN_MEM_VALVE_BOUNCE;
     }
-    let compact_plan = if (t46 || recs.exl3().is_some())
+    let compact_plan = if ((!is_fn
+        && f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
+        && recs.fitq().is_some())
+        || recs.exl3().is_some())
         && tp.vram_slots >= h.layers * h.experts
         && tp.ram_slots == 0
         && !valve
@@ -3954,8 +3957,10 @@ fn run_rank(
         let padded = h.stride * u64::from(tp.vram_slots.max(1));
         let (tag, kind) = if f.experts_fmt() == saber_mem::xtier::XtierFormat::Exl3 {
             ("exl3", "EXL3")
-        } else {
+        } else if t46 {
             ("fitq", "{t4,t6}")
+        } else {
+            ("fitq", "{t2..t6,plain8}")
         };
         println!(
             "{tag} rank{rank}: compact {kind} VRAM slab {:.2} GiB (vs {:.2} GiB padded; reclaimed {:.2} GiB/rank)",
@@ -5115,18 +5120,37 @@ fn run_rank(
         .unwrap_or(256);
     em.tqd_down_rot_in = tqd_down_rot_in;
     let fn_i640_ep = dm.h == 2560 && dm.x_inter() == 640;
-    em.moe_train = if dm.xtq && tqd_down_rot_in != 256 && !fn_i640_ep && dm.x_inter() != 512 {
+    let r512_fused_env = std::env::var("SABER_TQD_R512_FUSED")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let tqd_r512_fused = r512_fused_env
+        && dm.xtq
+        && tqd_down_rot_in == 512
+        && !fn_i640_ep
+        && dm.x_inter() == 256
+        && fitq_file
+            .as_ref()
+            .is_some_and(|fq| !fq.routed_codes_subset_t46());
+    em.tqd_has_r512_back = tqd_r512_fused;
+    em.moe_train = if dm.xtq
+        && tqd_down_rot_in != 256
+        && !tqd_r512_fused
+        && !fn_i640_ep
+        && dm.x_inter() != 512
+    {
         super::exec::MoeTrain::Legacy
     } else {
         f.fn_moe_train
     };
     if dm.xtq && tqd_down_rot_in != 256 && !fn_i640_ep && dm.x_inter() != 512 && rank == 0 {
         println!(
-            "fitq: routed down rot_in={tqd_down_rot_in} (TP=2 ih=256) -> {} on tqd_rot",
-            if tqd_down_rot_in == 512 {
-                "exact cross-rank Hadamard-512 butterfly"
+            "fitq: routed down rot_in={tqd_down_rot_in} (TP=2 ih=256) -> {}",
+            if tqd_r512_fused {
+                "fused cross-rank Hadamard-512 back-half (decode T<=16, +FAR) + tqd_rot (prefill)"
+            } else if tqd_down_rot_in == 512 {
+                "exact cross-rank Hadamard-512 butterfly on tqd_rot"
             } else {
-                "local wave Hadamard-128"
+                "local wave Hadamard-128 on tqd_rot"
             }
         );
     }
@@ -8883,8 +8907,15 @@ fn layer(
     } else {
         saber_model::qwen4_exp::layer_graph::Form::Prefill
     };
-    let want =
-        plan::declared_form_qsa(em.rules, l, em.dims.tp, m, form, em.qsa_sparse(&cc), em.moe_train)
+    let want = plan::declared_form_qsa(
+        em.rules,
+        l,
+        em.dims.tp,
+        m,
+        form,
+        em.qsa_sparse(&cc),
+        em.effective_moe_train(m),
+    )
         + if (cc.decode || em.t8_prefill) && lw[0].t8.is_some() {
             super::exec::T8_LAYER_EXTRA
         } else {
@@ -25887,6 +25918,18 @@ fn serve_rank(
         }
         if let Some(peer) = &rk.peer {
             peer.rendezvous("fn.ckpt.released")?;
+        }
+    }
+    if let Some(fq) = recs.fitq() {
+        if rk.rank == 0 {
+            let dropped = fq.drop_non_ple_page_cache();
+            println!(
+                "fnpleres rank0: released {:.2} GB of boot FITQ weight page cache",
+                dropped as f64 / 1e9
+            );
+        }
+        if let Some(peer) = &rk.peer {
+            peer.rendezvous("fn.fitq.released")?;
         }
     }
     if f.fn_ple_resident {

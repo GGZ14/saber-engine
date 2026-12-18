@@ -983,7 +983,7 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
     ),
     (
         "tqdmix",
-        "FITQ-I2 Qwen4 experts: the generic-by-code (t3..t6) tqd routed-expert bodies + route glue \
+        "FITQ-I2 Qwen4 experts: the generic-by-code (t2..t6, plain8) tqd routed-expert bodies + route glue \
          of a tag-5 FITQ tier, generated from tqd4 by tools/gen_tqdmix.py (`--fn-experts-fmt \
          tqdmix`, answering under the tqd4 names) -- named by the Flash-Next emitter, never a 27B \
          registry row",

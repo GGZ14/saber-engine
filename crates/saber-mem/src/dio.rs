@@ -695,6 +695,24 @@ pub fn fadvise_dontneed(path: &Path) {
     }
 }
 
+/// Hint to the OS page cache that clean pages in `[offset, offset + len)` of `file` are no longer
+/// needed (`POSIX_FADV_DONTNEED`). Best-effort: ignores errors and empty ranges.
+pub fn fadvise_dontneed_range(file: &File, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let Ok(off) = libc::off_t::try_from(offset) else {
+        return;
+    };
+    let Ok(n) = libc::off_t::try_from(len) else {
+        return;
+    };
+    // SAFETY: `file.as_raw_fd()` is a live open read-only file descriptor and `off`/`n` are non-negative.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), off, n, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
 impl Drop for RoMap {
     fn drop(&mut self) {
         // SAFETY: exactly the pointer/length `mmap` returned; no borrow outlives `&self`.

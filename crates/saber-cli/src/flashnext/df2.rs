@@ -1180,15 +1180,7 @@ impl Df2 {
                 Df2Source::Pack { pack, man } => rec_bytes(pack, man, name, 2),
                 Df2Source::Fitq(fq) => {
                     let t = fq.tensor(name)?;
-                    if t.kind == saber_mem::fitq::FitqKind::Exact {
-                        Ok((fq.read_part(name, "data")?, t.shape.clone()))
-                    } else {
-                        let (w, n, k) = fq.decode_matrix_f32(name)?;
-                        Ok((
-                            saber_mem::fitq::f32_slice_to_bf16_bytes(&w),
-                            vec![n as u64, k as u64],
-                        ))
-                    }
+                    Ok((fq.decode_tensor_bf16(name)?, t.shape.clone()))
                 }
             }
         };
@@ -1406,17 +1398,24 @@ impl Df2 {
             let p = format!("layers.{li}.");
             let g = |s: &str| format!("{p}{s}");
             let layer_native_tq = match &src {
-                Df2Source::Fitq(fq) => [
-                    "self_attn.q_proj.weight",
-                    "self_attn.k_proj.weight",
-                    "self_attn.v_proj.weight",
-                    "self_attn.o_proj.weight",
-                    "mlp.gate_proj.weight",
-                    "mlp.up_proj.weight",
-                    "mlp.down_proj.weight",
-                ]
-                .iter()
-                .all(|s| native_tq_ok(fq, &g(s))),
+                Df2Source::Fitq(fq) => {
+                    let all_ok = [
+                        "self_attn.q_proj.weight",
+                        "self_attn.k_proj.weight",
+                        "self_attn.v_proj.weight",
+                        "self_attn.o_proj.weight",
+                        "mlp.gate_proj.weight",
+                        "mlp.up_proj.weight",
+                        "mlp.down_proj.weight",
+                    ]
+                    .iter()
+                    .all(|s| native_tq_ok(fq, &g(s)));
+                    let code_of = |s: &str| fq.tensor(&g(s)).ok().and_then(|t| t.code);
+                    all_ok
+                        && code_of("self_attn.q_proj.weight") == code_of("self_attn.k_proj.weight")
+                        && code_of("self_attn.q_proj.weight") == code_of("self_attn.v_proj.weight")
+                        && code_of("mlp.gate_proj.weight") == code_of("mlp.up_proj.weight")
+                }
                 Df2Source::Pack { .. } => false,
             };
             let (qkv, o, gu, down, layer_tq) = if layer_native_tq {

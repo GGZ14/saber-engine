@@ -29,7 +29,7 @@ use saber_mem::expert_tier::Placement;
 use saber_mem::flashnext_budget::geometry;
 use saber_mem::xtier::{
     record_layout, record_layout_exl3, record_layout_macaq, record_layout_nvfp4,
-    record_layout_tqd4, record_layout_tqdmix, XtierFormat, XtierHeader,
+    record_layout_tqd4, record_layout_tqdmix, record_layout_tqdmix_bpw, XtierFormat, XtierHeader,
 };
 
 use super::model::Owned;
@@ -283,15 +283,21 @@ impl XGeom {
         Self::of_fitq_tp(2)
     }
 
-    /// Native FITQ `TqdMix` expert geometry for `tp ∈ {1, 2}`.
+    /// Native FITQ `TqdMix` expert geometry for `tp ∈ {1, 2}` (default `max_bpw = 6`).
     #[must_use]
     pub fn of_fitq_tp(tp: u32) -> XGeom {
+        Self::of_fitq_tp_bpw(tp, 6)
+    }
+
+    /// Native FITQ `TqdMix` expert geometry for `tp ∈ {1, 2}` with stream slots sized for `max_bpw`.
+    #[must_use]
+    pub fn of_fitq_tp_bpw(tp: u32, max_bpw: u64) -> XGeom {
         let ih = if tp == 1 {
             u64::from(super::boot_geom().moe_inter)
         } else {
             xsplit::geo_inter_h()
         };
-        let (_, _, stride) = record_layout_tqdmix(xsplit::geo_hidden(), ih);
+        let (_, _, stride) = record_layout_tqdmix_bpw(xsplit::geo_hidden(), ih, max_bpw);
         let records = xsplit::geo_layers() * xsplit::geo_experts();
         XGeom {
             tp2: tp == 2,
@@ -306,8 +312,15 @@ impl XGeom {
     /// e.g. Flash-Next H=2560, I=640 where `rot_in=128` and `rot_out=128` stay 100% rank-local).
     #[must_use]
     pub fn of_fitq_ep() -> XGeom {
+        Self::of_fitq_ep_bpw(6)
+    }
+
+    /// Native FITQ `TqdMix` EP=2 whole-expert geometry with stream slots sized for `max_bpw`.
+    #[must_use]
+    pub fn of_fitq_ep_bpw(max_bpw: u64) -> XGeom {
         let g = super::boot_geom();
-        let (_, _, stride) = record_layout_tqdmix(u64::from(g.hidden), u64::from(g.moe_inter));
+        let (_, _, stride) =
+            record_layout_tqdmix_bpw(u64::from(g.hidden), u64::from(g.moe_inter), max_bpw);
         let local_experts = u64::from(g.experts) / 2;
         let records = u64::from(g.layers) * local_experts;
         XGeom {
@@ -354,25 +367,28 @@ impl XGeom {
     pub fn of_tp(f: &FnFlags, pack: &Path, tp: u32) -> anyhow::Result<XGeom> {
         // Option A native FITQ: directly derive TqdMix geometry without on-disk .xtier files.
         if saber_mem::fitq::is_fitq_source(pack) {
+            let max_bpw = saber_mem::fitq::resolve_fitq_target(pack)
+                .and_then(|(fp, _)| saber_mem::fitq::FitqFile::open(&fp).ok())
+                .map_or(6, |fq| if fq.routed_has_plain8() { 8 } else { 6 });
             if tp == 1 {
                 ensure!(
                     f.experts_fmt() == XtierFormat::TqdMix,
                     "native FITQ TP=1 boot requires --fn-experts-fmt tqdmix"
                 );
-                return Ok(XGeom::of_fitq_tp(1));
+                return Ok(XGeom::of_fitq_tp_bpw(1, max_bpw));
             }
             if !f.experts_tp2() && super::boot_geom().is_flashnext() {
                 ensure!(
                     f.experts_fmt() == XtierFormat::TqdMix,
                     "native FITQ Flash-Next EP=2 boot requires --fn-experts-fmt tqdmix"
                 );
-                return Ok(XGeom::of_fitq_ep());
+                return Ok(XGeom::of_fitq_ep_bpw(max_bpw));
             }
             ensure!(
                 f.experts_fmt() == XtierFormat::TqdMix && f.experts_tp2(),
                 "native FITQ boot requires --fn-experts-fmt tqdmix --fn-experts tp2"
             );
-            return Ok(XGeom::of_fitq_tp(2));
+            return Ok(XGeom::of_fitq_tp_bpw(2, max_bpw));
         }
         // Native EXL3 v2: directly derive Exl3 geometry without on-disk .xtier files (`tp ∈ {1, 2}`).
         if saber_mem::exl3::is_exl3_source(pack) {

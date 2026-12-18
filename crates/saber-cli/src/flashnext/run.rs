@@ -5489,7 +5489,7 @@ fn gate_a(
                 q.m,
                 saber_model::qwen4_exp::layer_graph::Form::Prefill,
                 em.qsa_sparse(&q.cc),
-                em.moe_train,
+                em.effective_moe_train(q.m),
             );
             if o.launches != want {
                 launch_bad.push(format!(
@@ -8505,7 +8505,7 @@ fn engine_tp2(
                             m,
                             saber_model::qwen4_exp::layer_graph::Form::Prefill,
                             ems[0].qsa_sparse(&cc[0]),
-                            ems[0].moe_train,
+                            ems[0].effective_moe_train(m),
                         );
                         ensure!(
                             outs[0].launches == want && outs[1].launches == want,
@@ -9706,6 +9706,16 @@ mod tests {
         assert!(clear(
             super::super::dev::H512_FLAG0,
             super::super::dev::H512_FLAG0 + super::super::dev::H512_BLOCKS,
+            &seqs
+        ));
+        assert!(clear(
+            super::super::dev::H512_FUSED_FLAG0,
+            super::super::dev::H512_FUSED_FLAG0 + 1,
+            &flags
+        ));
+        assert!(clear(
+            super::super::dev::H512_FUSED_FLAG0,
+            super::super::dev::H512_FUSED_FLAG0 + 1,
             &seqs
         ));
         let man = saber_kernels::manifest::Manifest::load(

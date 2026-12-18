@@ -1202,6 +1202,16 @@ pub fn tqd4_back_symbol(far: bool) -> &'static str {
         "tqd4_back_h2_tk"
     }
 }
+/// Fused TP=2 `rot_in = 512` back half in `tqdmix_back` (cross-rank Hadamard-512 P2P fused inside
+/// the persistent MoE back half, with or without FN137's fused AllReduce).
+#[must_use]
+pub fn tqd4_back_r512_symbol(far: bool) -> &'static str {
+    if far {
+        "tqd4_back_h2_far_tk_r512"
+    } else {
+        "tqd4_back_h2_tk_r512"
+    }
+}
 /// TQD-D: the 1-D grid of [`tqd4_back_symbol`]: the gate ticket, 2 T token rows (MACaQ + tqd4),
 /// [`tqd4_back_gut`] gate_up workgroups a tile, 16 down workgroups a tile (H 2,048 / 128).
 #[must_use]

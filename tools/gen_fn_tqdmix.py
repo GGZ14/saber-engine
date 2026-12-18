@@ -13,7 +13,7 @@ Derived from `tqdmix.hip` and `tqdmix_back.hip` with Flash-Next's exact EP=2 who
       words   0.. 40: `gate_up.out_signs` (1280 bits: gate 0..639, up 640..1279)
       words  40..120: `down.out_signs`    (2560 bits)
       words 120..140: `down.sign_in`      (640 bits)
-  - Codes: `{t3, t3p5, t4, t5, t6}` (meta idx 2..6)
+  - Codes: `{t2, t2p5, t3, t3p5, t4, t5, t6, plain8}` (meta idx 0..7)
   - `MX_TOPK = 10`, `NBD = 20`, `NBG = 10`, shared-expert `m7_silu_row_wave` `MAXG = 3` (I = 640).
 
 Usage:
@@ -284,7 +284,7 @@ extern "C" __global__ __launch_bounds__(256) void tqd4_epi_t256(
 
 
 # K-chunked (BK=8, 5 chunks = 40 tiles = K=640) 4-wave 2-N-tile/wave prefill down + folded H_128 epilogue.
-# LDS = 8,704 B (4 WGs/CU), weight registers = a0[8] + a1[8] (32 VGPRs, zero spills across {t3..t6}).
+# LDS = 8,704 B (4 WGs/CU), weight registers = a0[8] + a1[8] (32 VGPRs, zero spills across {t2..t6, plain8}).
 FN_DN_PF_EPI_W4N2 = f'''
 extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
     const unsigned long long* __restrict__ recs, const int* __restrict__ tab,
@@ -292,7 +292,6 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
     const float* __restrict__ sx, const int* __restrict__ sa,
     unsigned short* __restrict__ Y, const unsigned long long* __restrict__ xdn) {{
   constexpr int K = 640, KT = 40, BK = 8, NCH = 5, SX_STR = 144;
-  constexpr u32 WOFF = {DN_WOFF}u, SOFF = {DN_SOFF}u;
   __shared__ __attribute__((aligned(16))) union {{
     unsigned short L16[32 * T4I_LS];
     signed char sX[32 * SX_STR];
@@ -308,11 +307,13 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
 
   const int us = __builtin_amdgcn_readfirstlane(slot);
   const char* rec = (const char*)recs[us];
+  const char* meta_ = (const char*)recs[us + 2];
+  const u32 woff_ = mix_woff<false>(rec, meta_);
   const int nt0 = nb * 8 + wave * 2, nt1 = nt0 + 1;
-  const int cd = mix_code<false>(rec);
-  const float ku_ = mix_ku<false>(rec);
-  const int c256_i32 = (int)mix_centre(cd);
-  const _Float16* srow = (const _Float16*)(rec + SOFF);
+  const int cd = mix_code<false>(meta_);
+  const float ku_ = mix_ku<false>(meta_);
+  const long long c256_ = mix_centre(cd);
+  const _Float16* srow = (const _Float16*)(rec + mix_soff<false, 2560, 640>(rec, meta_));
   const uint4 sr0 = *reinterpret_cast<const uint4*>(srow + 16 * nt0 + 8 * h);
   const uint4 sr1 = *reinterpret_cast<const uint4*>(srow + 16 * nt1 + 8 * h);
   const u32* __restrict__ sig = (const u32*)(uintptr_t)xdn[us + 2] + 40;
@@ -323,11 +324,12 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
     const bool has1 = (tb + 1) < ntt;
     v8i acc00 = {{0, 0, 0, 0, 0, 0, 0, 0}}, acc01 = {{0, 0, 0, 0, 0, 0, 0, 0}};
     v8i acc10 = {{0, 0, 0, 0, 0, 0, 0, 0}}, acc11 = {{0, 0, 0, 0, 0, 0, 0, 0}};
-    auto run_chunks = [&](auto cdc_) {{
+    auto run_chunks = [&](auto cdc_, int cd_v) {{
       constexpr int CD = decltype(cdc_)::value;
-      const PlanM<CD> P(lane);
-      const __amdgpu_buffer_rsrc_t ws0 = RSRC(t4b_uni(rec + WOFF + (size_t)nt0 * KT * MixC<CD>::tb));
-      const __amdgpu_buffer_rsrc_t ws1 = RSRC(t4b_uni(rec + WOFF + (size_t)nt1 * KT * MixC<CD>::tb));
+      const int tb_ = mix_tb<CD>(cd_v);
+      const PlanM<CD> P(lane, cd_v);
+      const __amdgpu_buffer_rsrc_t ws0 = RSRC(t4b_uni(rec + woff_ + (size_t)nt0 * KT * tb_));
+      const __amdgpu_buffer_rsrc_t ws1 = RSRC(t4b_uni(rec + woff_ + (size_t)nt1 * KT * tb_));
       for (int ch = 0; ch < NCH; ++ch) {{
         const int k0_tile = ch * BK;
         const int k0_byte = ch * (BK * 16);
@@ -346,14 +348,14 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
         for (int j0_ = 0; j0_ < BK; j0_ += CS_) {{
           u32 w[CS_][MixC<CD>::nl];
 #pragma unroll
-          for (int jj_ = 0; jj_ < CS_; jj_++) ldwm<CD>(ws0, (k0_tile + j0_ + jj_) * MixC<CD>::tb, P, w[jj_]);
+          for (int jj_ = 0; jj_ < CS_; jj_++) ldwm<CD>(ws0, (k0_tile + j0_ + jj_) * tb_, P, w[jj_]);
 #pragma unroll
           for (int jj_ = 0; jj_ < CS_; jj_++) a0[j0_ + jj_] = fragm<CD>(w[jj_], P);
         }}
         for (int j0_ = 0; j0_ < BK; j0_ += CS_) {{
           u32 w[CS_][MixC<CD>::nl];
 #pragma unroll
-          for (int jj_ = 0; jj_ < CS_; jj_++) ldwm<CD>(ws1, (k0_tile + j0_ + jj_) * MixC<CD>::tb, P, w[jj_]);
+          for (int jj_ = 0; jj_ < CS_; jj_++) ldwm<CD>(ws1, (k0_tile + j0_ + jj_) * tb_, P, w[jj_]);
 #pragma unroll
           for (int jj_ = 0; jj_ < CS_; jj_++) a1[j0_ + jj_] = fragm<CD>(w[jj_], P);
         }}
@@ -382,18 +384,19 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
       }}
     }};
     switch (cd) {{
-      case 2: run_chunks(MixIC<2>{{}}); break;
-      case 3: run_chunks(MixIC<3>{{}}); break;
-      case 4: run_chunks(MixIC<4>{{}}); break;
-      case 5: run_chunks(MixIC<5>{{}}); break;
-      case 6: run_chunks(MixIC<6>{{}}); break;
+      case 0: case 1: case 2: run_chunks(MixIC<2>{{}}, cd); break;
+      case 3: run_chunks(MixIC<3>{{}}, 3); break;
+      case 4: run_chunks(MixIC<4>{{}}, 4); break;
+      case 5: run_chunks(MixIC<5>{{}}, 5); break;
+      case 6: run_chunks(MixIC<6>{{}}, 6); break;
+      case 7: run_chunks(MixIC<7>{{}}, 7); break;
       default: __builtin_trap();
     }}
     const int tok0 = 16 * tb + lrow0;
     if (tok0 < cnt) {{
       const int xrow0 = rows[r0 + tok0];
       const float s0 = sx[xrow0];
-      const int z0 = c256_i32 * sa[xrow0];
+      const long long z0 = c256_ * (long long)sa[xrow0];
       t4i_epi_l16_srow_mix(acc00, nt0, h, lrow0, s0, z0, sr0, sh.L16, ku_);
       t4i_epi_l16_srow_mix(acc01, nt1, h, lrow0, s0, z0, sr1, sh.L16, ku_);
     }}
@@ -402,7 +405,7 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
       if (tok1 < cnt) {{
         const int xrow1 = rows[r0 + tok1];
         const float s1 = sx[xrow1];
-        const int z1 = c256_i32 * sa[xrow1];
+        const long long z1 = c256_ * (long long)sa[xrow1];
         t4i_epi_l16_srow_mix(acc10, nt0, h, lrow1, s1, z1, sr0, sh.L16, ku_);
         t4i_epi_l16_srow_mix(acc11, nt1, h, lrow1, s1, z1, sr1, sh.L16, ku_);
       }}
@@ -418,12 +421,15 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
 
 def build_fn_tqdmix():
     src = open(os.path.join(HIP, "tqdmix.hip")).read()
-    src = replace_exact(src, "787456u", f"{META_OFF}u", 2, "fn_tqdmix META")
-    src = replace_exact(src, "787456", f"{META_OFF}", 1, "fn_tqdmix META comment")
     src = replace_exact(src, "<512, 2048, 0u, 786432u,", f"<1280, 2560, {GU_WOFF}u, {GU_SOFF}u,", 6, "fn_tqdmix gu")
     src = replace_exact(src, "<2048, 256, 787712u, 1180928u,", f"<2560, 640, {DN_WOFF}u, {DN_SOFF}u,", 6, "fn_tqdmix dn")
 
-    # Replace everything from `extern "C" __global__ __launch_bounds__(256) void tqd4_tok_t256` to EOF with Flash-Next glue.
+    # Drop Qwen4 TP=1 `_i512` wrappers (not used by Flash-Next EP=2).
+    i512_start = src.index("// TP=1 (IH=512: N_gu=1024, K_dn=512)")
+    glue_sep = src.index("// ------------------------------------------------------------------------------------------------- the route glue")
+    src = src[:i512_start] + src[glue_sep:]
+
+    # Replace everything from `// The token rows a layer:` to EOF with Flash-Next glue.
     marker = '// The token rows a layer:'
     idx = src.index(marker)
     src = src[:idx] + FN_TQDM_GLUE
@@ -431,7 +437,7 @@ def build_fn_tqdmix():
     first = src.index("\n") + 1
     header = (
         "// GENERATED by tools/gen_fn_tqdmix.py from tqdmix.hip -- do not edit.\n"
-        "// Flash-Next (`qwen4_exp`, H=2560, I=640, EP=2 whole experts) mixed-bitrate {t3..t6} FITQ bodies.\n"
+        "// Flash-Next (`qwen4_exp`, H=2560, I=640, EP=2 whole experts) mixed-bitrate {t2..t6, plain8} FITQ bodies.\n"
     )
     return header + src[first:]
 
@@ -439,26 +445,22 @@ def build_fn_tqdmix():
 def build_fn_tqdmix_back():
     src = open(os.path.join(HIP, "tqdmix_back.hip")).read()
 
-    # 1. Record offsets (META)
-    src = replace_exact(src, "787456u", f"{META_OFF}u", 2, "back META")
-    src = replace_exact(src, "787456", f"{META_OFF}", 1, "back META comment")
-
-    # 2. Shared-expert wave SiLU: I = 640 needs MAXG = 3 (3 * 32 * 8 = 768 >= 640).
+    # 1. Shared-expert wave SiLU: I = 640 needs MAXG = 3 (3 * 32 * 8 = 768 >= 640).
     src = replace_exact(src, "constexpr int MAXG = 2;", "constexpr int MAXG = 3;", 1, "MAXG")
 
-    # 3. Combine slice: MX_TOPK = 10, H = 2560.
+    # 2. Combine slice: MX_TOPK = 10, H = 2560.
     src = replace_exact(src, "#define MX_TOPK 8", "#define MX_TOPK 10", 1, "MX_TOPK")
     src = replace_exact(src, "  constexpr int H = 2048;\n  const int sh0 = meta[2];",
                         "  constexpr int H = 2560;\n  const int sh0 = meta[2];", 1, "combine H")
 
-    # 4. far_exchange: W16 = 2560 / 8.
+    # 3. far_exchange: W16 = 2560 / 8.
     src = replace_exact(src, "constexpr int W16 = 2048 / 8;", "constexpr int W16 = 2560 / 8;", 1, "far W16")
 
-    # 5. Inject Flash-Next H=2560/I=640 wave helpers right after `q8c`.
+    # 4. Inject Flash-Next H=2560/I=640 wave helpers right after `q8c`.
     q8_end = "  return (int)fminf(fmaxf(rintf(__fdiv_rn(v, s)), -127.f), 127.f);\n}\n"
     src = replace_exact(src, q8_end, q8_end + FN_TOK_HELPERS, 1, "inject helpers")
 
-    # 6. `t4b_epi_block`: stride 2560.
+    # 5. `t4b_epi_block`: stride 2560.
     src = replace_exact(
         src,
         "*reinterpret_cast<uint2*>(Y + (size_t)(row0 + m) * 2048 + n0) = make_uint2(w[0], w[1]);",
@@ -467,14 +469,21 @@ def build_fn_tqdmix_back():
         "epi_block + t4i_epi_rows stride",
     )
 
-    # 7. `tqd4_back_impl`: H=2560, IH=640, NBG=10, NBD=20, GUT in {20, 10}, EP=2 whole expert.
-    old_back_head = (
-        "  constexpr int IH = 256, NBG = 2 * IH / 128, NBD = 2048 / 128, K = 2048;"
+    # 6. `tqd4_back_impl`: H=2560, IH=640, NBG=10, NBD=20, GUT in {20, 10}, EP=2 whole expert.
+    src = replace_exact(
+        src,
+        "template <int FMODE, int IH = 256, bool R512 = false>\n__device__ __forceinline__ void tqd4_back_impl(",
+        "template <int FMODE, int IH = 640, bool R512 = false>\n__device__ __forceinline__ void tqd4_back_impl(",
+        1,
+        "back template IH",
     )
-    new_back_head = (
-        "  constexpr int IH = 640, NBG = 2 * IH / 128, NBD = 2560 / 128, K = 2560;"
+    src = replace_exact(
+        src,
+        "  constexpr int NBG = 2 * IH / 128, NBD = 2048 / 128, K = 2048;",
+        "  constexpr int NBG = 2 * IH / 128, NBD = 2560 / 128, K = 2560;",
+        1,
+        "back consts",
     )
-    src = replace_exact(src, old_back_head, new_back_head, 1, "back consts")
 
     src = replace_exact(
         src,
@@ -511,33 +520,52 @@ def build_fn_tqdmix_back():
     )
 
     old_back_gu = (
-        "    else if (GUT == 32)\n"
-        "      t4b_body<512, 2048, 0u, 786432u, 8, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, j, 3 * e, M, row0,\n"
-        "                                                          reinterpret_cast<int *>(t4l), t4l, wait_tok);\n"
-        "    else if (GUT == 8)\n"
-        "      t4b_body<512, 2048, 0u, 786432u, 2, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 4 * j + (tid >> 6), 3 * e,\n"
-        "                                                          M, row0, reinterpret_cast<int *>(t4l), t4l, wait_tok);\n"
-        "    else\n"
-        "      t4b_body<512, 2048, 0u, 786432u, 1, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 8 * j + (tid >> 5), 3 * e,\n"
-        "                                                          M, row0, nullptr, t4l, wait_tok);"
+        "    } else if constexpr (IH == 256) {\n"
+        "      if (GUT == 8)\n"
+        "        t4b_body<512, 2048, 0u, 786432u, 2, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 4 * j + (tid >> 6), 3 * e,\n"
+        "                                                            M, row0, reinterpret_cast<int *>(t4l),\n"
+        "                                                            reinterpret_cast<unsigned short *>(t4l), wait_tok);\n"
+        "      else\n"
+        "        t4b_body<512, 2048, 0u, 786432u, 1, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 8 * j + (tid >> 5), 3 * e,\n"
+        "                                                            M, row0, nullptr,\n"
+        "                                                            reinterpret_cast<unsigned short *>(t4l), wait_tok);\n"
+        "    } else {\n"
+        "      if (GUT == 16)\n"
+        "        t4b_body<2 * IH, 2048, 0u, 0u, 2, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 4 * j + (tid >> 6), 3 * e,\n"
+        "                                                          M, row0, reinterpret_cast<int *>(t4l),\n"
+        "                                                          reinterpret_cast<unsigned short *>(t4l), wait_tok);\n"
+        "      else\n"
+        "        t4b_body<2 * IH, 2048, 0u, 0u, 1, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 8 * j + (tid >> 5), 3 * e,\n"
+        "                                                          M, row0, nullptr,\n"
+        "                                                          reinterpret_cast<unsigned short *>(t4l), wait_tok);\n"
+        "    }"
     )
     new_back_gu = (
-        "    else if (GUT == 20)\n"
+        "    } else if (GUT == 20) {\n"
         f"      t4b_body<1280, 2560, {GU_WOFF}u, {GU_SOFF}u, 2, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 4 * j + (tid >> 6), 3 * e,\n"
-        "                                                          M, row0, reinterpret_cast<int *>(t4l), t4l, wait_tok);\n"
-        "    else\n"
+        "                                                          M, row0, reinterpret_cast<int *>(t4l),\n"
+        "                                                          reinterpret_cast<unsigned short *>(t4l), wait_tok);\n"
+        "    } else {\n"
         f"      t4b_body<1280, 2560, {GU_WOFF}u, {GU_SOFF}u, 1, 1, true, false>(xgu, row_tok, XT, XS, XA, GU16, 8 * j + (tid >> 5), 3 * e,\n"
-        "                                                          M, row0, nullptr, t4l, wait_tok);"
+        "                                                          M, row0, nullptr,\n"
+        "                                                          reinterpret_cast<unsigned short *>(t4l), wait_tok);\n"
+        "    }"
     )
     src = replace_exact(src, old_back_gu, new_back_gu, 1, "back gu")
 
-    src = replace_exact(
-        src,
-        "      for (int m = tid >> 5; m < M; m += 8) t4b_silu_row_wave(row0 + m, GU16, sig, Q, QS, SAD, rank);",
-        "      for (int m = tid >> 5; m < M; m += 8) fn_silu_row_wave_i640_r128(row0 + m, GU16, sig, Q, QS, SAD);",
-        1,
-        "back silu",
+    old_back_silu = (
+        "      if constexpr (IH == 256) {\n"
+        "        for (int m = tid >> 5; m < M; m += 8) t4b_silu_row_wave(row0 + m, GU16, sig, Q, QS, SAD, rank);\n"
+        "      } else {\n"
+        "        const char *meta_e = (const char *)(uintptr_t)xgu[3 * (size_t)e + 2];\n"
+        "        const int rot_code = __builtin_amdgcn_readfirstlane((int)((*(const u32 *)(meta_e + 12u) >> 16) & 0xFFu));\n"
+        "        for (int m = tid >> 5; m < M; m += 8) t4b_silu_row_wave_i512(row0 + m, GU16, sig, Q, QS, SAD, rot_code);\n"
+        "      }"
     )
+    new_back_silu = (
+        "      for (int m = tid >> 5; m < M; m += 8) fn_silu_row_wave_i640_r128(row0 + m, GU16, sig, Q, QS, SAD);"
+    )
+    src = replace_exact(src, old_back_silu, new_back_silu, 1, "back silu")
 
     old_back_dn = (
         "  if (e == e_sh) {\n"
@@ -545,10 +573,40 @@ def build_fn_tqdmix_back():
         "                                            Y, 2048, IH, Pmax, nb, tile, 0, NBD, wait_silu);\n"
         "  } else {\n"
         "    const int row0 = tile_row0[tile], M = tile_rows[tile];\n"
-        "    t4b_body<2048, 256, 787712u, 1180928u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),\n"
-        "                                                            3 * e, M, row0, nullptr, t4l, wait_silu);\n"
-        "    __syncthreads();\n"
-        "    t4b_epi_block(Y16, (const u32 *)(uintptr_t)xdn[3 * (size_t)e + 2] + 32, row0, M, nb, t4l);\n"
+        "    unsigned short *const L16 = reinterpret_cast<unsigned short *>(t4l);\n"
+        "    if constexpr (R512) {\n"
+        "      if (nb == 0) {\n"
+        "        if (tid == 0) {\n"
+        "          int sv;\n"
+        "          while ((sv = __hip_atomic_load(r512_ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) == 0)\n"
+        "            __builtin_amdgcn_s_sleep(2);\n"
+        "          s_sl = sv;\n"
+        "        }\n"
+        "        __syncthreads();\n"
+        "        sar::acquire_opt(h512.acq);\n"
+        "        const u32 s_got = (u32)__builtin_amdgcn_readfirstlane(s_sl);\n"
+        "        const int4 *my_slot = h512.my_scr + (long)(s_got & 1u) * (long)h512.stride16;\n"
+        "        for (int m = tid >> 5; m < M; m += 8) t4b_h512_bfly_quant_row_wave(row0 + m, GU16, my_slot, Q, QS, SAD, rank);\n"
+        "        __syncthreads();\n"
+        "        if (tid == 0) {\n"
+        "          __threadfence();\n"
+        "          __hip_atomic_store(&sready[tile], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);\n"
+        "        }\n"
+        "        t4b_body<2048, 256, 787712u, 1180928u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),\n"
+        "                                                                  3 * e, M, row0, nullptr, L16, mx_nobar{});\n"
+        "      } else {\n"
+        "        t4b_body<2048, 256, 787712u, 1180928u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),\n"
+        "                                                                  3 * e, M, row0, nullptr, L16, wait_silu);\n"
+        "      }\n"
+        "    } else if constexpr (IH == 256) {\n"
+        "      t4b_body<2048, 256, 787712u, 1180928u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),\n"
+        "                                                                3 * e, M, row0, nullptr, L16, wait_silu);\n"
+        "    } else {\n"
+        "      t4b_body<2048, IH, 1u, 0u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),\n"
+        "                                                    3 * e, M, row0, nullptr, L16, wait_silu);\n"
+        "    }\n"
+        "    m3_bar();\n"
+        "    t4b_epi_block_hw16(Y16, (const u32 *)(uintptr_t)xdn[3 * (size_t)e + 2] + 32, row0, M, nb, L16);\n"
         "  }"
     )
     new_back_dn = (
@@ -557,15 +615,16 @@ def build_fn_tqdmix_back():
         "                                            Y, 2560, IH, Pmax, nb, tile, 0, NBD, wait_silu);\n"
         "  } else {\n"
         "    const int row0 = tile_row0[tile], M = tile_rows[tile];\n"
+        "    unsigned short *const L16 = reinterpret_cast<unsigned short *>(t4l);\n"
         f"    t4b_body<2560, 640, {DN_WOFF}u, {DN_SOFF}u, 1, 1, false, true>(xgu, nullptr, Q, QS, SAD, Y16, nb * 8 + (tid >> 5),\n"
-        "                                                            3 * e, M, row0, nullptr, t4l, wait_silu);\n"
-        "    __syncthreads();\n"
-        "    t4b_epi_block(Y16, (const u32 *)(uintptr_t)xdn[3 * (size_t)e + 2] + 40, row0, M, nb, t4l);\n"
+        "                                                            3 * e, M, row0, nullptr, L16, wait_silu);\n"
+        "    m3_bar();\n"
+        "    t4b_epi_block_hw16(Y16, (const u32 *)(uintptr_t)xdn[3 * (size_t)e + 2] + 40, row0, M, nb, L16);\n"
         "  }"
     )
     src = replace_exact(src, old_back_dn, new_back_dn, 1, "back dn")
 
-    # 8. Prefill wave glue: `tqd4_silu_w8_t256`, `tqd4_epi_w8_t256`.
+    # 7. Prefill wave glue: `tqd4_silu_w8_t256`, drop `tqd4_silu_w8_t256_i512`, update `tqd4_epi_w8_t256`.
     src = replace_exact(
         src,
         "  for (int m = threadIdx.x >> 5; m < M; m += 8) t4b_silu_row_wave(row0 + m, G, sig, Q, sc, sa, rank);",
@@ -573,6 +632,9 @@ def build_fn_tqdmix_back():
         1,
         "silu_w8",
     )
+    silu_i512_start = src.index('extern "C" __global__ __launch_bounds__(256) void tqd4_silu_w8_t256_i512(')
+    epi_w8_start = src.index('extern "C" __global__ __launch_bounds__(256) void tqd4_epi_w8_t256(')
+    src = src[:silu_i512_start] + src[epi_w8_start:]
     src = replace_exact(
         src,
         "  const u32* __restrict__ sig = (const u32*)(uintptr_t)xdn[3 * (size_t)e + 2] + 32;\n"
@@ -583,7 +645,7 @@ def build_fn_tqdmix_back():
         "epi_w8",
     )
 
-    # 9. `tqd4h_gu_pf_g16`: N=1280, K=2560, KT=160, KW=20, KH=80, G=16 (45 KiB LDS).
+    # 8. `tqd4h_gu_pf_g16`: N=1280, K=2560, KT=160, KW=20, KH=80, G=16 (45 KiB LDS).
     src = replace_exact(
         src,
         "  t4h_pf<512, 2048, 0u, 786432u, 16>(recs, tab, rows, X, sx, sa, Y);",
@@ -592,34 +654,34 @@ def build_fn_tqdmix_back():
         "t4h_pf",
     )
 
-    # 10. `t4i_epi_rows16_hw16_mix`: stride 2560.
+    # 9. `t4b_epi_block_hw16` + `t4i_epi_rows16_hw16_mix`: stride 2560.
     src = replace_exact(
         src,
         "*reinterpret_cast<uint4*>(Y + (size_t)(row0 + m) * 2048 + n0) = make_uint4(w[0], w[1], w[2], w[3]);",
         "*reinterpret_cast<uint4*>(Y + (size_t)(row0 + m) * 2560 + n0) = make_uint4(w[0], w[1], w[2], w[3]);",
-        1,
+        2,
         "hw16_mix stride",
     )
 
-    # 11. Replace `tqd4i_dn_pf_epi_w4n2` with K-chunked K=640 version (8,704 B LDS, zero spills).
-    dn_start = src.index('extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(')
-    dn_end = src.index('// 4-n-tile/WG (64 cols/WG')
+    # 10. Replace `tqd4i_dn_pf_epi_w4n2` (+ `_i512`) with K-chunked K=640 version (8,704 B LDS, zero spills).
+    dn_start = src.index('extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8, 12))) void tqd4i_dn_pf_epi_w4n2(')
+    dn_end = src.index('// 4-n-tile/WG (64 cols/WG)')
     src = src[:dn_start] + FN_DN_PF_EPI_W4N2 + "\n" + src[dn_end:]
 
-    # 12. Update `t4i_gu_db8_n4_mix_impl` for N=1280, K=2560, KT=160, BK=8, NCH=20, KH=80.
+    # 11. Update `t4i_gu_db8_n4_mix_impl` for N=1280, K=2560, KT=160, BK=8, NCH=20, KH=80.
     src = replace_exact(
         src,
-        "  constexpr int N = 512, K = 2048, KT = 128, BK = 8, NCH = KT / BK;",
-        "  constexpr int N = 1280, K = 2560, KT = 160, BK = 8, NCH = KT / BK;",
+        "template <int CD, int N = 512>",
+        "template <int CD, int N = 1280>",
         1,
-        "gu_n4 consts",
+        "gu_n4 N default",
     )
     src = replace_exact(
         src,
-        "  const _Float16* srow = (const _Float16*)(rec + 786432u);",
-        f"  const _Float16* srow = (const _Float16*)(rec + {GU_SOFF}u);",
+        "  constexpr int K = 2048, KT = 128, BK = 8, NCH = KT / BK;",
+        "  constexpr int K = 2560, KT = 160, BK = 8, NCH = KT / BK;",
         1,
-        "gu_n4 srow",
+        "gu_n4 consts",
     )
     src = replace_exact(
         src,
@@ -636,22 +698,27 @@ def build_fn_tqdmix_back():
         "gu_n4 kw_off",
     )
 
-    # 13. Remove Qwen4-only `tqd4i_dn_pf_epi`, `tqd4i_gu_pf_n2_g16`, `tqd4i_gu_pf_n2_g8` wrappers
-    # (their K=256 / 2*40KiB LDS templates are superseded by `tqd4i_dn_pf_epi_w4n2` and `tqd4i_gu_pf_n4_g8`).
-    old_unused = (
-        'extern "C" __global__ __launch_bounds__(256) void tqd4i_dn_pf_epi(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y, const unsigned long long* __restrict__ xdn) {\n'
-        '  t4i_dn_pf<2048, 256, 787712u, 1180928u>(recs, tab, rows, X, sx, sa, Y, xdn);\n'
-        '}\n\n'
-        'extern "C" __global__ __launch_bounds__(256) void tqd4i_gu_pf_n2_g16(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {\n'
-        '  t4i_gu_n2<512, 2048, 0u, 786432u, 16>(recs, tab, rows, X, sx, sa, Y);\n'
-        '}\n\n'
-        'extern "C" __global__ __launch_bounds__(256) void tqd4i_gu_pf_n2_g8(const unsigned long long* __restrict__ recs, const int* __restrict__ tab, const int* __restrict__ rows, const signed char* __restrict__ X, const float* __restrict__ sx, const int* __restrict__ sa, unsigned short* __restrict__ Y) {\n'
-        '  t4i_gu_n2<512, 2048, 0u, 786432u, 8>(recs, tab, rows, X, sx, sa, Y);\n'
-        '}\n'
+    # 12. Drop Qwen4-only `_i512` / `_r512` and old `t4i` wrappers, and use 8..12 waves/SIMD on Flash-Next
+    #     (where I=640 `fn_silu_row_wave_i640_r128` + `fn_tok_row_h2560_r512` need ~176 VGPR -> 2 WGs/CU, 0 spills).
+    gu_i512_start = src.index('extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) void tqd4i_gu_pf_n4_g8_i512(')
+    bk_start = src.index('extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 12))) void tqd4_back_h2_tk(')
+    src = src[:gu_i512_start] + src[bk_start:]
+    src = replace_exact(
+        src,
+        "__attribute__((amdgpu_waves_per_eu(12, 12)))",
+        "__attribute__((amdgpu_waves_per_eu(8, 12)))",
+        2,
+        "fn back waves_per_eu",
     )
-    src = replace_exact(src, old_unused, "", 1, "drop old t4i wrappers")
+    src = replace_exact(
+        src,
+        "constexpr int D = (MixC<CD>::nl > 3 ? 4 : 8), J = KT / NW, NG = J / D;",
+        "constexpr int D = 4, J = KT / NW, NG = J / D;",
+        1,
+        "fn back D=4 zero-spill",
+    )
 
-    # 14. Append whole-shared-expert prefill SiLU for I=640 (`macfn3_silu_hadi8_t64` has only 64
+    # 13. Append whole-shared-expert prefill SiLU for I=640 (`macfn3_silu_hadi8_t64` has only 64
     # threads = 512 cols and leaves cols 512..639 unwritten; this calls `m7_silu_row_wave` with
     # MAXG=3 so prefill and decode shared-expert math are bit-identical).
     src += (
@@ -674,7 +741,7 @@ def build_fn_tqdmix_back():
     first = src.index("\n") + 1
     header = (
         "// GENERATED by tools/gen_fn_tqdmix.py from tqdmix_back.hip -- do not edit.\n"
-        "// Flash-Next (`qwen4_exp`, H=2560, I=640, EP=2 whole experts) fused back-half & prefill FITQ bodies.\n"
+        "// Flash-Next (`qwen4_exp`, H=2560, I=640, EP=2 whole experts) fused back-half & prefill FITQ bodies ({t2..t6, plain8}).\n"
     )
     return header + src[first:]
 
