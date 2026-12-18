@@ -96,12 +96,10 @@ impl RequestShape<'_> {
         self.effective_choice().and_then(Value::as_str) == Some("none")
     }
 
-    /// `tool_choice` absent (with tools present that is the protocol's `"auto"`) or `"auto"`.
-    fn choice_is_auto(&self) -> bool {
-        match self.effective_choice() {
-            None => self.has_tools(),
-            Some(v) => v.as_str() == Some("auto"),
-        }
+    /// Tool calls never reach the client when `tool_choice: "none"` or the request sent no `tools`.
+    /// `"auto"`, `"required"`, and named function choices all allow parsed calls through.
+    fn strips_tool_calls(&self) -> bool {
+        self.choice_is_none() || !self.has_tools()
     }
 }
 
@@ -181,7 +179,7 @@ impl ServeParser {
             return None;
         }
         let tools: Vec<Value> = shape.tools.map(<[Value]>::to_vec).unwrap_or_default();
-        let strip_calls = shape.choice_is_none() || !(shape.has_tools() && shape.choice_is_auto());
+        let strip_calls = shape.strips_tool_calls();
         Some(Self {
             reasoning: None,
             tool: None,
@@ -231,7 +229,7 @@ impl ServeParser {
             reasoning,
             tool,
             tool_started: false,
-            strip_calls: shape.choice_is_none() || !(shape.has_tools() && shape.choice_is_auto()),
+            strip_calls: shape.strips_tool_calls(),
             qwen4: None,
         })
     }
@@ -370,4 +368,63 @@ fn merge(delta: Option<DeltaMessage>, flush: Option<DeltaMessage>) -> Option<Del
     }
     delta.tool_calls.extend(flush.tool_calls);
     Some(delta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tools() -> Vec<Value> {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "calculator",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"expression": {"type": "string"}}
+                }
+            }
+        })]
+    }
+
+    const REPLY: &str = "Simple: 56.</think><tool_call>\n<function=calculator>\n<parameter=expression>\n7 * 8\n</parameter>\n</function>\n</tool_call>";
+
+    #[test]
+    fn required_and_named_tool_choice_do_not_strip_calls() {
+        let ts = tools();
+        let named = json!({"type": "function", "function": {"name": "calculator"}});
+        let required = json!("required");
+        let auto = json!("auto");
+        let none = json!("none");
+
+        for (label, tc, expect_calls) in [
+            ("auto", Some(&auto), 1usize),
+            ("required", Some(&required), 1),
+            ("named", Some(&named), 1),
+            ("none", Some(&none), 0),
+        ] {
+            let shape = RequestShape {
+                tools: Some(&ts),
+                tool_choice: tc,
+                enable_thinking: true,
+                drop_tokens: &[],
+            };
+            // Qwen3Coder plane
+            let mut p3 = ServeParser::new(&ParserProfile::PROD, &shape).expect("parser");
+            let (_, _, calls3) = p3.parse(REPLY);
+            assert_eq!(calls3.len(), expect_calls, "qwen3 non-stream {label}");
+            let mut p3s = ServeParser::new(&ParserProfile::PROD, &shape).expect("parser");
+            let d3 = p3s.parse_delta(REPLY, true).unwrap_or_default();
+            assert_eq!(d3.tool_calls.len(), expect_calls, "qwen3 stream {label}");
+
+            // Qwen4 plane
+            let mut p4 = ServeParser::new_qwen4(&ParserProfile::PROD, &shape).expect("parser");
+            let (_, _, calls4) = p4.parse(REPLY);
+            assert_eq!(calls4.len(), expect_calls, "qwen4 non-stream {label}");
+            let mut p4s = ServeParser::new_qwen4(&ParserProfile::PROD, &shape).expect("parser");
+            let d4 = p4s.parse_delta(REPLY, true).unwrap_or_default();
+            assert_eq!(d4.tool_calls.len(), expect_calls, "qwen4 stream {label}");
+        }
+    }
 }

@@ -22119,7 +22119,7 @@ fn mtp_step(
             super::dstep::shape(&mut rq, &params, &pen);
         }
         reqs[slot] = rq;
-        per.push((slot, s.verify_width > 0));
+        per.push((slot, s.verify_width > 0 && !s.sampling.forced.is_active()));
     }
     ensure!(
         per.len() == n,
@@ -24686,6 +24686,7 @@ fn run_batch(
         // here; the host draws with the same one) -- the worker walks it behind the last chunk
         let mut samp = s.sampling.clone();
         let fah = if last
+            && !samp.forced.is_active()
             && super::run::first_step_dev(f)
             && !st.asw.is_some_and(|a| a.df2)
             && st.ds.next()
