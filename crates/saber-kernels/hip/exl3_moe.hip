@@ -302,13 +302,13 @@ __device__ __forceinline__ v2i exl3_fragq_k4_loaded(u32 w31, u64 r0, u64 r1, con
   u32 a1 = (u32)r1, b1 = (u32)(r1 >> 32);
   if (P.wrap[0]) { b0 = a0; a0 = w31; }
   if (P.wrap[1]) { b1 = a1; a1 = w31; }
-  u32 h0[4], h1[4];
-  exl3_hash4_k4(a0, b0, P.sh[0], h0);
-  exl3_hash4_k4(a1, b1, P.sh[1], h1);
-  const u32 q01a = exl3_cbq_pair(h0[0], h0[1]);
-  const u32 q23a = exl3_cbq_pair(h0[2], h0[3]);
-  const u32 q01b = exl3_cbq_pair(h1[0], h1[1]);
-  const u32 q23b = exl3_cbq_pair(h1[2], h1[3]);
+  u32 h[4];
+  exl3_hash4_k4(a0, b0, P.sh[0], h);
+  const u32 q01a = exl3_cbq_pair(h[0], h[1]);
+  const u32 q23a = exl3_cbq_pair(h[2], h[3]);
+  exl3_hash4_k4(a1, b1, P.sh[1], h);
+  const u32 q01b = exl3_cbq_pair(h[0], h[1]);
+  const u32 q23b = exl3_cbq_pair(h[2], h[3]);
   v2i r;
   r[0] = (int)__builtin_amdgcn_perm(q01b, q01a, 0x06040200u);
   r[1] = (int)__builtin_amdgcn_perm(q23b, q23a, 0x06040200u);
@@ -401,6 +401,12 @@ __device__ __forceinline__ void exl3_ld_f16x8(const _Float16* p, float (&dst)[8]
   }
 }
 
+__device__ __forceinline__ u32 exl3_pack4_i8(int q0, int q1, int q2, int q3) {
+  const u32 t0 = __builtin_amdgcn_perm((u32)q1, (u32)q0, 0x00000400u);
+  const u32 t1 = __builtin_amdgcn_perm((u32)q3, (u32)q2, 0x00000400u);
+  return __builtin_amdgcn_perm(t1, t0, 0x05040100u);
+}
+
 // 16-lane half-wave unscaled 128-pt Sylvester FWHT (8 elems/lane: pure single-cycle DPP16 o=1,2,4,8, ZERO permlanex16!).
 __device__ __forceinline__ void exl3_had128_unscaled_hw16(float (&v)[8], int hl) {
 #pragma clang fp contract(off)
@@ -426,12 +432,12 @@ __device__ __forceinline__ void exl3_had128_unscaled_hw16(float (&v)[8], int hl)
   }
 }
 
-// Stage 128-pt rotated gate_up activation tile for up to `nrows` (<= 128) tokens in k-block `kb` (0..15).
-// Runs 2 independent 16-lane half-waves per wave32 (16 rows in parallel for NW=8!):
+// Stage 128-pt rotated gate_up activation tile for up to `nrows` (<= 256) tokens in k-block `kb` (0..15).
+// Runs 2 independent 16-lane half-waves per wave32 (32 rows in parallel for NW=16!):
 //   - Single 128-bit `raw_buffer_load_b128` per row for X_bf16 + single 128-bit `uint4` load for suh,
 //   - Pure DPP16-only FWHT + wmax + wsum (ZERO `permlanex16`!),
-//   - Zero-bank-conflict lane-swizzled q8 store matching `exl3_bfragq` single `ds_load_b64`!
-template <int NW, bool USE_Q8, int QSTR = 128, typename TokF>
+//   - Hardware `v_perm_b32` q8 byte packing + zero-bank-conflict lane-swizzled q8 store!
+template <int NW, bool USE_Q8, int QSTR = 128, bool PIPE = false, typename TokF>
 __device__ __forceinline__ void exl3_stage_gu_kblock_fn(
     const unsigned short* __restrict__ X_bf16, TokF&& tok_of, int nrows,
     const _Float16* __restrict__ suh, int kb, signed char* sq, _Float16* sf, float* sb_sc, int* sb_sum) {
@@ -439,21 +445,32 @@ __device__ __forceinline__ void exl3_stage_gu_kblock_fn(
   const int tid = threadIdx.x, hw_id = tid >> 4, hl = tid & 15;
   if (hw_id >= nrows) return;
   const int kbase = kb * 128 + 8 * hl;
-  float su[8];
-  exl3_ld_f16x8(suh + kbase, su);
+  const uint4 su_pk = *reinterpret_cast<const uint4*>(suh + kbase);
+  const u32 su_w[4] = {su_pk.x, su_pk.y, su_pk.z, su_pk.w};
   const __amdgpu_buffer_rsrc_t xrs = EXL3_RSRC(X_bf16);
   const int x_soff = kb * 256;
   const int x_lane = hl * 16;
   const int kt = hl >> 1, part = hl & 1;
+  uint4 raw = {};
+  if constexpr (PIPE) {
+    raw = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(xrs, tok_of(hw_id) * 4096 + x_lane, x_soff, 0));
+  }
   for (int m = hw_id; m < nrows; m += 2 * NW) {
-    const int tok = tok_of(m);
-    const uint4 raw = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(xrs, tok * 4096 + x_lane, x_soff, 0));
+    uint4 nraw = {};
+    if constexpr (PIPE) {
+      // Branchless prefetch (caller guarantees tok_of(0) valid): avoids exec_lo divergence so loads overlap!
+      const int nm = (m + 2 * NW < nrows) ? (m + 2 * NW) : 0;
+      nraw = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(xrs, tok_of(nm) * 4096 + x_lane, x_soff, 0));
+    } else {
+      raw = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(xrs, tok_of(m) * 4096 + x_lane, x_soff, 0));
+    }
     const u32 rw[4] = {raw.x, raw.y, raw.z, raw.w};
     float v[8];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      v[2 * j] = exl3_bf16f((unsigned short)(rw[j] & 0xFFFFu)) * su[2 * j];
-      v[2 * j + 1] = exl3_bf16f((unsigned short)(rw[j] >> 16)) * su[2 * j + 1];
+      union { u32 u; _Float16 h[2]; } su2 = {su_w[j]};
+      v[2 * j] = exl3_bf16f((unsigned short)(rw[j] & 0xFFFFu)) * (float)su2.h[0];
+      v[2 * j + 1] = exl3_bf16f((unsigned short)(rw[j] >> 16)) * (float)su2.h[1];
     }
     exl3_had128_unscaled_hw16(v, hl);
     if constexpr (USE_Q8) {
@@ -464,17 +481,16 @@ __device__ __forceinline__ void exl3_stage_gu_kblock_fn(
       for (int o = 8; o; o >>= 1) am = fmaxf(am, exl3_dxor_f(am, o));
       const bool nz = am > 0.f;
       const float sc = nz ? (am * EXL3_RS_INV127) : 1.f;
-      const float inv = nz ? __fdiv_rn(127.f, am) : 1.f;
+      const float inv = nz ? (127.f * __builtin_amdgcn_rcpf(am)) : 1.f;
+      int q[8];
       int qs = 0;
-      u32 pk0 = 0, pk1 = 0;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int q0 = (int)__builtin_rintf(fminf(fmaxf(v[j] * inv, -127.f), 127.f));
-        const int q1 = (int)__builtin_rintf(fminf(fmaxf(v[4 + j] * inv, -127.f), 127.f));
-        qs += q0 + q1;
-        pk0 |= ((u32)q0 & 0xFFu) << (8 * j);
-        pk1 |= ((u32)q1 & 0xFFu) << (8 * j);
+      for (int j = 0; j < 8; ++j) {
+        q[j] = (int)__builtin_rintf(fminf(fmaxf(v[j] * inv, -127.f), 127.f));
+        qs += q[j];
       }
+      const u32 pk0 = exl3_pack4_i8(q[0], q[1], q[2], q[3]);
+      const u32 pk1 = exl3_pack4_i8(q[4], q[5], q[6], q[7]);
       signed char* dst = sq + m * QSTR + kt * 16 + 4 * part;
       *(u32*)(dst) = pk0;
       *(u32*)(dst + 8) = pk1;
@@ -490,6 +506,7 @@ __device__ __forceinline__ void exl3_stage_gu_kblock_fn(
       (void)sf;
 #endif
     }
+    if constexpr (PIPE) raw = nraw;
   }
 }
 
@@ -520,10 +537,10 @@ struct Exl3SiluAux {
   }
 };
 
-// EXL3 SiLU + down-input rotation for ONE route row `rr` using preloaded `Exl3SiluAux` (1 wave32, zero barriers).
+// EXL3 SiLU + down-input rotation for ONE route row `rr` using preloaded `Exl3SiluAux` and prefetched `G` loads.
 template <int IH = 256>
-__device__ __forceinline__ void exl3_silu_row_wave_aux(
-    int rr, const unsigned short* __restrict__ G, const Exl3SiluAux<IH>& A,
+__device__ __forceinline__ void exl3_silu_row_wave_aux_loaded(
+    int rr, const uint2 (&rg)[IH / 128], const uint2 (&ru)[IH / 128], const Exl3SiluAux<IH>& A,
     signed char* __restrict__ Q, float* __restrict__ QS, int* __restrict__ SAD) {
 #pragma clang fp contract(off)
   constexpr int NB = IH / 128;
@@ -531,13 +548,10 @@ __device__ __forceinline__ void exl3_silu_row_wave_aux(
   float hr[NB][4];
 #pragma unroll
   for (int b = 0; b < NB; ++b) {
-    const int off = b * 128 + 4 * lane;
-    const uint2 rg = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + off);
-    const uint2 ru = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + IH + off);
-    float vg[4] = {exl3_bf16f((unsigned short)(rg.x & 0xFFFFu)), exl3_bf16f((unsigned short)(rg.x >> 16)),
-                   exl3_bf16f((unsigned short)(rg.y & 0xFFFFu)), exl3_bf16f((unsigned short)(rg.y >> 16))};
-    float vu[4] = {exl3_bf16f((unsigned short)(ru.x & 0xFFFFu)), exl3_bf16f((unsigned short)(ru.x >> 16)),
-                   exl3_bf16f((unsigned short)(ru.y & 0xFFFFu)), exl3_bf16f((unsigned short)(ru.y >> 16))};
+    float vg[4] = {exl3_bf16f((unsigned short)(rg[b].x & 0xFFFFu)), exl3_bf16f((unsigned short)(rg[b].x >> 16)),
+                   exl3_bf16f((unsigned short)(rg[b].y & 0xFFFFu)), exl3_bf16f((unsigned short)(rg[b].y >> 16))};
+    float vu[4] = {exl3_bf16f((unsigned short)(ru[b].x & 0xFFFFu)), exl3_bf16f((unsigned short)(ru[b].x >> 16)),
+                   exl3_bf16f((unsigned short)(ru[b].y & 0xFFFFu)), exl3_bf16f((unsigned short)(ru[b].y >> 16))};
     exl3_had128_pair(vg, vu, lane);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -557,24 +571,66 @@ __device__ __forceinline__ void exl3_silu_row_wave_aux(
   }
   const float am_max = exl3_wmax(am);
   const float sc = fmaxf(am_max * EXL3_RS_INV127, 1e-30f);
-  const float inv = am_max > 0.f ? __fdiv_rn(127.f, am_max) : 1.f;
+  const float inv = am_max > 0.f ? (127.f * __builtin_amdgcn_rcpf(am_max)) : 1.f;
   const int swz_off = 4 * exl3_swz_lane(lane);
   int qs = 0;
 #pragma unroll
   for (int b = 0; b < NB; ++b) {
-    u32 pk = 0;
+    int q[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int q = (int)__builtin_rintf(fminf(fmaxf(hr[b][j] * inv, -127.f), 127.f));
-      qs += q;
-      pk |= ((u32)q & 0xFFu) << (8 * j);
+      q[j] = (int)__builtin_rintf(fminf(fmaxf(hr[b][j] * inv, -127.f), 127.f));
+      qs += q[j];
     }
-    *(u32*)(Q + (size_t)rr * IH + b * 128 + swz_off) = pk;
+    *(u32*)(Q + (size_t)rr * IH + b * 128 + swz_off) = exl3_pack4_i8(q[0], q[1], q[2], q[3]);
   }
   qs = exl3_wsum(qs);
   if (lane == 0) {
     QS[rr] = sc;
     SAD[rr] = qs;
+  }
+}
+
+template <int IH = 256>
+__device__ __forceinline__ void exl3_silu_row_wave_aux(
+    int rr, const unsigned short* __restrict__ G, const Exl3SiluAux<IH>& A,
+    signed char* __restrict__ Q, float* __restrict__ QS, int* __restrict__ SAD) {
+  constexpr int NB = IH / 128;
+  const int lane = threadIdx.x & 31;
+  uint2 rg[NB], ru[NB];
+#pragma unroll
+  for (int b = 0; b < NB; ++b) {
+    const int off = b * 128 + 4 * lane;
+    rg[b] = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + off);
+    ru[b] = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + IH + off);
+  }
+  exl3_silu_row_wave_aux_loaded<IH>(rr, rg, ru, A, Q, QS, SAD);
+}
+
+template <int IH = 256>
+__device__ __forceinline__ void exl3_silu_tile_pipelined(
+    int row0, int M, const unsigned short* __restrict__ G, const Exl3SiluAux<IH>& A,
+    signed char* __restrict__ Q, float* __restrict__ QS, int* __restrict__ SAD) {
+  constexpr int NB = IH / 128;
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (wave >= M) return;
+  auto ld_row = [&](int rr, uint2 (&rg)[NB], uint2 (&ru)[NB]) {
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+      const int off = b * 128 + 4 * lane;
+      rg[b] = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + off);
+      ru[b] = *reinterpret_cast<const uint2*>(G + (size_t)rr * (2 * IH) + IH + off);
+    }
+  };
+  uint2 rg[NB], ru[NB];
+  ld_row(row0 + wave, rg, ru);
+  for (int m = wave; m < M; m += 8) {
+    uint2 nrg[NB], nru[NB];
+    const int nm = (m + 8 < M) ? (m + 8) : wave;
+    ld_row(row0 + nm, nrg, nru);
+    exl3_silu_row_wave_aux_loaded<IH>(row0 + m, rg, ru, A, Q, QS, SAD);
+#pragma unroll
+    for (int b = 0; b < NB; ++b) { rg[b] = nrg[b]; ru[b] = nru[b]; }
   }
 }
 
@@ -622,19 +678,18 @@ __device__ __forceinline__ void exl3_silu_row_wave(
   }
   const float am_max = exl3_wmax(am);
   const float sc = fmaxf(am_max * EXL3_RS_INV127, 1e-30f);
-  const float inv = am_max > 0.f ? __fdiv_rn(127.f, am_max) : 1.f;
+  const float inv = am_max > 0.f ? (127.f * __builtin_amdgcn_rcpf(am_max)) : 1.f;
   const int swz_off = 4 * exl3_swz_lane(lane);
   int qs = 0;
 #pragma unroll
   for (int b = 0; b < NB; ++b) {
-    u32 pk = 0;
+    int q[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int q = (int)__builtin_rintf(fminf(fmaxf(hr[b][j] * inv, -127.f), 127.f));
-      qs += q;
-      pk |= ((u32)q & 0xFFu) << (8 * j);
+      q[j] = (int)__builtin_rintf(fminf(fmaxf(hr[b][j] * inv, -127.f), 127.f));
+      qs += q[j];
     }
-    *(u32*)(Q + (size_t)rr * IH + b * 128 + swz_off) = pk;
+    *(u32*)(Q + (size_t)rr * IH + b * 128 + swz_off) = exl3_pack4_i8(q[0], q[1], q[2], q[3]);
   }
   qs = exl3_wsum(qs);
   if (lane == 0) {

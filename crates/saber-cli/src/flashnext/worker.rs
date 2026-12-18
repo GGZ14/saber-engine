@@ -3297,7 +3297,7 @@ fn run_rank(
     // ---- weights
     let t_w = Instant::now();
     let mut owned = Owned::new();
-    owned.tile_hc = f.tile_hc() && recs.fitq().is_some();
+    owned.tile_hc = f.tile_hc() && (recs.fitq().is_some() || recs.exl3().is_some());
     if f.fn_hc_backend == "native" {
         let tmp = hip.malloc(saber_mem::fitq::HC_WORKSPACE)?;
         owned.hc_workspace = tmp.addr().as_u64();
@@ -25867,6 +25867,39 @@ fn serve_rank(
         println!("fncache rank{}: queue probe {:?}, peak {:?}", rk.rank, start.elapsed(), worst);
         if let Some(peer) = &rk.peer {
             peer.rendezvous("fn.cache.probed")?;
+        }
+    }
+    // Release boot-only EXL3 safetensors weight pages from OS page cache (already uploaded to VRAM)
+    // and re-fault any PLE pages evicted during boot THP/pinned allocations & compaction, then set
+    // MADV_RANDOM on the PLE mappings so serving avoids 8.7 ms NVMe APST major-fault stalls.
+    if let Some(ck) = recs.exl3() {
+        ck.advise_dontneed_maps();
+        if let Some(peer) = &rk.peer {
+            peer.rendezvous("fn.ckpt.unmapped")?;
+        }
+        if rk.rank == 0 {
+            let dropped = ck.drop_page_cache();
+            println!(
+                "fnpleres rank0: released {:.2} GB of boot EXL3 weight page cache",
+                dropped as f64 / 1e9
+            );
+        }
+        if let Some(peer) = &rk.peer {
+            peer.rendezvous("fn.ckpt.released")?;
+        }
+    }
+    if f.fn_ple_resident {
+        let (b, t) = ple
+            .repopulate_resident_rank(rk.rank as usize, rk.tp as usize)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "fnpleres rank{}: post-boot PLE re-verify {:.2} GB in {:.3} s (MADV_RANDOM)",
+            rk.rank,
+            b as f64 / 1e9,
+            t
+        );
+        if let Some(peer) = &rk.peer {
+            peer.rendezvous("fn.ple.repopulated")?;
         }
     }
     if rk.peer.is_some() {

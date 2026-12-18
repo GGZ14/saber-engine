@@ -129,6 +129,9 @@ if is_fitq_src "$PACK" || is_exl3_src "$PACK"; then
   [ -z "$FN_KV_SET" ] && [ ! -f "$PACK/kv_scales.json" ] && FN_KV=int8
   case " ${ARGS[*]:-} " in *" --fn-ple-resident "*) ;; *) ARGS+=(--fn-ple-resident) ;; esac
 fi
+if is_exl3_src "$PACK"; then
+  case " ${ARGS[*]:-} " in *" --fn-hc-backend "*|*" --fn-hc-backend="*) ;; *) ARGS+=(--fn-hc-backend bf16) ;; esac
+fi
 # Pure D-Flash 2 default when the drafter pack (or native .fitq drafter) is present (FN_SPEC=mtp|off or explicit FN_MTP rolls back).
 if [ "$FN_SPEC" = off ]; then
   FN_MTP=0

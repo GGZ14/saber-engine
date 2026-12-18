@@ -8128,7 +8128,11 @@ impl<'d> Emitter<'d> {
                 if g == MoeGemm::GateUp && em.tqd4_pf_i && tm >= 4 {
                     (
                         moe::TQD4I_GU_N4_I512_SYMBOL.to_string(),
-                        moe::TQD4H_THREADS,
+                        if em.dims.xexl3 {
+                            512
+                        } else {
+                            moe::TQD4H_THREADS
+                        },
                         if em.dims.xexl3 {
                             256
                         } else {
@@ -8146,7 +8150,7 @@ impl<'d> Emitter<'d> {
                 match moe::tqd4h_pf_symbol(g) {
                     Some(_) if em.tqd4_pf_i && tm >= 4 => {
                         if em.dims.xexl3 {
-                            (moe::TQD4I_GU_SYMBOL.to_string(), moe::TQD4H_THREADS, 256)
+                            (moe::TQD4I_GU_SYMBOL.to_string(), 512, 256)
                         } else if em.d.get(moe::TQD4I_GU_N4_SYMBOL).is_ok() {
                             (
                                 moe::TQD4I_GU_N4_SYMBOL.to_string(),

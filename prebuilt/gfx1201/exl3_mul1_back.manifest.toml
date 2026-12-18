@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "exl3_mul1_back"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/exl3_mul1_back.hip"
-source_sha256 = "b351544a8c5d46a9eff5c3e016689a3362a4bebe0b559c2e6a0f3cf2076dfd0f"
+source_sha256 = "398d79f67f06bbccb3c844f366c58840dd6c7f7b420cdf0bb8c809384527af25"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "5e2049667d7980af36a56bb6f547087cd57b104cbb78841b886da2c03445beec"
+build_hash = "6d3dd1e4b762357271d1b9172217ba043161f9ebf0986597cb26d7ce545edda5"
 hsaco = "exl3_mul1_back.hsaco"
-hsaco_sha256 = "3d1a30bac52ea56cfed99aa6bf75aefe1309378f7e4b8db4f89ab072db33a4be"
+hsaco_sha256 = "a4e51506eb7de1cd03a4586957178b7606033623aece1f3fdf302b5f2495c776"
 
 [[kernel]]
 name = "tqd4_back_h2_far_tk"
@@ -819,7 +819,7 @@ kernarg_segment_size = 80
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 100
+vgpr_count = 93
 sgpr_count = 26
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -897,7 +897,7 @@ kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 25088
 private_segment_fixed_size = 0
-vgpr_count = 107
+vgpr_count = 106
 sgpr_count = 54
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -1189,12 +1189,12 @@ name = "tqd4i_gu_pf_n2_g16"
 symbol = "tqd4i_gu_pf_n2_g16.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
-group_segment_fixed_size = 27136
+group_segment_fixed_size = 37888
 private_segment_fixed_size = 0
-vgpr_count = 220
-sgpr_count = 70
+vgpr_count = 192
+sgpr_count = 71
 wavefront_size = 32
-max_flat_workgroup_size = 256
+max_flat_workgroup_size = 512
 
 [[kernel.arg]]
 offset = 0
@@ -1243,12 +1243,12 @@ name = "tqd4i_gu_pf_n2_g8"
 symbol = "tqd4i_gu_pf_n2_g8.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
-group_segment_fixed_size = 27136
+group_segment_fixed_size = 37888
 private_segment_fixed_size = 0
-vgpr_count = 220
-sgpr_count = 70
+vgpr_count = 192
+sgpr_count = 71
 wavefront_size = 32
-max_flat_workgroup_size = 256
+max_flat_workgroup_size = 512
 
 [[kernel.arg]]
 offset = 0
@@ -1297,12 +1297,12 @@ name = "tqd4i_gu_pf_n4_g8_i512"
 symbol = "tqd4i_gu_pf_n4_g8_i512.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
-group_segment_fixed_size = 27136
+group_segment_fixed_size = 37888
 private_segment_fixed_size = 0
-vgpr_count = 220
-sgpr_count = 70
+vgpr_count = 192
+sgpr_count = 71
 wavefront_size = 32
-max_flat_workgroup_size = 256
+max_flat_workgroup_size = 512
 
 [[kernel.arg]]
 offset = 0

@@ -463,6 +463,27 @@ impl Exl3Ckpt {
         Ok((t.dtype, t.shape.clone(), src.to_vec()))
     }
 
+    /// Drop this process's PTE references to all safetensors weight shards (`MADV_DONTNEED`)
+    /// without unmapping them. Safe after boot weight uploads complete; any future read
+    /// (e.g., lazy vision tower) faults transparently from disk.
+    pub fn advise_dontneed_maps(&self) {
+        for (_, map) in &self.files {
+            map.advise_dontneed();
+        }
+    }
+
+    /// Release clean boot-only safetensors weight pages from the OS page cache
+    /// (`POSIX_FADV_DONTNEED`), returning ~18–20 GiB of RAM headroom for the resident PLE table.
+    /// Does not touch `ngram_embedding.safetensors`. Returns total shard bytes advised.
+    pub fn drop_page_cache(&self) -> u64 {
+        let mut total = 0u64;
+        for (path, map) in &self.files {
+            total += map.bytes().len() as u64;
+            crate::dio::fadvise_dontneed(path);
+        }
+        total
+    }
+
     /// Read a tensor's values as `Vec<f32>` (supports `F32`, `F16`, `BF16`, zero-copy from `RoMap`).
     pub fn read_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<u64>), Exl3Error> {
         let t = self.tensor(name)?;

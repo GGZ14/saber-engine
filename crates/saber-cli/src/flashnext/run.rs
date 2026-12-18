@@ -4543,10 +4543,15 @@ pub fn main(
         );
     }
     if resolved.fn_hc_backend != "auto" {
+        let is_fitq = saber_mem::fitq::is_fitq_source(pack);
+        let is_exl3 = saber_mem::exl3::is_exl3_source(pack);
         ensure!(
-            saber_mem::fitq::is_fitq_source(pack) && resolved.i8r() && !resolved.fn_one_process
-                && super::pack_geom(pack)?.family == saber_model::qwen4_exp::config::ModelFamily::Qwen4Moe,
-            "--fn-hc-backend requires Qwen4 FITQ with the rotated INT8 trunk"
+            (is_fitq || (is_exl3 && resolved.fn_hc_backend != "native"))
+                && resolved.i8r()
+                && !resolved.fn_one_process
+                && super::pack_geom(pack)?.family
+                    == saber_model::qwen4_exp::config::ModelFamily::Qwen4Moe,
+            "--fn-hc-backend requires Qwen4 FITQ (or EXL3 for bf16/hc8) with the rotated INT8 trunk"
         );
     }
     // The legacy FN12 prefill diagnostic only supports its original reduction policy.
@@ -7321,7 +7326,9 @@ pub fn plan_boot_at_tp(
                     tot as f64 / (1u64 << 30) as f64
                 );
             }
-            if f.tile_hc() && saber_mem::fitq::is_fitq_source(pack) {
+            if f.tile_hc()
+                && (saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack))
+            {
                 let bytes = super::hc8::dropped_bf16_geom();
                 weights.push(saber_mem::flashnext_budget::Class {
                     name: "fn.w.shared.hc_tiled".to_string(),
