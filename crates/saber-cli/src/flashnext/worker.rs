@@ -26108,6 +26108,10 @@ fn serve_rank(
         } else {
             0
         },
+        // Batched ragged prefill only runs on non-MTP GQA=8 targets (matches `can_ragged` in
+        // `prefill_batch`); MTP needs single-item prefill so `Cmd::First` consumes `last_chunk`
+        // and `rk.mtp.hid` before the next prompt overwrites them.
+        rk.mtp.is_none() && em.dims.gqa() == 8,
     )?;
     if let Some(l) = &st.law {
         println!(
